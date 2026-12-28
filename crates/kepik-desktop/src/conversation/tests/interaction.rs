@@ -631,6 +631,140 @@ fn centers(output: &FullOutput, text: &str) -> Vec<Pos2> {
 }
 
 #[test]
+fn transcript_actions_leave_the_reply_and_verification_notice_readable() {
+    use crate::design::icons as icon;
+    let ctx = context();
+    let mut c = attached();
+    send(&mut c, "turn_start", json!({"turn_id":"t1"}));
+    send(&mut c, "user", json!({"text":"Check the build"}));
+    send(&mut c, "assistant", json!({"text":"Build complete"}));
+    send(
+        &mut c,
+        "turn_end",
+        json!({"turn_id":"t1","reason":"unverified"}),
+    );
+
+    let notice =
+        crate::tr("Kepik could not verify the reported result. Check it before relying on it.");
+    let idle = show_at(&ctx, &mut c, 0., false, None, Pos2::ZERO);
+    let reply = center(&idle, "Build complete").unwrap();
+    let warning = center(&idle, notice).unwrap();
+    let hover = show_at(&ctx, &mut c, 0.1, false, None, reply);
+    assert_eq!(center(&hover, notice), Some(warning));
+    let bounds = |text| {
+        hover
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.job.text == text => {
+                    Some(Rect::from_min_size(t.pos, t.galley.size()))
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    let text = bounds("Build complete");
+    let warning = bounds(notice);
+    for symbol in [icon::COPY, icon::GIT_BRANCH, icon::DOTS_THREE] {
+        let button = Rect::from_center_size(bounds(symbol).center(), vec2(34., 34.));
+        assert!(
+            button.top() >= text.bottom() && button.bottom() <= warning.top(),
+            "reply {text:?}, action {button:?}, notice {warning:?}"
+        );
+    }
+}
+
+#[test]
+fn transcript_actions_fit_below_a_wide_prompt_in_a_compact_window() {
+    let ctx = context();
+    let mut c = attached();
+    let prompt = "A prompt that wraps across the window. ".repeat(3);
+    send(&mut c, "turn_start", json!({"turn_id":"t1"}));
+    send(&mut c, "user", json!({"text":prompt}));
+    send(&mut c, "assistant", json!({"text":"First line"}));
+    send(&mut c, "turn_end", json!({"turn_id":"t1","reason":"done"}));
+    let idle = show_at(&ctx, &mut c, 0., false, None, Pos2::ZERO);
+    let accent = crate::design::Theme::new(Color32::BLUE, false, false).accent;
+    let bubble = idle
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Rect(r) if r.fill == accent => Some(r.rect),
+            _ => None,
+        })
+        .unwrap();
+    let reply = center(&idle, "First line").unwrap();
+    let hover = show_at(&ctx, &mut c, 0.1, false, None, bubble.center());
+    let pencil = center(&hover, crate::design::icons::PENCIL_SIMPLE).unwrap();
+    assert!(pencil.y - 17. >= bubble.bottom() && pencil.y + 17. <= reply.y - 12.);
+    assert_eq!(center(&hover, "First line"), Some(reply));
+}
+
+#[test]
+fn transcript_actions_scroll_with_long_replies_and_latest_has_its_own_space() {
+    use crate::design::icons as icon;
+    let ctx = context();
+    let mut c = attached();
+    send(&mut c, "turn_start", json!({"turn_id":"t1"}));
+    send(&mut c, "user", json!({"text":"Check the build"}));
+    send(
+        &mut c,
+        "assistant",
+        json!({"text":"Long reply ".repeat(200)}),
+    );
+    send(&mut c, "turn_end", json!({"turn_id":"t1","reason":"done"}));
+    let pointer = pos2(100., 160.);
+    let frame =
+        |c: &mut Conversation, time, point, click| show_at(&ctx, c, time, false, click, point);
+    frame(&mut c, 0., pointer, None);
+    frame(&mut c, 0.1, pointer, None);
+    assert!(c.reveal_turn("t1", Some("assistant"), None));
+    for step in 2..6 {
+        frame(&mut c, step as f64 * 0.1, pointer, None);
+    }
+    let reading = frame(&mut c, 0.6, pointer, None);
+    let visible_reply = |frame: &FullOutput| {
+        frame
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.job.text.starts_with("Long reply") => {
+                    Some(Rect::from_min_size(t.pos, t.galley.size()).intersect(s.clip_rect))
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    let visible_text = visible_reply(&reading);
+    assert!(visible_text.contains(pointer));
+    assert!(
+        center(&reading, icon::GIT_BRANCH).is_none(),
+        "the end of the reply is offscreen"
+    );
+    let latest = center(&reading, crate::tr("Latest")).unwrap();
+    assert!(
+        latest.y - 20. >= visible_text.bottom(),
+        "latest {latest:?}, prose {visible_text:?}"
+    );
+    frame(&mut c, 0.7, latest, Some(true));
+    frame(&mut c, 0.8, latest, Some(false));
+    for step in 9..13 {
+        frame(&mut c, step as f64 * 0.1, pointer, None);
+    }
+    let end = frame(&mut c, 1.3, pointer, None);
+    assert!(center(&end, crate::tr("Latest")).is_none());
+    let branch = center(&end, icon::GIT_BRANCH).expect("actions return at the end of the reply");
+    assert!(branch.y + 17. <= 360.);
+    frame(&mut c, 1.4, Pos2::ZERO, None);
+    let idle = frame(&mut c, 1.5, Pos2::ZERO, None);
+    assert_eq!(
+        visible_reply(&idle),
+        visible_reply(&end),
+        "leaving the reply must not scroll it"
+    );
+}
+
+#[test]
 fn message_actions_follow_hover_without_reflow_and_copy_original_markdown() {
     use crate::design::icons as icon;
     let ctx = context();
@@ -696,6 +830,7 @@ fn message_actions_follow_hover_without_reflow_and_copy_original_markdown() {
     );
     assert!(center(&hover, icon::GIT_BRANCH).is_none());
     let pencil = center(&hover, icon::PENCIL_SIMPLE).unwrap();
+    assert!(pencil.x + 17. <= user_bubble.left());
     let (over, _) = frame(pencil, None, true);
     assert_eq!(center(&over, icon::PENCIL_SIMPLE), Some(pencil));
     frame(pencil, Some(true), true);
@@ -1177,16 +1312,17 @@ fn completed_tool_burst_collapses_into_summary_pill_and_expands_per_group() {
 
 #[test]
 fn approval_cards_clamp_long_scope_labels_and_distinguish_full_access() {
+    use crate::permissions::PermissionMode;
     let ctx = context();
     let mut c = attached();
     let long_scope =
         "/very/long/workspace/directory/tree/with/many/segments/src/target_module_file.rs";
     send(
         &mut c,
-        "ask_request",
+        "approve_request",
         json!({
             "gate_id": "g1",
-            "kind": "edit",
+            "gate_kind": "approval",
             "description": "Allow edit outside sandbox?",
             "scope_key": "edit:file",
             "scope_label": long_scope
@@ -1194,6 +1330,8 @@ fn approval_cards_clamp_long_scope_labels_and_distinguish_full_access() {
     );
     let theme = crate::design::Theme::new(Color32::BLUE, false, false);
 
+    let mode = Some(PermissionMode::Ask);
+    let mut full_pos = Pos2::ZERO;
     for width in [280., 540.] {
         let mut bounds = Rect::NOTHING;
         let out = ctx.run(
@@ -1204,7 +1342,7 @@ fn approval_cards_clamp_long_scope_labels_and_distinguish_full_access() {
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     let max = ui.max_rect();
-                    c.show(ui, &theme, true);
+                    c.show_with_approval_mode(ui, &theme, true, mode);
                     bounds = ui.min_rect();
                     assert!(
                         bounds.right() <= max.right() + 1.,
@@ -1213,6 +1351,8 @@ fn approval_cards_clamp_long_scope_labels_and_distinguish_full_access() {
                 });
             },
         );
+        assert!(center(&out, crate::tr("Deny")).is_some());
+        assert!(center(&out, crate::tr("Allow once")).is_some());
         // Verify Switch to Full access uses Full access tertiary_container styling & 40pt height.
         let full_text = out
             .shapes
@@ -1238,15 +1378,14 @@ fn approval_cards_clamp_long_scope_labels_and_distinguish_full_access() {
             _ => false,
         });
         assert!(has_tertiary_bg, "expected 40pt tertiary_container pill");
+        full_pos = full_center;
     }
 
     // Clicking Switch to Full access dispatches SwitchFullAccessAndApprove.
-    let out = show(&ctx, &mut c, 0.1, false, None);
-    let full_pos = center(&out, crate::tr("Switch to Full access")).unwrap();
     let mut action = None;
     for pressed in [true, false] {
         let input = RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(540., 400.))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(540., 480.))),
             events: vec![
                 Event::PointerMoved(full_pos),
                 Event::PointerButton {
@@ -1260,7 +1399,7 @@ fn approval_cards_clamp_long_scope_labels_and_distinguish_full_access() {
         };
         let _ = ctx.run(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                if let Some(a) = c.show(ui, &theme, true) {
+                if let Some(a) = c.show_with_approval_mode(ui, &theme, true, mode) {
                     action = Some(a);
                 }
             });
@@ -1271,6 +1410,129 @@ fn approval_cards_clamp_long_scope_labels_and_distinguish_full_access() {
         Some(super::MessageAction::SwitchFullAccessAndApprove {
             gate_id: "g1".to_owned(),
         })
+    );
+
+    // Unknown, changing or already full permissions cannot be extended.
+    for mode in [None, Some(PermissionMode::FullAccess)] {
+        let out = ctx.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                c.show_with_approval_mode(ui, &theme, true, mode);
+            });
+        });
+        assert!(center(&out, crate::tr("Switch to Full access")).is_none());
+        assert!(center(&out, crate::tr("Deny")).is_some());
+    }
+}
+
+#[test]
+fn irreversible_approval_scrolls_the_full_command_without_extending_access() {
+    use crate::permissions::PermissionMode;
+    let reason = "modifying OS boot, registry, or antivirus security settings";
+    let excerpt = "Get-Command example ...";
+    let command = format!("Get-Command example\n{}\nlast step", "x".repeat(900));
+    let description = format!("Irreversible action ({reason}): {excerpt}");
+    let ctx = context();
+    let mut c = attached();
+    send(
+        &mut c,
+        "approve_request",
+        json!({
+            "gate_id": "risk",
+            "gate_kind": "approval",
+            "description": format!("approval rule prompt for family 'exec:destructive': {description}"),
+            "preview": command,
+            "scope_key": "example",
+            "scope_label": "example"
+        }),
+    );
+    let mut render = |mode, events| {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(360., 420.))),
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let theme = crate::design::Theme::new(Color32::BLUE, false, false);
+                c.show_with_approval_mode(ui, &theme, false, Some(mode));
+            });
+        })
+    };
+    let preview = |out: &FullOutput| {
+        out.shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.job.text == command => {
+                    assert!(t.galley.rows.len() > 5);
+                    assert!(t.galley.size().y > s.clip_rect.height());
+                    assert!(t.pos.x + t.galley.size().x <= s.clip_rect.right() + 1.);
+                    Some((t.pos, s.clip_rect))
+                }
+                _ => None,
+            })
+            .expect("complete, wrapped command in a bounded preview")
+    };
+    for mode in [PermissionMode::Auto, PermissionMode::FullAccess] {
+        let out = render(mode, vec![]);
+        assert!(painted(&out, crate::tr(reason)).is_some());
+        assert!(painted(&out, &description).is_none());
+        assert!(painted(&out, excerpt).is_none());
+        assert!(painted(&out, crate::tr("Switch to Full access")).is_none());
+        assert!(painted(&out, crate::design::icons::CHECK_CIRCLE).is_none());
+        if mode == PermissionMode::FullAccess {
+            assert!(painted(&out, crate::tr("Approval required even with Full access")).is_some());
+        }
+        let (origin, clip) = preview(&out);
+        let deny = center(&out, crate::tr("Deny")).expect("unabridged denial");
+        let allow = center(&out, crate::tr("Allow once")).expect("one-time approval");
+        for action in [allow, deny] {
+            assert!(action.y - 20. > clip.bottom() && action.y + 20. < 420.);
+        }
+        render(
+            mode,
+            vec![
+                Event::PointerMoved(clip.center()),
+                Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0., -60.),
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+        let after = render(mode, vec![]);
+        assert!(preview(&after).0.y < origin.y);
+        assert_eq!(center(&after, crate::tr("Deny")), Some(deny));
+    }
+}
+
+#[test]
+fn approval_without_preview_keeps_the_legacy_excerpt_and_both_one_time_actions() {
+    let ctx = context();
+    let mut c = attached();
+    send(
+        &mut c,
+        "approve_request",
+        json!({
+            "gate_id": "legacy",
+            "description": "Irreversible action (future reason): example ...",
+            "scope_label": "unpaired label"
+        }),
+    );
+    let out = show(&ctx, &mut c, 0., false, None);
+    assert!(painted(&out, "future reason").is_some());
+    assert!(painted(&out, "example ...").is_some());
+    let gate_id = "legacy".to_owned();
+    let allow = center(&out, crate::tr("Allow once")).unwrap();
+    let deny = center(&out, crate::tr("Deny")).unwrap();
+    assert_eq!(
+        click(&ctx, &mut c, allow),
+        Some(super::MessageAction::ApproveGate {
+            gate_id: gate_id.clone()
+        })
+    );
+    assert_eq!(
+        click(&ctx, &mut c, deny),
+        Some(super::MessageAction::DenyGate { gate_id })
     );
 }
 

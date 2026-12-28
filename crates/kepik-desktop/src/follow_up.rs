@@ -108,6 +108,7 @@ impl Desktop {
     pub(super) fn ready_to_send(&self) -> bool {
         !self.threads.blocking()
             && self.online
+            && self.permissions.error.is_empty()
             && !self.controls_locked()
             && !self.override_indeterminate_block
             && !self.conversation.blocked()

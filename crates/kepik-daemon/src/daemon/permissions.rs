@@ -508,10 +508,15 @@ impl ApprovalScopeKey {
             }
         }
 
-        let preview_line = preview
-            .and_then(|prev| prev.lines().next())
-            .map(str::trim)
-            .filter(|line| !line.is_empty())?;
+        // The entire preview must identify one command. A first line or a
+        // redacted value cannot describe the scope of a future approval.
+        let preview_line = preview?.trim();
+        if preview_line.is_empty()
+            || preview_line.contains(['\n', '\r'])
+            || preview_line.contains("[redacted")
+        {
+            return None;
+        }
         let preview_cmd = strip_command_prefix(preview_line).unwrap_or(preview_line);
         Self::from_command(preview_cmd)
     }
@@ -934,6 +939,19 @@ mod tests {
             assert!(
                 ApprovalScopeKey::from_description_and_preview(desc, preview).is_none(),
                 "expected None for opaque/generic approval ({desc:?}, {preview:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn multi_line_or_redacted_exec_preview_is_never_a_session_grant() {
+        for preview in [
+            "git status\nGet-Date",
+            "git status\rGet-Date",
+            "git status [redacted:secret-marked-by-user]",
+        ] {
+            assert!(
+                ApprovalScopeKey::from_approval("exec", "exec execution", Some(preview)).is_none()
             );
         }
     }

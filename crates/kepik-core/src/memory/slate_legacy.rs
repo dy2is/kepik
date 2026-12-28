@@ -580,7 +580,9 @@ pub(super) fn runtime_lines(runtime: &SlateRuntimeView, native: bool) -> Vec<Str
             parts.push(format!("{} requests used (no cap)", tb.requests));
         }
         if let Some(max) = tb.no_effect_max {
-            if max != 0 {
+            // A zero counter can suggest the chat needs a side effect before
+            // any work has even started. Keep the legacy rendering stable.
+            if max != 0 && (!native || tb.no_effect > 0) {
                 parts.push(format!(
                     "{}/{} steps without a verified effect",
                     tb.no_effect, max

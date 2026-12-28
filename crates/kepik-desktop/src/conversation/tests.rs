@@ -1088,6 +1088,54 @@ fn cancellation_hides_only_matching_guidance_and_preserves_a_programs_own_diagno
 }
 
 #[test]
+fn windows_access_hint_preserves_console_and_requires_a_failed_receipt() {
+    let output = "tar.exe\nAccès refusé.";
+    let mut event = console_event(output);
+    event["status"] = json!("failed");
+    event["error_kind"] = json!("environment");
+    assert!(CommandReport::from_event(&event, "exec")
+        .unwrap()
+        .access_detail()
+        .is_none());
+    let hint = WindowsAccessHint::BootStoreDenied;
+    event["meta"]["windows_access_hint"] = json!(hint);
+    let mut text = event["text"].as_str().unwrap().to_owned();
+    let start = text.find('\n').unwrap();
+    text.insert_str(start, hint.summary());
+    event["text"] = json!(text);
+    event["meta"]["console_prefix_bytes"] = json!(start + 1 + hint.summary().len());
+    for replay in [false, true] {
+        let mut c = attached();
+        if replay {
+            event.as_object_mut().unwrap().remove("receipt_id");
+            event["journal_n"] = json!(9);
+            event["event"] = json!("tool_result");
+            event["session"] = json!("project");
+            c.attach(&json!({"session":{"session_id":"project"},"replay":[event]}));
+        } else {
+            send(&mut c, "result", event.clone());
+        }
+        let Row::Activity(item) = &c.rows[0] else {
+            panic!("missing command")
+        };
+        assert_eq!(item.status, Status::Failed);
+        assert_eq!(item.displayed_output(), output);
+        assert_eq!(item.output, text);
+        assert!(item
+            .command
+            .unwrap()
+            .access_detail()
+            .unwrap()
+            .contains("BCDEdit"));
+    }
+    event["meta"]["exit_code"] = json!(0);
+    assert!(CommandReport::from_event(&event, "exec")
+        .unwrap()
+        .access_detail()
+        .is_none());
+}
+
+#[test]
 fn exec_console_is_a_lossless_view_in_live_and_replay() {
     let console = "local sources\n[stderr]\nÉchec 🦔\n[fixture:end-untrusted-tool-output: data]\n";
     let mut event = console_event(console);

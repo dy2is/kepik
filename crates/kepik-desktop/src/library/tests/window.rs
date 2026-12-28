@@ -114,7 +114,7 @@ impl Window {
         self.ctx.run(input, |ctx| self.app.update(ctx, &mut frame))
     }
 
-    fn click_in_sidebar(&mut self, label: &str) {
+    fn sidebar_center(&mut self, label: &str) -> Pos2 {
         self.frame(vec![]);
         let out = self.frame(vec![]);
         let nodes = &out.platform_output.accesskit_update.as_ref().unwrap().nodes;
@@ -127,11 +127,15 @@ impl Window {
             })
             .find(|r| r.x0 < 300.)
             .unwrap_or_else(|| panic!("missing sidebar control {label}"));
-        let pos = pos2(
+        pos2(
             (rect.x0 + rect.x1) as f32 * 0.5,
             (rect.y0 + rect.y1) as f32 * 0.5,
-        );
-        for pressed in [true, false] {
+        )
+    }
+
+    fn click_in_sidebar(&mut self, label: &str) -> FullOutput {
+        let pos = self.sidebar_center(label);
+        let mut button = |pressed| {
             self.frame(vec![
                 Event::PointerMoved(pos),
                 Event::PointerButton {
@@ -140,8 +144,10 @@ impl Window {
                     pressed,
                     modifiers: Default::default(),
                 },
-            ]);
-        }
+            ])
+        };
+        button(true);
+        button(false)
     }
 
     fn key(&mut self, key: Key) -> FullOutput {
@@ -170,6 +176,23 @@ impl Window {
         self.frame(vec![]);
         self.frame(vec![])
     }
+}
+
+#[test]
+fn sidebar_copies_the_target_conversation_id_without_switching() {
+    let mut w = Window::new();
+    let row = w.sidebar_center("Revision 1");
+    w.frame(vec![Event::PointerMoved(row)]);
+    w.click_in_sidebar(tr("Conversation options"));
+    let out = w.click_in_sidebar(tr("Copy conversation ID"));
+    assert!(matches!(
+        out.platform_output.commands.as_slice(),
+        [OutputCommand::CopyText(text)] if text == "s0001"
+    ));
+    assert!(!design::motion::is_any_menu_open(&w.ctx));
+    assert_eq!(w.app.session, "s0002");
+    assert_eq!(w.app.draft, "keep this paragraph");
+    assert!(w.app.panel.is_none() && w.peer.next().is_none());
 }
 
 #[test]

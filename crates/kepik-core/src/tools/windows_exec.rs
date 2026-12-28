@@ -337,35 +337,25 @@ fn quote(s: &str) -> String {
     arg
 }
 
-// Keep the wrapper constant. MXC supplies the program as data and the shell
-// removes it before parsing so children cannot inherit the command text.
-// PowerShell initializes its automatic home and drive provider from the
-// disposable startup profile. Align both with the persistent project home.
+// Both launchers use the same statement and exit-status handling. Profile
+// setup is selected by a fixed prefix, never by inherited environment data.
+// The shell removes the separate source variable before invoking any child.
 const EXEC_SOURCE: &str = "KEPIK_EXEC_SOURCE";
-const POWERSHELL_RUNNER: &str = include_str!("windows_exec/runner.ps1");
-// Lightweight UTF-8 wrapper for TrustedHost PowerShell execution: reads the
-// command from KEPIK_EXEC_SOURCE, removes the env var before invoking, and
-// preserves the exact native or cmdlet exit code without turning exit-0 native
-// stderr (`NativeCommandError` / `NativeCommandErrorMessage`) into failure.
-const TRUSTED_POWERSHELL_WRAPPER: &str = concat!(
-    "$ErrorActionPreference = 'Continue'; ",
-    "$utf8 = [System.Text.UTF8Encoding]::new($false); ",
-    "[Console]::InputEncoding = $utf8; ",
-    "[Console]::OutputEncoding = $utf8; ",
-    "$OutputEncoding = $utf8; ",
-    "$__src = $env:KEPIK_EXEC_SOURCE; ",
-    "Remove-Item Env:KEPIK_EXEC_SOURCE -ErrorAction SilentlyContinue; ",
-    "$Error.Clear(); ",
-    "$global:LASTEXITCODE = 0; ",
-    "& ([ScriptBlock]::Create($__src)); ",
-    "$__ok = $?; ",
-    "if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; ",
-    "if (-not $__ok) { ",
-    "$__last = if ($Error.Count -gt 0) { $Error[0].FullyQualifiedErrorId } else { $null }; ",
-    "if ($__last -notin 'NativeCommandError','NativeCommandErrorMessage') { exit 1 }; ",
-    "}; ",
-    "exit 0"
+const POWERSHELL_RUNNER: &str = concat!(
+    "$private:KepikIsolated = $true\n",
+    include_str!("windows_exec/runner.ps1")
 );
+const TRUSTED_POWERSHELL_WRAPPER: &str = concat!(
+    "$private:KepikIsolated = $false\n",
+    include_str!("windows_exec/runner.ps1")
+);
+const TRUSTED_POWERSHELL_ARGS: [&str; 5] = [
+    "-NoLogo",
+    "-NoProfile",
+    "-NonInteractive",
+    "-Command",
+    TRUSTED_POWERSHELL_WRAPPER,
+];
 
 /// Only accept versioned editor installations explicitly on the user's PATH.
 /// Never export PATH itself, the Hub, a parent folder or a profile directory.
@@ -537,40 +527,118 @@ fn network_policy_matches_the_configured_mode() {
     assert_eq!(invalid.egress.unwrap().default, Some(NetworkAction::Deny));
 }
 
+#[cfg(test)]
+fn trusted_test_shells() -> Vec<PathBuf> {
+    let mut shells = vec![find_trusted_powershell().expect("PowerShell required for host tests")];
+    let windows_ps = system_dir().unwrap().join(SHELL);
+    if windows_ps.is_file() && !shells.contains(&windows_ps) {
+        shells.push(windows_ps);
+    }
+    shells
+}
+
+#[cfg(test)]
+fn run_trusted_fixture(shell: &Path, source: &str) -> std::process::Output {
+    use std::os::windows::process::CommandExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("host-home");
+    let output = std::process::Command::new(shell)
+        .args(TRUSTED_POWERSHELL_ARGS)
+        .current_dir(dir.path())
+        .env(EXEC_SOURCE, source)
+        .env("HOME", &home)
+        .env("APPDATA", dir.path().join("host-roaming"))
+        .env("LOCALAPPDATA", dir.path().join("host-local"))
+        .env("ProgramData", dir.path().join("host-data"))
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .unwrap();
+    assert!(!home.exists(), "host command initialized an MXC profile");
+    output
+}
+
 #[test]
 fn trusted_powershell_wrapper_preserves_exit_codes_and_ignores_exit_zero_native_stderr() {
-    assert!(TRUSTED_POWERSHELL_WRAPPER.contains("$Error.Clear();"));
-    assert!(TRUSTED_POWERSHELL_WRAPPER.contains("$__ok = $?;"));
-    assert!(TRUSTED_POWERSHELL_WRAPPER
-        .contains("if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE };"));
-    assert!(TRUSTED_POWERSHELL_WRAPPER.contains("'NativeCommandError','NativeCommandErrorMessage'"));
+    for shell in trusted_test_shells() {
+        for (src, code) in [
+            (
+                r#"cmd.exe /d /c "echo informational stderr 1>&2 & exit 0""#,
+                0,
+            ),
+            (r#"cmd.exe /d /c "echo warning 1>&2 & exit 0" 2>&1"#, 0),
+            ("cmd.exe /d /c exit 7", 7),
+            ("Get-Item '__nonexistent_kepik_probe_path__'", 1),
+        ] {
+            let result = run_trusted_fixture(&shell, src);
+            assert_eq!(
+                result.status.code(),
+                Some(code),
+                "{shell:?} {src} {result:?}"
+            );
+        }
+    }
+}
 
-    if let Ok(shell) = find_trusted_powershell() {
-        let run = |src: &str| {
-            std::process::Command::new(&shell)
-                .args([
-                    "-NoLogo",
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    TRUSTED_POWERSHELL_WRAPPER,
-                ])
-                .env(EXEC_SOURCE, src)
-                .output()
+#[test]
+fn trusted_powershell_stops_unhandled_failures_before_follow_up_commands() {
+    for shell in trusted_test_shells() {
+        for (src, code) in [
+            (
+                "cmd.exe /d /c exit 18; 'unexpected'; cmd.exe /d /c exit 0",
+                18,
+            ),
+            ("Get-Item missing; 'unexpected'; cmd.exe /d /c exit 0", 1),
+            (
+                r#"cmd.exe /d /c "echo warning 1>&2 & exit 23" 2>&1 | Out-String; 'unexpected'; cmd.exe /d /c exit 0"#,
+                23,
+            ),
+        ] {
+            let result = run_trusted_fixture(&shell, src);
+            assert_eq!(
+                result.status.code(),
+                Some(code),
+                "{shell:?} {src} {result:?}"
+            );
+            assert!(
+                !String::from_utf8_lossy(&result.stdout).contains("unexpected"),
+                "{result:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn trusted_powershell_keeps_host_profile_optional_queries_and_explicit_handlers() {
+    for shell in trusted_test_shells() {
+        let result = run_trusted_fixture(
+            &shell,
+            r#"
+            if ($env:KEPIK_EXEC_SOURCE -or $env:USERPROFILE -eq $env:HOME) { exit 61 }
+            if ([IO.Path]::GetFileName($env:APPDATA) -ne 'host-roaming') { exit 62 }
+            if ([IO.Path]::GetFileName($env:LOCALAPPDATA) -ne 'host-local') { exit 63 }
+            Get-Command __kepik_missing_optional_tool__ -ErrorAction SilentlyContinue | Select-Object Name
+            cmd.exe /d /c exit 17
+            if ($LASTEXITCODE -ne 17) { exit 64 }
+            Write-Output 'résultat 🦔'
+            cmd.exe /d /c exit 19
+            if (!$?) { [Console]::Error.WriteLine('traité'); exit 0 }
+            exit 65
+        "#,
+        );
+        assert_eq!(result.status.code(), Some(0), "{shell:?} {result:?}");
+        assert!(
+            std::str::from_utf8(&result.stdout)
                 .unwrap()
-        };
-
-        // Native command writing to stderr with exit code 0 must succeed (0).
-        let stderr_ok = run("cmd.exe /c \"echo informational stderr 1>&2 & exit 0\"");
-        assert_eq!(stderr_ok.status.code(), Some(0));
-
-        // Non-zero native exit code must be preserved verbatim.
-        let native_fail = run("cmd.exe /c \"exit 7\"");
-        assert_eq!(native_fail.status.code(), Some(7));
-
-        // Failing PowerShell cmdlet with $LASTEXITCODE == 0 must still fail (1).
-        let cmdlet_fail = run("Get-Item '__nonexistent_kepik_probe_path__'");
-        assert_eq!(cmdlet_fail.status.code(), Some(1));
+                .contains("résultat 🦔"),
+            "{result:?}"
+        );
+        assert!(
+            std::str::from_utf8(&result.stderr)
+                .unwrap()
+                .contains("traité"),
+            "{result:?}"
+        );
     }
 }
 
@@ -1067,20 +1135,14 @@ fn spawn_trusted_host(
 ) -> io::Result<(Child, ProcessTreeGuard)> {
     let job = Arc::new(JobObject::new()?);
     let mut cmd = tokio::process::Command::new(shell);
-    cmd.args([
-        "-NoLogo",
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        TRUSTED_POWERSHELL_WRAPPER,
-    ])
-    .current_dir(cwd)
-    .env(EXEC_SOURCE, command)
-    .env("PYTHONIOENCODING", "utf-8")
-    .stdin(std::process::Stdio::null())
-    .stdout(std::process::Stdio::piped())
-    .stderr(std::process::Stdio::piped())
-    .creation_flags(CREATE_NO_WINDOW);
+    cmd.args(TRUSTED_POWERSHELL_ARGS)
+        .current_dir(cwd)
+        .env(EXEC_SOURCE, command)
+        .env("PYTHONIOENCODING", "utf-8")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW);
     let mut child = cmd.spawn()?;
     if let Some(raw_handle) = child.raw_handle() {
         if let Err(err) = job.assign(raw_handle as HANDLE) {

@@ -1,11 +1,18 @@
 $ErrorActionPreference='Stop'
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
 $OutputEncoding=[Console]::OutputEncoding
-$env:USERPROFILE=$env:HOME
-$env:APPDATA=$env:HOME+'\AppData\Roaming'
-$env:LOCALAPPDATA=$env:HOME+'\AppData\Local'
-Set-Variable -Name HOME -Scope Global -Value $env:HOME -Force
-(Get-PSProvider FileSystem).Home=$env:HOME
+if ($private:KepikIsolated) {
+    # MXC starts with a disposable profile. Point PowerShell at the project home.
+    $env:USERPROFILE=$env:HOME
+    $env:APPDATA=$env:HOME+'\AppData\Roaming'
+    $env:LOCALAPPDATA=$env:HOME+'\AppData\Local'
+    Set-Variable -Name HOME -Scope Global -Value $env:HOME -Force
+    (Get-PSProvider FileSystem).Home=$env:HOME
+} else {
+    [Console]::InputEncoding=[Console]::OutputEncoding
+    $Error.Clear()
+    $global:LASTEXITCODE = 0
+}
 
 $private:program = & {
     $source = $env:KEPIK_EXEC_SOURCE
@@ -137,11 +144,13 @@ $private:program = & {
 }
 if ($null -eq $private:program) { exit 1 }
 try {
-    # Create one level at a time, inside MXC, only after successful parsing.
-    # Do not initialize a child of a junction, even in a writable location.
-    foreach ($directory in @($env:ProgramData, $env:HOME, ($env:HOME+'\AppData'), $env:APPDATA, $env:LOCALAPPDATA)) {
-        $info = [IO.Directory]::CreateDirectory($directory)
-        if ($info.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'A tool profile directory is a reparse point' }
+    if ($private:KepikIsolated) {
+        # Create one level at a time, inside MXC, only after successful parsing.
+        # Do not initialize a child of a junction, even in a writable location.
+        foreach ($directory in @($env:ProgramData, $env:HOME, ($env:HOME+'\AppData'), $env:APPDATA, $env:LOCALAPPDATA)) {
+            $info = [IO.Directory]::CreateDirectory($directory)
+            if ($info.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'A tool profile directory is a reparse point' }
+        }
     }
     & $private:program
 } catch {

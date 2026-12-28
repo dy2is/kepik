@@ -665,7 +665,7 @@ impl Desktop {
                 });
             });
         if before != self.prefs {
-            if before.launch_differs(&self.prefs) {
+            if before.launch_differs(&self.prefs) || before.permissions_differ(&self.prefs) {
                 if !self.can_change_access() || !self.persist_preferences() {
                     self.prefs = before;
                 } else {
@@ -673,7 +673,10 @@ impl Desktop {
                         self.prefs.apply(ctx);
                         self.refresh_theme(ctx);
                     }
-                    if self.project.is_some() {
+                    let restart = self.project.is_some()
+                        && (!self.online || before.needs_relaunch(&self.prefs));
+                    self.apply_saved_access(before, restart);
+                    if restart {
                         self.restart_bridge(ctx);
                     }
                 }

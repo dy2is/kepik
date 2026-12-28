@@ -6,6 +6,7 @@ mod archive;
 enum Action {
     Pin,
     Rename,
+    CopyId,
     Archive,
 }
 
@@ -20,6 +21,7 @@ fn actions(ui: &mut Ui, t: Theme, row: &Row) -> Option<Action> {
             (ic::PIN, tr("Pin"), Action::Pin)
         },
         (ic::PENCIL_SIMPLE, tr("Rename"), Action::Rename),
+        (ic::COPY, tr("Copy conversation ID"), Action::CopyId),
         if row.archived {
             (ic::UNARCHIVE, tr("Restore"), Action::Archive)
         } else {
@@ -108,6 +110,7 @@ impl Desktop {
             Action::Pin => {
                 self.apply_mark(&row.id, Change::Pin(!row.pinned));
             }
+            Action::CopyId => ui.ctx().copy_text(row.id.clone()),
             Action::Archive => self.set_archive(&row.id, !row.archived),
         }
     }

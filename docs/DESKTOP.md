@@ -19,6 +19,7 @@ Open **Conversations** with **Ctrl+K** or the search icon. Results include conve
 - Type remembered words from a title, an accepted message or a completed answer. Quote a phrase to retain its order. Search folds case, common Latin accents and ligatures. It also checks local titles and drafts from this window. A matching message can take you directly to its turn.
 - Use the scope filter to narrow the results to a folder or to conversations without a folder. A scope filter changes the results, never the active file grant. Use **Archived** for archived threads. A matching archived conversation can also appear in a text search.
 - Use the arrows in the field and press Enter to open the highlighted item. Use **Conversation options**, right-click or Shift+F10 on a focused saved row to pin, rename, archive or restore. Clear a title to use the default preview. **Undo** restores the latest archived conversation.
+- Choose **Conversation options → Copy conversation ID** in the sidebar or search results to copy the saved conversation’s full ID without opening it.
 - Use **Back to results** after following a match to return to the same words, filters and highlighted conversation, even after the list changes order.
 - A failure or partial scan has its own message. **Try again** keeps the search and the draft. Every outgoing page is checked for changes, including originals used to group continuations. A stale query is retried once. The service publishes up to 65,536 results. Narrow the terms when a broad query reaches the limit.
 
@@ -30,7 +31,7 @@ If Kepik cannot confirm delivery, the words remain in your draft. Check the conv
 
 ## Working in a project
 
-Open **Settings → Project and tools → Access and sandbox** to choose [what files and commands can reach](SETTINGS.md#desktop-file-and-command-access). The default confines changes to the selected directory. One composer handles questions, file work and follow-ups. The paperclip inserts a path into the draft without uploading file contents. Sending a request can transmit the prompt and tool results to the selected provider.
+Open **Settings → Project and tools → Permissions** to choose [what files and commands can reach](SETTINGS.md#desktop-file-and-command-access). The default confines changes to the selected directory. One composer handles questions, file work and follow-ups. The paperclip inserts a path into the draft without uploading file contents. Sending a request can transmit the prompt and tool results to the selected provider.
 
 In an authorized project, Desktop enables native delegation by default on connections that support tools. Each accepted `spawn` call starts one bounded subagent within the parent's permissions and can consume additional provider tokens. Set `KEPIK_SUBAGENTS=off` before starting Desktop to disable delegation. The terminal launcher and standalone daemon still require explicit opt-in. Use the disclosure next to a conversation or select an active subagent to read its progress. Return to the parent to continue writing. The parent keeps its draft.
 
@@ -50,7 +51,9 @@ Desktop preferences live in the Kepik config directory in `desktop.json`. The da
 
 ## Message actions
 
-Hover over a message or tab to its controls. **Copy** keeps the original Markdown.
+Hover over a message or tab to its controls. Reply actions stay below the reply and scroll with it. Prompt actions sit beside the bubble when space permits and below it on narrow displays. **Copy** keeps the original Markdown.
+
+When reading earlier messages, choose **Latest** below the transcript to return to the end.
 
 - **Edit** moves your prompt back into the composer in the same conversation. Kepik archives that turn and all later turns locally. Edit the text and send it when ready. Save or clear any existing draft first. If the connection drops before the edit is confirmed, review the reloaded history. The selected text stays in this window. A reload never repeats the edit.
 - **Branch** under a final reply starts a separate conversation including that reply. The original conversation and its draft stay available.

@@ -783,6 +783,15 @@ fn reset_preferences_syncs_global_permissions_when_bridge_not_restarted() {
         let out = ctx.run(input, |ctx| {
             CentralPanel::default().show(ctx, |ui| app.reset_preferences_button(ui, false));
         });
+        if app.prefs != prefs {
+            assert!(!prefs.needs_relaunch(&app.prefs));
+            assert!(
+                peer.next().is_none(),
+                "must persist the selection before sync"
+            );
+            app.apply_saved_access(prefs, false);
+            break;
+        }
         let tree = out.platform_output.accesskit_update.unwrap();
         let button = tree
             .nodes
@@ -804,4 +813,67 @@ fn reset_preferences_syncs_global_permissions_when_bridge_not_restarted() {
     assert_eq!(params["scope"], "global");
     assert_eq!(params["mode"], "auto");
     assert_eq!(params["allow_read_outside_project"], false);
+}
+
+#[test]
+fn live_permission_updates_refresh_the_inherited_mode_and_keep_the_bridge() {
+    use crate::permissions::PermissionMode;
+    let (bridge, mut peer) = bridge::fixture::pair();
+    let ctx = Context::default();
+    let mut app = Desktop::with_bridge(
+        &ctx,
+        PathBuf::from("chosen"),
+        bridge,
+        Preferences::default(),
+    );
+    app.online = true;
+    app.session = "inherited".into();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("desktop.json");
+    for mode in [
+        PermissionMode::FullAccess,
+        PermissionMode::Ask,
+        PermissionMode::Auto,
+    ] {
+        let before = app.prefs;
+        app.prefs.set_permission_mode(mode);
+        assert!(!before.needs_relaunch(&app.prefs));
+        app.prefs.write(&path).unwrap();
+        let saved: Preferences = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved.permission_mode, mode);
+        app.apply_saved_access(before, false);
+        assert_eq!(app.permissions.mode, before.permission_mode);
+        assert!(!app.can_change_access());
+        let (id, method, params) = peer.next().unwrap();
+        assert_eq!(method, "permissions");
+        assert_eq!(params["scope"], "global");
+        assert_eq!(params["mode"], mode.wire_name());
+        peer.reply(
+            id,
+            &method,
+            Ok(json!({"scope":"global","mode":mode.wire_name()})),
+        );
+        app.receive(&ctx);
+        assert_eq!(app.permissions.mode, mode);
+        assert!(!app.permissions.is_override);
+        assert_eq!(peer.next().unwrap().1, "capabilities");
+        assert!(peer.next().is_none());
+    }
+
+    // Resetting other startup options still needs a replacement bridge.
+    let mut before = app.prefs;
+    before.set_permission_mode(PermissionMode::FullAccess);
+    before.review_enabled = Some(true);
+    app.prefs = Preferences::default();
+    assert!(before.needs_relaunch(&app.prefs));
+    app.apply_saved_access(before, true);
+    assert!(peer.next().is_none());
+    assert!(app.sync_permissions_on_ready);
+    assert_eq!(app.launch_prefs().pending_mode, Some(PermissionMode::Auto));
+    assert_eq!(app.launch_prefs().exec_net_full, Some(false));
+    peer.push(bridge::Notice::Ready);
+    app.receive(&ctx);
+    let (_, method, params) = peer.next().unwrap();
+    assert_eq!(method, "permissions");
+    assert_eq!(params["mode"], "auto");
 }

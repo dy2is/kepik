@@ -71,6 +71,8 @@ fn retired_workers() -> &'static Mutex<Vec<JoinHandle<()>>> {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LaunchPrefs {
     pub access: AccessLevel,
+    pub ask: bool,
+    pub pending_mode: Option<crate::permissions::PermissionMode>,
     pub exec_net_full: Option<bool>,
     pub exec_root_machine: bool,
     pub subagents_enabled: Option<bool>,
@@ -92,6 +94,8 @@ impl LaunchPrefs {
     pub fn from_prefs(prefs: &Preferences) -> Self {
         Self {
             access: prefs.effective_access(),
+            ask: prefs.permission_mode == crate::permissions::PermissionMode::Ask,
+            pending_mode: None,
             exec_net_full: prefs.exec_net_full,
             exec_root_machine: prefs.machine_commands(),
             subagents_enabled: prefs.subagents_enabled,
@@ -472,7 +476,11 @@ async fn supervise(
         exec_net_inherited.as_deref(),
         prefs,
     );
-    let expected = LaunchScope::configured(&command, prefs.access);
+    let mut expected = LaunchScope::configured(&command, prefs.access);
+    expected.ask = prefs.ask && cwd.is_some() && prefs.access == AccessLevel::Project;
+    if cwd.is_some() && prefs.access != AccessLevel::ReadOnly {
+        expected.pending_mode = prefs.pending_mode;
+    }
     command.kill_on_drop(true);
     let mut child = command
         .spawn()
@@ -515,6 +523,8 @@ async fn supervise(
 #[derive(Clone, Copy, Default)]
 struct LaunchScope {
     access: AccessLevel,
+    ask: bool,
+    pending_mode: Option<crate::permissions::PermissionMode>,
     full_network: bool,
     machine_commands: bool,
 }
@@ -529,13 +539,34 @@ impl LaunchScope {
         };
         Self {
             access,
+            ask: false,
+            pending_mode: None,
             full_network: is("KEPIK_EXEC_NET", "full"),
             machine_commands: is("KEPIK_EXEC_ROOT", "machine"),
         }
     }
 
     fn accepts(self, report: &Value, folderless: bool) -> bool {
-        if !scope_matches(report, folderless, self.access) {
+        if self.ask {
+            // Ask is launched with a project binding, but the live daemon
+            // reports the narrower staged posture of the saved preference.
+            if folderless
+                || self.access != AccessLevel::Project
+                || report["folderless"] != false
+                || report["effects_posture"] != "staged"
+                || report["tools_posture"] != "staged"
+                || report["sandbox"]["network"] != "isolated"
+                || !report["approval_required_tools"]
+                    .as_array()
+                    .is_some_and(|tools| {
+                        ["write", "edit"]
+                            .iter()
+                            .all(|name| tools.iter().any(|tool| tool == *name))
+                    })
+            {
+                return false;
+            }
+        } else if !scope_matches(report, folderless, self.access) {
             return false;
         }
         let sandbox = &report["sandbox"];
@@ -557,7 +588,7 @@ impl LaunchScope {
         };
         sandbox["network"] == network
             && sandbox["command_root"] == root
-            && (!has_exec || (!folderless && self.access != AccessLevel::ReadOnly))
+            && (!has_exec || (!self.ask && !folderless && self.access != AccessLevel::ReadOnly))
     }
 }
 
@@ -594,11 +625,26 @@ async fn handshake(
     let version = probe(&mut socket, "version", json!({})).await?;
     if version["protocol"] != kepik_types::PROTOCOL
         || version["schema_version"] != kepik_types::SCHEMA_VERSION
-        || !expected.accepts(
-            &probe(&mut socket, "capabilities", json!({})).await?,
-            cwd.is_none(),
-        )
     {
+        return Err(INVALID.into());
+    }
+    let capabilities = probe(&mut socket, "capabilities", json!({})).await?;
+    let mut pending = expected.pending_mode;
+    if expected.ask && cwd.is_some() && capabilities["effects_posture"] == "project" {
+        pending = Some(crate::permissions::PermissionMode::Ask);
+    }
+    if pending.is_some() {
+        // Authenticate the requested launch scope before sending a control
+        // token. The live report may still reflect the previous default.
+        let launch = LaunchScope {
+            ask: false,
+            ..expected
+        };
+        let configured = probe(&mut socket, "capabilities", json!({"scope":"launch"})).await?;
+        if cwd.is_none() || !launch.accepts(&configured, false) {
+            return Err(INVALID.into());
+        }
+    } else if !expected.accepts(&capabilities, cwd.is_none()) {
         return Err(INVALID.into());
     }
     if let Some(expected) = cwd {
@@ -612,6 +658,19 @@ async fn handshake(
         .await?;
         if report["effects_workspace"] != expected {
             return Err("The selected folder changed. Choose it again.".into());
+        }
+    }
+    if let Some(mode) = pending {
+        let mut change = json!({"scope":"global","mode":mode.wire_name()});
+        if mode == crate::permissions::PermissionMode::Auto {
+            change["allow_network_in_auto"] = json!(expected.full_network);
+        }
+        let ack = probe(&mut socket, "permissions", change).await?;
+        if ack["scope"] != "global"
+            || ack["mode"] != mode.wire_name()
+            || !expected.accepts(&probe(&mut socket, "capabilities", json!({})).await?, false)
+        {
+            return Err(INVALID.into());
         }
     }
     Ok(socket)

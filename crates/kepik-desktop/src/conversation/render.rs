@@ -1,6 +1,6 @@
 //! Material transcript. Reserve tonal containment for the prompt, code and
 //! related tool calls. Keep the answer itself on the reading surface.
-use super::{Activity, Conversation, PendingApproval, Row, Status};
+use super::{Activity, CommandReport, Conversation, PendingApproval, Row, Status};
 use crate::design::icons as icon;
 use crate::design::{
     control, elide,
@@ -10,7 +10,7 @@ use crate::design::{
     },
     shape, symbol, type_scale as ty, Interaction, Kind, Theme,
 };
-use crate::{emoji::label, tr};
+use crate::{emoji::label, permissions::PermissionMode, tr};
 use egui::{
     pos2, text::LayoutJob, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame,
     Id, Layout, Margin, Rect, Response, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit,
@@ -32,10 +32,35 @@ use viewport::{hidden, PrevRow, RowState};
 struct ActionTarget<'a> {
     row: usize,
     message: Rect,
-    avail: Rect,
+    slot: Rect,
     mine: bool,
     turn: Option<&'a str>,
     can_override: bool,
+}
+
+const ACTION_SIZE: f32 = 34.;
+const ACTION_GAP: f32 = 6.;
+
+// Measure the largest possible strip with the row, independent of hover,
+// animation and whether the current connection permits branching.
+fn reserve_actions(ui: &mut Ui, message: Rect, mine: bool) -> Rect {
+    let width = ACTION_SIZE * if mine { 2. } else { 3. };
+    let size = vec2(width, ACTION_SIZE);
+    if mine && message.left() - ui.max_rect().left() >= width + ACTION_GAP {
+        return Rect::from_min_size(
+            message.left_bottom() - vec2(width + ACTION_GAP, ACTION_SIZE),
+            size,
+        );
+    }
+
+    let left = if mine {
+        message.right() - width
+    } else {
+        message.left()
+    };
+    let slot = Rect::from_min_size(pos2(left, message.bottom() + ACTION_GAP), size);
+    ui.add_space((slot.bottom() - ui.cursor().top()).max(0.));
+    slot
 }
 
 impl Conversation {
@@ -44,6 +69,16 @@ impl Conversation {
         ui: &mut Ui,
         theme: &Theme,
         available: bool,
+    ) -> Option<super::MessageAction> {
+        self.show_with_approval_mode(ui, theme, available, None)
+    }
+
+    pub(crate) fn show_with_approval_mode(
+        &mut self,
+        ui: &mut Ui,
+        theme: &Theme,
+        available: bool,
+        mode: Option<PermissionMode>,
     ) -> Option<super::MessageAction> {
         let mut action = None;
         let can_review = available && self.can_review_reply();
@@ -65,15 +100,20 @@ impl Conversation {
         let minimized = is_window_minimized(ui.ctx());
         let animate = self.options.smooth && t.motion && active && !minimized;
         self.ink.advance(now, animate && self.streaming.is_some());
+        // Use the full height to decide when to show Latest, so its own
+        // footer cannot change the threshold or keep itself on screen.
+        let history = ui.available_rect_before_wrap();
+        let latest_footer = self.show_latest && history.height() >= 112.;
+        let scroll_height = history.height() - if latest_footer { 48. } else { 0. };
         let scroll = ScrollArea::vertical()
             .id_salt(("transcript", &self.session))
+            .max_height(scroll_height)
             // egui's sticky end otherwise overrides a search target when an
             // old transcript first opens, or when moving away from Latest.
             .stick_to_bottom(self.reveal.is_none() && reveal.is_none())
             .animated(t.motion)
             .auto_shrink([false, false])
             .show_viewport(ui, |ui, viewport| {
-                let scroll_clip = ui.clip_rect();
                 let width = (ui.available_width() - 32.).clamp(1., 760.);
                 self.layout_cache
                     .sync(ui, width, self.options, self.rows.len());
@@ -230,7 +270,6 @@ impl Conversation {
                                 };
                                 ui.push_id((&self.session, i), |ui| match &mut self.rows[i] {
                                     Row::User(s) => {
-                                        let avail = ui.available_rect_before_wrap();
                                         let atts = self
                                             .user_attachments
                                             .get(&i)
@@ -246,7 +285,7 @@ impl Conversation {
                                         action_targets.push(ActionTarget {
                                             row: i,
                                             message: bubble,
-                                            avail,
+                                            slot: reserve_actions(ui, bubble, true),
                                             mine: true,
                                             turn: branch(),
                                             can_override: false,
@@ -254,7 +293,6 @@ impl Conversation {
                                         state.prev_row = PrevRow::User;
                                     }
                                     Row::Assistant(s) if !s.is_empty() => {
-                                        let avail = ui.available_rect_before_wrap();
                                         let top = ui.cursor().top();
                                         if self.streaming == Some(i) && animate {
                                             prose::live_answer(ui, t, s, &self.ink);
@@ -270,7 +308,7 @@ impl Conversation {
                                         action_targets.push(ActionTarget {
                                             row: i,
                                             message,
-                                            avail,
+                                            slot: reserve_actions(ui, message, false),
                                             mine: false,
                                             turn,
                                             // Only the latest closed turn may be overridden.
@@ -432,7 +470,7 @@ impl Conversation {
                                 &self.session,
                             );
                             if !show_recovery {
-                                if let Some(a) = self.render_approval_cards(ui, t) {
+                                if let Some(a) = self.render_approval_cards(ui, t, mode) {
                                     action = Some(a);
                                 }
                                 if self.pending_approvals.is_empty() {
@@ -475,8 +513,13 @@ impl Conversation {
                             if available && self.reportable() && self.report_slot(ui, t) {
                                 action = Some(super::MessageAction::ReportProblem);
                             }
-                            // Render floating hover action strips last so they paint and hit-test
-                            // cleanly above adjacent rows without mutating transcript height.
+                            // Keep the action scopes from pulling the transcript cursor
+                            // (and its bottom padding or Latest jump) back up to a button.
+                            let mut controls = ui.new_child(
+                                UiBuilder::new()
+                                    .id_salt("message-actions")
+                                    .max_rect(ui.min_rect()),
+                            );
                             for target in action_targets {
                                 let text = match &self.rows[target.row] {
                                     Row::User(s) | Row::Assistant(s) => s.as_str(),
@@ -488,23 +531,15 @@ impl Conversation {
                                 let copied = self
                                     .copied_action
                                     .is_some_and(|(r, until)| r == target.row && now < until);
-                                let prev_bar = self.action_bar_rects.get(&target.row).copied();
-                                let (mounted, settled_bar, bar_action) = render_action_bar(
-                                    ui,
+                                let (mounted, bar_action) = render_action_bar(
+                                    &mut controls,
                                     t,
                                     id,
-                                    scroll_clip,
                                     &target,
                                     text,
                                     copied,
-                                    prev_bar,
                                     &mut copied_hit,
                                 );
-                                if let Some(rect) = settled_bar {
-                                    self.action_bar_rects.insert(target.row, rect);
-                                } else {
-                                    self.action_bar_rects.remove(&target.row);
-                                }
                                 if mounted {
                                     next_pinned.insert(target.row);
                                 }
@@ -529,7 +564,12 @@ impl Conversation {
                     );
                 });
             });
-        if scroll.content_size.y - scroll.inner_rect.height() - scroll.state.offset.y > 88. {
+        let away_from_end = scroll.content_size.y - history.height() - scroll.state.offset.y > 88.;
+        if self.show_latest != away_from_end {
+            self.show_latest = away_from_end;
+            ui.ctx().request_repaint();
+        }
+        if latest_footer && away_from_end {
             let latest_width = ui
                 .painter()
                 .layout_no_wrap(
@@ -541,10 +581,10 @@ impl Conversation {
                 .x
                 + 64.;
             let rect = Rect::from_center_size(
-                scroll.inner_rect.center_bottom() - vec2(0., 32.),
+                history.center_bottom() - vec2(0., 20.),
                 vec2(latest_width.max(118.), 40.),
             );
-            if scroll.inner_rect.contains_rect(rect) {
+            if history.contains_rect(rect) {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
                     if control(
                         ui,
@@ -568,7 +608,12 @@ impl Conversation {
 }
 
 impl Conversation {
-    fn render_approval_cards(&self, ui: &mut Ui, t: Theme) -> Option<super::MessageAction> {
+    fn render_approval_cards(
+        &self,
+        ui: &mut Ui,
+        t: Theme,
+        mode: Option<PermissionMode>,
+    ) -> Option<super::MessageAction> {
         let id = ui.make_persistent_id(("approval-cards", &self.session));
         let current = (!self.pending_approvals.is_empty()).then_some(&self.pending_approvals);
         let retained = retain(ui.ctx(), id, current, t.motion, PresenceSpec::STANDARD)?;
@@ -589,7 +634,8 @@ impl Conversation {
             child.set_clip_rect(ui.clip_rect().intersect(clip));
         }
         presence.apply(&mut child);
-        let chosen = Self::paint_approval_cards(&mut child, t, &gates);
+        let mode = mode.filter(|_| !self.view_only && !self.resync);
+        let chosen = Self::paint_approval_cards(&mut child, t, &gates, mode);
         let natural_h = (child.min_rect().bottom() - origin.y - slide_y).max(0.);
         ui.ctx().data_mut(|d| d.insert_temp(height_id, natural_h));
         let vis_h = if presence.active {
@@ -610,181 +656,31 @@ impl Conversation {
         ui: &mut Ui,
         t: Theme,
         gates: &[PendingApproval],
+        mode: Option<PermissionMode>,
     ) -> Option<super::MessageAction> {
         let mut chosen = None;
         for gate in gates {
-            Frame::NONE
-                .fill(t.raised)
-                .stroke(Stroke::new(1.0_f32, t.primary.gamma_multiply(0.35)))
-                .corner_radius(shape::LARGE)
-                .inner_margin(Margin::symmetric(16, 14))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    // Ask gates replace the approval actions with the
-                    // question's answers.
-                    if gate.kind == "ask" {
-                        if chosen.is_none() {
-                            chosen = ask_card(ui, t, gate);
-                        }
-                        return;
-                    }
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.;
-                        ui.label(
-                            RichText::new(icon::LOCK)
-                                .font(crate::design::symbol(20.))
-                                .color(t.primary),
-                        );
-                        ui.label(
-                            RichText::new(tr("Approval required"))
-                                .font(ty::emphasized(ty::title_medium()))
-                                .color(t.text),
-                        );
-                    });
-                    ui.add_space(6.);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&gate.description)
-                                .font(ty::body_medium())
-                                .color(t.text),
-                        )
-                        .wrap(),
-                    );
-                    if let Some(preview) = gate.preview.as_deref() {
-                        ui.add_space(6.);
-                        Frame::NONE
-                            .fill(t.surface)
-                            .corner_radius(shape::MEDIUM)
-                            .inner_margin(Margin::symmetric(10, 8))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(preview)
-                                            .font(ty::code_small())
-                                            .color(t.muted),
-                                    )
-                                    .wrap(),
-                                );
-                            });
-                    }
-                    ui.add_space(10.);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(8., 8.);
-                        let max_w = ui.available_width().max(1.);
-                        let font = ty::emphasized(ty::label_large());
-                        let allow_label = tr("Allow once");
-                        let allow_w = (ui
-                            .painter()
-                            .layout_no_wrap(allow_label.into(), font.clone(), t.text)
-                            .size()
-                            .x
-                            + 44.)
-                            .min(max_w);
-                        if control(
-                            ui,
-                            t,
-                            icon::CHECK,
-                            allow_label,
-                            Kind::Primary,
-                            vec2(allow_w, 40.),
-                        )
-                        .clicked()
-                        {
-                            chosen = Some(super::MessageAction::ApproveGate {
-                                gate_id: gate.gate_id.clone(),
-                            });
-                        }
-
-                        if let Some(scope_label) = gate.scope_label.as_deref() {
-                            let prefix = tr("Always allow");
-                            let full = format!("{prefix} ({scope_label})");
-                            let full_w = ui
-                                .painter()
-                                .layout_no_wrap(full.clone(), font.clone(), t.text)
-                                .size()
-                                .x
-                                + 44.;
-                            let (similar_label, similar_w) = if full_w <= max_w {
-                                (full, full_w)
+            // Gate identity must survive reordering or a reply from another client
+            // between pointer press and release.
+            let action = ui
+                .push_id(&gate.gate_id, |ui| {
+                    Frame::NONE
+                        .fill(t.raised)
+                        .stroke(Stroke::new(1.0_f32, t.primary.gamma_multiply(0.35)))
+                        .corner_radius(shape::LARGE)
+                        .inner_margin(Margin::symmetric(16, 14))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            if gate.kind == "ask" {
+                                ask_card(ui, t, gate)
                             } else {
-                                let wrapper_w = ui
-                                    .painter()
-                                    .layout_no_wrap(format!("{prefix} ()"), font.clone(), t.text)
-                                    .size()
-                                    .x
-                                    + 44.;
-                                let label = if max_w > wrapper_w + 16. {
-                                    let short = crate::workspace::middle_elide(
-                                        ui.painter(),
-                                        scope_label,
-                                        font.clone(),
-                                        max_w - wrapper_w,
-                                    );
-                                    format!("{prefix} ({short})")
-                                } else {
-                                    elide(ui.painter(), &full, font.clone(), (max_w - 43.).max(1.))
-                                };
-                                (label, max_w)
-                            };
-                            if control(
-                                ui,
-                                t,
-                                icon::CHECK_CIRCLE,
-                                &similar_label,
-                                Kind::Tonal,
-                                vec2(similar_w.min(max_w), 40.),
-                            )
-                            .on_hover_text(format!(
-                                "{} · {scope_label}",
-                                tr("Always allow similar (session)")
-                            ))
-                            .clicked()
-                            {
-                                chosen = Some(super::MessageAction::ApproveSimilarGate {
-                                    gate_id: gate.gate_id.clone(),
-                                });
+                                approval_card(ui, t, gate, mode)
                             }
-                        }
-
-                        ui.add_space(4.);
-                        let full_label = tr("Switch to Full access");
-                        let full_w = (ui
-                            .painter()
-                            .layout_no_wrap(
-                                full_label.into(),
-                                font.clone(),
-                                t.on_tertiary_container,
-                            )
-                            .size()
-                            .x
-                            + 44.)
-                            .min(max_w);
-                        if full_access_control(ui, t, icon::TERMINAL, full_label, vec2(full_w, 40.))
-                            .clicked()
-                        {
-                            chosen = Some(super::MessageAction::SwitchFullAccessAndApprove {
-                                gate_id: gate.gate_id.clone(),
-                            });
-                        }
-
-                        let deny_label = tr("Deny");
-                        let deny_w = (ui
-                            .painter()
-                            .layout_no_wrap(deny_label.into(), font, t.text)
-                            .size()
-                            .x
-                            + 36.)
-                            .min(max_w);
-                        if control(ui, t, icon::X, deny_label, Kind::Plain, vec2(deny_w, 40.))
-                            .clicked()
-                        {
-                            chosen = Some(super::MessageAction::DenyGate {
-                                gate_id: gate.gate_id.clone(),
-                            });
-                        }
-                    });
-                });
+                        })
+                        .inner
+                })
+                .inner;
+            chosen = chosen.or(action);
         }
         chosen
     }
@@ -900,21 +796,15 @@ fn report_button(ui: &mut Ui, t: Theme, enabled: bool) -> bool {
     .inner
 }
 
-// Anchored floating overlay strip positioned cleanly below the message's edge
-// with a subtle surface container pill + hairline border. Never mutates
-// ScrollArea content height or shifts neighboring messages.
-#[allow(clippy::too_many_arguments)]
 fn render_action_bar(
     ui: &mut Ui,
     t: Theme,
     id: Id,
-    scroll_clip: Rect,
     target: &ActionTarget<'_>,
     text: &str,
     copied: bool,
-    prev_bar: Option<Rect>,
     copied_hit: &mut bool,
-) -> (bool, Option<Rect>, Option<super::MessageAction>) {
+) -> (bool, Option<super::MessageAction>) {
     let slots = if target.turn.is_none() {
         1
     } else if target.mine || !target.can_override {
@@ -922,15 +812,13 @@ fn render_action_bar(
     } else {
         3
     };
-    let avail = target.avail;
-    let avail_width = avail.width().max(0.);
-    let bar_w = 34. * slots as f32;
-    let bar_h = 34.;
-    let left = if target.mine {
-        avail.left() + avail_width - bar_w
+    let mut bar = target.slot;
+    let width = ACTION_SIZE * slots as f32;
+    if target.mine {
+        bar.min.x = bar.right() - width;
     } else {
-        avail.left()
-    };
+        bar.max.x = bar.left() + width;
+    }
     let overflow_id = id.with("overflow");
     let popup_id = menu_id(overflow_id);
     let menu_open = is_menu_open(ui.ctx(), popup_id);
@@ -941,19 +829,18 @@ fn render_action_bar(
                 || (slots == 3 && f == overflow_id)
         })
     });
-    let bridge = Rect::from_min_max(
-        target.message.min,
-        pos2(target.message.right(), target.message.bottom() + 6.),
-    );
-    let bounds = match prev_bar {
-        Some(bar) => bridge.union(bar),
-        None => bridge,
-    };
-    let visible = ui.is_rect_visible(bounds);
-    if visible {
-        crate::design::motion::watch_hover_rect(ui, bounds);
+    // Both the hit region and the painted strip follow this frame's scroll
+    // offset. Never pin a distant end-of-message action over visible text.
+    let bounds = target.message.union(bar);
+    let scroll_clip = ui.clip_rect();
+    if !scroll_clip.intersects(bar) {
+        if menu_open {
+            close_menu(ui.ctx(), popup_id);
+        }
+        return (false, None);
     }
-    let hover = visible && ui.rect_contains_pointer(bounds);
+    crate::design::motion::watch_hover_rect(ui, bounds);
+    let hover = ui.rect_contains_pointer(bounds);
     let active = hover || menu_open || copied || focused_inside_bar;
     let presence = Presence::sample(
         ui.ctx(),
@@ -963,14 +850,11 @@ fn render_action_bar(
         PresenceSpec::FAST,
     );
     if !presence.mounted {
-        return (false, None, None);
+        return (false, None);
     }
 
-    let bar_top = (target.message.bottom() + 2.)
-        .min((scroll_clip.bottom() - bar_h - 2.).max(target.message.top()));
-    let settled_bar = Rect::from_min_size(pos2(left, bar_top), vec2(bar_w, bar_h));
     let slide_y = -4.0 * (1.0 - presence.spatial.clamp(0., 1.));
-    let bar_rect = settled_bar.translate(vec2(0., slide_y));
+    let bar_rect = bar.translate(vec2(0., slide_y));
 
     let action = ui
         .scope_builder(
@@ -982,15 +866,18 @@ fn render_action_bar(
                 presence.apply(ui);
                 ui.painter().rect(
                     bar_rect,
-                    CornerRadius::same(shape::full(bar_h)),
+                    CornerRadius::same(shape::full(ACTION_SIZE)),
                     t.container,
                     Stroke::new(1.0_f32, t.outline.gamma_multiply(0.65)),
                     StrokeKind::Inside,
                 );
                 let mut override_choice: Option<u8> = None;
                 for slot in 0..slots {
+                    let r = Rect::from_min_size(
+                        bar_rect.min + vec2(slot as f32 * ACTION_SIZE, 0.),
+                        egui::Vec2::splat(ACTION_SIZE),
+                    );
                     if slot == 2 {
-                        let r = Rect::from_min_size(bar_rect.min + vec2(68., 0.), vec2(34., 34.));
                         let tip = tr("More actions");
                         let sense = if presence.interactive {
                             Sense::click()
@@ -1089,10 +976,6 @@ fn render_action_bar(
                         ),
                         (true, false, _) => (icon::GIT_BRANCH, tr("Continue in a new branch")),
                     };
-                    let r = Rect::from_min_size(
-                        bar_rect.min + vec2(if second { 34. } else { 0. }, 0.),
-                        vec2(34., 34.),
-                    );
                     let sense = if presence.interactive {
                         Sense::click()
                     } else {
@@ -1151,11 +1034,7 @@ fn render_action_bar(
         )
         .inner;
 
-    (
-        true,
-        Some(settled_bar),
-        if presence.interactive { action } else { None },
-    )
+    (true, if presence.interactive { action } else { None })
 }
 
 fn action_background(p: &egui::Painter, button: &egui::Response, selected: bool, t: Theme) {
@@ -1687,6 +1566,10 @@ fn activity(
                 if item.label != "exec" {
                     receipt(ui);
                 }
+                if let Some(hint) = item.command.and_then(CommandReport::access_detail) {
+                    ui.add_space(4.);
+                    plain(ui, hint, ty::body_medium(), 20., t.text);
+                }
                 if !item.displayed_output().is_empty() {
                     ui.add_space(6.);
                     if item.label == "exec" {
@@ -1996,6 +1879,136 @@ fn answer_chip(ui: &mut Ui, t: Theme, label: &str, selected: bool, width: f32) -
         ink,
     );
     response.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+fn approval_card(
+    ui: &mut Ui,
+    t: Theme,
+    gate: &PendingApproval,
+    mode: Option<PermissionMode>,
+) -> Option<super::MessageAction> {
+    let risk = gate.command_risk();
+    let heading = if risk.is_some() && mode == Some(PermissionMode::FullAccess) {
+        tr("Approval required even with Full access")
+    } else {
+        tr("Approval required")
+    };
+    ui.spacing_mut().item_spacing.y = 8.;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.;
+        let (glyph, ink) = if risk.is_some() {
+            (icon::WARNING, t.error)
+        } else {
+            (icon::LOCK, t.primary)
+        };
+        ui.label(RichText::new(glyph).font(symbol(20.)).color(ink));
+        ui.add(
+            egui::Label::new(
+                RichText::new(heading)
+                    .font(ty::emphasized(ty::title_medium()))
+                    .color(t.text),
+            )
+            .wrap(),
+        );
+    });
+    let (explanation, preview) = match risk {
+        Some((reason, command)) => (tr(reason), Some(command)),
+        None => {
+            let description = match gate.description.as_str() {
+                "exec execution" => tr("Run this command?"),
+                "py execution" => tr("Run this Python code?"),
+                other => other,
+            };
+            (description, gate.preview.as_deref())
+        }
+    };
+    plain(ui, explanation, ty::body_medium(), 20., t.text);
+    if let Some(preview) = preview {
+        // Keep the decision visible and give the entire preview its own
+        // selectable, vertically scrollable region. Never elide command text.
+        let height = (ui.clip_rect().height() * 0.32).clamp(60., 160.);
+        Frame::NONE
+            .fill(t.surface)
+            .corner_radius(shape::MEDIUM)
+            .inner_margin(Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ScrollArea::vertical()
+                    .id_salt("approval-preview")
+                    .min_scrolled_height(height)
+                    .max_height(height)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| plain(ui, preview, ty::code_medium(), 20., t.text));
+            });
+    }
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8., 8.);
+        let width = ui.available_width().max(1.);
+        let measure = |ui: &Ui, label: &str, font: FontId| {
+            let text = ui.painter().layout_no_wrap(label.into(), font, t.text);
+            // Same 27 pt icon slot and 8 pt side insets as design::control.
+            vec2((text.size().x + 44.).min(width), 40.)
+        };
+        let font = ty::emphasized(ty::label_large());
+        let allow = tr("Allow once");
+        let deny = tr("Deny");
+        let allow_size = measure(ui, allow, font.clone());
+        let deny_size = measure(ui, deny, ty::label_large());
+        let mut action = None;
+        if control(ui, t, icon::CHECK, allow, Kind::Primary, allow_size).clicked() {
+            action = Some(super::MessageAction::ApproveGate {
+                gate_id: gate.gate_id.clone(),
+            });
+        }
+        if control(ui, t, icon::X, deny, Kind::Plain, deny_size).clicked() {
+            action = Some(super::MessageAction::DenyGate {
+                gate_id: gate.gate_id.clone(),
+            });
+        }
+
+        let (Some(PermissionMode::Ask | PermissionMode::Auto), Some(scope)) =
+            (mode, gate.session_scope())
+        else {
+            return action;
+        };
+        let prefix = tr("Allow for this chat");
+        let scope_room = width - measure(ui, &format!("{prefix} ()"), font.clone()).x;
+        let short = if scope_room > 16. {
+            crate::workspace::middle_elide(ui.painter(), scope, font.clone(), scope_room)
+        } else {
+            scope.to_owned()
+        };
+        let similar = format!("{prefix} ({short})");
+        let similar_size = measure(ui, &similar, font.clone());
+        if control(
+            ui,
+            t,
+            icon::CHECK_CIRCLE,
+            &similar,
+            Kind::Tonal,
+            similar_size,
+        )
+        .on_hover_text(format!(
+            "{} · {scope}",
+            tr("Always allow similar (session)")
+        ))
+        .clicked()
+        {
+            action = Some(super::MessageAction::ApproveSimilarGate {
+                gate_id: gate.gate_id.clone(),
+            });
+        }
+        let full = tr("Switch to Full access");
+        let full_size = measure(ui, full, font);
+        if full_access_control(ui, t, icon::TERMINAL, full, full_size).clicked() {
+            action = Some(super::MessageAction::SwitchFullAccessAndApprove {
+                gate_id: gate.gate_id.clone(),
+            });
+        }
+        action
+    })
+    .inner
 }
 
 fn full_access_control(

@@ -288,6 +288,7 @@ impl Desktop {
             self.editor.clear_cache();
         }
         if id.is_empty() || id.starts_with('@') {
+            self.reset_permissions(carry);
             self.session.clear();
             self.scratch = if id.is_empty() {
                 scratch_id()
@@ -529,8 +530,6 @@ impl Desktop {
         self.route.clear();
         self.custom_route = None;
         self.effort = Default::default();
-        self.permissions =
-            permissions::SessionPermissions::with_default(self.prefs.permission_mode);
         self.conversation = Default::default();
         self.conversation.share_thumbnails(&self.thumbnails);
         self.threads = Default::default();
@@ -557,8 +556,6 @@ impl Desktop {
         self.capabilities_report = None;
         self.sessions.clear();
         self.effort = Default::default();
-        self.permissions =
-            permissions::SessionPermissions::with_default(self.prefs.permission_mode);
         self.submitting = None;
         self.opening = None;
         self.send_on_attach = false;

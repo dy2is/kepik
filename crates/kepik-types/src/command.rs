@@ -10,6 +10,26 @@ pub enum CommandOutcome {
     Exited,
 }
 
+/// A diagnostic from a failed Windows command, never an authorization or
+/// evidence of the account's actual privileges. The exit status is authoritative.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowsAccessHint {
+    AccessDenied,
+    ElevationRequired,
+    BootStoreDenied,
+}
+
+impl WindowsAccessHint {
+    pub fn summary(self) -> &'static str {
+        match self {
+            Self::BootStoreDenied => " BCDEdit reported access denied. Reading the Windows boot store requires administrator rights. Kepik Full access does not elevate Windows privileges. Keep earlier results and report the blocked check separately.",
+            Self::ElevationRequired => " The command reported that administrator rights are required. Kepik Full access does not elevate Windows privileges. Do not retry unchanged or elevate automatically.",
+            Self::AccessDenied => " The command reported access denied. Check the target permissions and retain any partial results. Kepik approval does not change Windows privileges.",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileChecks {
     NoneRequested,

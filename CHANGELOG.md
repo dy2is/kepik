@@ -2,6 +2,26 @@
 
 All notable changes to Kepik are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [Windows Preview 0.6.0.77](https://github.com/dy2is/kepik/releases/tag/preview-0.6.0.77)
+
+### Added
+
+- Copy a conversation ID from its sidebar menu without switching chats.
+- Failed Windows commands can now explain access denials in English or French. The command receipt keeps the original exit code and output so the assistant can use earlier results.
+
+### Changed
+
+- The permission selector below the composer applies to the current chat. Settings explain the default for other chats, network access and the limits of Windows account permissions.
+- Approval cards show a scrollable command preview, mask sensitive values and keep one-time decisions separate from permission changes.
+- Kepik now asks the model to answer self-contained questions directly, even when the conversation has a project folder.
+
+### Fixed
+
+- Recognized read-only BCDEdit queries follow normal command policy. Windows can still require administrator rights for these reads. Changes to boot settings still need explicit approval.
+- PowerShell preserves accented output and stops on unhandled command failures before later commands can hide them.
+- Desktop waits for the daemon to confirm permission changes before sending the draft. A failed change keeps the draft available for retry.
+- Message actions stay clear of conversation text in narrow windows and long replies.
+
 ## [0.6.0]
 
 Kepik is the Rust rewrite of the retired Python `kern` runtime. The workspace version is declared once, in the root `Cargo.toml` (`[workspace.package] version = "0.6.0"`). No stable 0.6.0 release exists yet: the published artifacts are Windows preview builds.

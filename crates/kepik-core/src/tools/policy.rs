@@ -1,5 +1,6 @@
 use super::capability::validate_relative;
 use super::model::{ToolCallEnvelope, ToolErrorKind};
+use crate::storage::redaction::redact_text_full;
 use kepik_types::{normalize_lease_prefix, TerritoryLease};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -349,7 +350,7 @@ impl PolicyEngine {
                         family: "exec:destructive".into(),
                         description: format!(
                             "Irreversible action ({reason}): {}",
-                            truncate_preview(cmd, 140)
+                            truncate_preview(&redact_text_full(cmd), 140)
                         ),
                     };
                 }
@@ -730,7 +731,8 @@ fn inspect_tokens(tokens: &[String], depth: usize) -> Option<&'static str> {
         "fastboot" => inspect_fastboot(args),
         // 2. Device / OS security tampering.
         "settings" => inspect_android_settings(args),
-        "bcdedit" | "set-mppreference" | "add-mppreference" => Some(OS_SECURITY_SETTINGS_REASON),
+        "bcdedit" => (!is_bcdedit_query(&slice[0], args)).then_some(OS_SECURITY_SETTINGS_REASON),
+        "set-mppreference" | "add-mppreference" => Some(OS_SECURITY_SETTINGS_REASON),
         "reg" => args
             .first()
             .is_some_and(|sub| sub.eq_ignore_ascii_case("delete"))
@@ -760,6 +762,16 @@ fn inspect_tokens(tokens: &[String], depth: usize) -> Option<&'static str> {
         "rm" | "remove-item" | "ri" | "del" => inspect_recursive_delete(&prog, args),
         // 4. Irreversible git history / remote destruction.
         "git" => inspect_git(args),
+        // A PowerShell block or assignment can put a second invocation
+        // behind a pipeline stage without starting a new shell statement.
+        // Its argument boundaries are ambiguous, so keep the prompt.
+        _ if args.windows(2).any(|pair| {
+            matches!(pair[0].as_str(), "{" | "&" | "=")
+                && canonical_program_name(&pair[1]) == "bcdedit"
+        }) =>
+        {
+            Some(OS_SECURITY_SETTINGS_REASON)
+        }
         _ => None,
     }
 }
@@ -1023,6 +1035,90 @@ fn inspect_android_settings(args: &[String]) -> Option<&'static str> {
             SENSITIVE_ANDROID_SETTINGS.contains(&lower.as_str())
         })
         .then_some(DEVICE_SECURITY_SETTINGS_REASON)
+}
+
+/// Recognize a complete, literal query for this invocation only. The caller
+/// still inspects every other statement and pipeline stage.
+/// <https://learn.microsoft.com/windows-hardware/drivers/devtest/bcdedit--enum>
+fn is_bcdedit_query(program: &str, args: &[String]) -> bool {
+    let literal_path = |path: &str| {
+        !path.starts_with(['/', '-', ' '])
+            && !path.starts_with(r"\\")
+            && path
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b" ._-/\\:".contains(&b))
+    };
+    // canonical_program_name also strips script extensions. A script named
+    // bcdedit.ps1 does not have the same contract as the Windows utility.
+    let name = program.rsplit(['/', '\\']).next().unwrap_or_default();
+    if !(literal_path(program)
+        && (name.eq_ignore_ascii_case("bcdedit") || name.eq_ignore_ascii_case("bcdedit.exe")))
+    {
+        return false;
+    }
+    let args = match args {
+        [rest @ .., merge] if merge == "2>&1" => rest,
+        _ => args,
+    };
+    match args {
+        [] => return true, // Defaults to /enum active.
+        [flag] if flag == "/?" || flag.eq_ignore_ascii_case("/v") => return true,
+        [help, topic] if help == "/?" => return topic.bytes().all(|b| b.is_ascii_alphabetic()),
+        _ => {}
+    }
+    let args = match args {
+        [store, path, rest @ ..] if store.eq_ignore_ascii_case("/store") => {
+            // Only static file names are unambiguous in a shell command.
+            if !literal_path(path) {
+                return false;
+            }
+            rest
+        }
+        _ => args,
+    };
+    let [operation, rest @ ..] = args else {
+        return false;
+    };
+    if !operation.eq_ignore_ascii_case("/enum") {
+        return false;
+    }
+    let selector = match rest {
+        [selector @ .., verbose] if verbose.eq_ignore_ascii_case("/v") => selector,
+        _ => rest,
+    };
+    match selector {
+        [] => true,
+        [value] => {
+            matches!(
+                value.to_ascii_lowercase().as_str(),
+                "active"
+                    | "firmware"
+                    | "bootapp"
+                    | "bootmgr"
+                    | "osloader"
+                    | "resume"
+                    | "inherit"
+                    | "all"
+                    | "{default}"
+                    | "{current}"
+                    | "{bootmgr}"
+                    | "{fwbootmgr}"
+                    | "{globalsettings}"
+                    | "{bootloadersettings}"
+                    | "{dbgsettings}"
+                    | "{hypervisorsettings}"
+                    | "{emssettings}"
+                    | "{resumeloadersettings}"
+                    | "{badmemory}"
+                    | "{memdiag}"
+                    | "{ramdiskoptions}"
+                    | "{ntldr}"
+            ) || (value.len() == 38
+                && value.starts_with('{')
+                && uuid::Uuid::parse_str(value).is_ok())
+        }
+        _ => false,
+    }
 }
 
 fn inspect_recursive_delete(prog: &str, args: &[String]) -> Option<&'static str> {
@@ -1562,6 +1658,127 @@ mod tests {
                 PolicyContext::default()
             ),
             PolicyDecision::Allow
+        );
+    }
+
+    #[test]
+    fn destructive_approval_redacts_the_whole_command_before_truncation() {
+        use crate::storage::redaction::{PATTERN_MARKER, SECRET_SPAN_MARKER};
+
+        // The closing tag lies beyond the preview limit. Clipping first
+        // would leave the beginning of the marked value in the prompt.
+        let cmd = format!(
+            "bcdedit /set description '[secret]{}[/secret] token={}'",
+            "private".repeat(24),
+            "x".repeat(32)
+        );
+        assert_eq!(
+            PolicyEngine.evaluate(&call("exec", json!({"cmd": cmd})), PolicyContext::default()),
+            PolicyDecision::RequireApproval {
+                family: "exec:destructive".into(),
+                description: format!(
+                    "Irreversible action ({OS_SECURITY_SETTINGS_REASON}): bcdedit /set description '{SECRET_SPAN_MARKER} token={PATTERN_MARKER}'"
+                ),
+            }
+        );
+    }
+
+    #[test]
+    fn bcdedit_queries_use_ordinary_exec_policy() {
+        let granted = PolicyContext {
+            workspace_write: true,
+            mutation_approval: MutationApproval::Granted,
+            ..PolicyContext::default()
+        };
+        let diagnostic = concat!(
+            "Get-Command 7z,7za,tar -ErrorAction SilentlyContinue | ",
+            "Select-Object Name,Source | Format-Table -AutoSize; ",
+            r"foreach ($p in 'C:\Program Files\7-Zip\7z.exe','C:\Program Files (x86)\7-Zip\7z.exe') ",
+            r#"{ if (Test-Path $p) { "found: $p" } }; "---bcd---"; "#,
+            "bcdedit /enum '{bootmgr}' 2>&1 | Select-Object -First 20",
+        );
+        for cmd in [
+            diagnostic,
+            "bcdedit",
+            "bcdedit /v",
+            "bcdedit /?",
+            "bcdedit /? enum",
+            "bcdedit /enum",
+            "BCDEDIT.EXE /ENUM ALL /V",
+            "bcdedit /enum firmware 2>&1",
+            r#"& "C:\Windows\System32\bcdedit.exe" /enum "{current}""#,
+            r"bcdedit /store 'C:\Boot files\BCD' /enum bootmgr",
+            r#"pwsh -NoProfile -Command "bcdedit /enum '{default}' | Select-Object -First 1""#,
+            "cmd.exe /c bcdedit /enum {12345678-9abc-def0-1234-56789abcdef0} /v",
+        ] {
+            let query = call("exec", json!({"cmd": cmd}));
+            assert_eq!(
+                PolicyEngine.evaluate(&query, granted.clone()),
+                PolicyDecision::Allow,
+                "{cmd}"
+            );
+            assert!(
+                matches!(
+                    PolicyEngine.evaluate(&query, PolicyContext::default()),
+                    PolicyDecision::RequireApproval { family, .. } if family == "exec"
+                ),
+                "{cmd}"
+            );
+        }
+        let readonly = PolicyContext {
+            readonly: true,
+            ..granted
+        };
+        assert!(matches!(
+            PolicyEngine.evaluate(&call("exec", json!({"cmd": diagnostic})), readonly),
+            PolicyDecision::Reject { .. }
+        ));
+    }
+
+    #[test]
+    fn bcdedit_writes_unknown_forms_and_mixed_commands_still_require_approval() {
+        let granted = PolicyContext {
+            workspace_write: true,
+            mutation_approval: MutationApproval::Granted,
+            ..PolicyContext::default()
+        };
+        for cmd in [
+            "bcdedit /deletevalue '{current}' description",
+            "bcdedit /import backup",
+            "bcdedit /export backup",
+            "bcdedit /unknown",
+            "bcdedit $args",
+            "bcdedit.ps1 /enum",
+            r"& $dir\bcdedit.exe /enum",
+            r"\\server\share\bcdedit.exe /enum",
+            "bcdedit /enum $selector",
+            "bcdedit /enum {unknown}",
+            "bcdedit /enum all /set description value",
+            "bcdedit /enum /v 2>&1 /delete '{default}'",
+            "bcdedit /enum all > report.txt",
+            "bcdedit /? /set",
+            "bcdedit /store $path /enum",
+            r"bcdedit /store C:\Boot\BCD /delete '{default}'",
+            "bcdedit /enum; bcdedit /timeout 10",
+            "bcdedit /enum; if ($ok) { bcdedit /timeout 10 }",
+            "bcdedit /enum | ForEach-Object { bcdedit /delete $_ }",
+            "bcdedit /enum; $result = bcdedit /set description value",
+            "bcdedit /enum 2>&1 | Select-Object -First 1 | bcdedit /set description value",
+            r#"cmd /c "bcdedit /enum & bcdedit /delete {default}""#,
+            r#"pwsh -Command "bcdedit /enum; & 'C:\Windows\System32\bcdedit.exe' /set description value""#,
+        ] {
+            assert!(
+                matches!(
+                    PolicyEngine.evaluate(&call("exec", json!({"cmd": cmd})), granted.clone()),
+                    PolicyDecision::RequireApproval { family, description }
+                        if family == "exec:destructive" && description.contains(OS_SECURITY_SETTINGS_REASON)
+                ),
+                "{cmd}"
+            );
+        }
+        assert_eq!(
+            irreversible_destructive_command_reason("bcdedit /enum && git push --force"),
+            Some(GIT_FORCE_PUSH_REASON)
         );
     }
 

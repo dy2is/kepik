@@ -1,5 +1,4 @@
-//! Clean 3-mode permission system (`Ask` / `Auto` / `FullAccess`) with
-//! per-chat 1-click switching (zero double-confirmation) and session sync.
+//! Per-conversation permission choices and their daemon acknowledgements.
 
 use super::*;
 use crate::design::{icons as ic, shape, type_scale};
@@ -9,12 +8,12 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum PermissionMode {
-    /// Interactive approval prompt before workspace writes, edits, and commands.
+    /// Ask before writing or editing project files.
     Ask,
     /// Workspace-confined writes/edits and sandboxed commands run automatically.
     #[default]
     Auto,
-    /// Direct host execution and full file access without container friction.
+    /// Local file and network access. Windows commands run under the current account.
     FullAccess,
 }
 
@@ -64,13 +63,11 @@ impl PermissionMode {
 
     pub(crate) fn description(self) -> &'static str {
         match self {
-            Self::Ask => tr("Ask before workspace edits, writes, and commands."),
-            Self::Auto => tr(
-                "Run workspace edits and sandboxed commands automatically; ask before crossing the sandbox.",
-            ),
-            Self::FullAccess => {
-                tr("Direct host execution and full file access without container friction.")
+            Self::Ask => tr("Ask before changing project files. Commands are off."),
+            Self::Auto => {
+                tr("Allow project edits and sandboxed commands. Some actions still need approval.")
             }
+            Self::FullAccess => tr(full_access_description(cfg!(windows))),
         }
     }
 
@@ -84,10 +81,26 @@ impl PermissionMode {
     }
 }
 
+fn full_access_description(windows: bool) -> &'static str {
+    if windows {
+        "Allow changes outside the project and network access. Commands run directly on Windows with your account’s current permissions. Kepik grants no administrator rights. High-risk actions still require approval."
+    } else {
+        "Allow file changes outside the project and network access. Commands stay in the project sandbox and use your existing permissions. High-risk actions still require approval."
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PendingPermission {
+    pub(crate) id: u64,
+    previous: PermissionMode,
+    was_override: bool,
+    submit: bool,
+}
+
 /// Per-conversation permission state synchronized with the daemon.
 #[derive(Debug, Default, Clone)]
 pub struct SessionPermissions {
-    pub pending: Option<u64>,
+    pub pending: Option<PendingPermission>,
     pub mode: PermissionMode,
     pub is_override: bool,
     #[allow(dead_code)]
@@ -132,8 +145,43 @@ impl SessionPermissions {
 }
 
 impl Desktop {
+    /// Only a local selection on an unsent draft can cross a reconnect or a
+    /// folder change. An attached session always needs its own fresh snapshot.
+    pub(super) fn reset_permissions(&mut self, carry_draft: bool) {
+        let carry = carry_draft
+            && self.session.is_empty()
+            && self.permissions.session_id.is_empty()
+            && self.permissions.pending.is_none()
+            && self.permissions.is_override;
+        self.permissions = if carry {
+            SessionPermissions {
+                mode: self.permissions.mode,
+                is_override: true,
+                ..Default::default()
+            }
+        } else {
+            SessionPermissions::with_default(self.prefs.permission_mode)
+        };
+    }
+
+    fn permission_failure(&mut self, reason: String) {
+        self.permissions.error = reason;
+        self.error =
+            tr("Kepik could not confirm this access mode. Check permissions before sending.")
+                .into();
+    }
+
+    pub(super) fn clear_permission_failure(&mut self) {
+        self.permissions.error.clear();
+        if self.error
+            == tr("Kepik could not confirm this access mode. Check permissions before sending.")
+        {
+            self.error.clear();
+        }
+    }
+
     pub(crate) fn sync_global_permissions(&mut self) {
-        if !self.online {
+        if !self.online || self.global_permissions_pending.is_some() {
             return;
         }
         self.global_permissions_pending = self.request(
@@ -145,59 +193,127 @@ impl Desktop {
                 "allow_read_outside_project": self.prefs.allow_read_outside_project,
             }),
         );
+        if self.global_permissions_pending.is_none() {
+            self.permission_failure(self.error.clone());
+        }
     }
 
-    /// 1-click per-chat permission mode switch with ZERO double-confirmation.
+    /// A blank draft has no session ID yet. Carry its choice to the new
+    /// conversation only, without changing the defaults used by other chats.
     pub(crate) fn set_session_permission_mode(&mut self, mode: PermissionMode) {
-        self.permissions.mode = mode;
-        self.permissions.is_override = true;
-        self.permissions.error.clear();
-        if self.session.is_empty() {
-            // Blank conversation: apply as the active preference immediately.
-            self.prefs.set_permission_mode(mode);
-            let _ = self.persist_preferences();
-            self.sync_global_permissions();
+        self.request_session_mode(mode, false);
+    }
+
+    pub(super) fn request_session_mode(&mut self, mode: PermissionMode, submit: bool) {
+        if !self.online
+            || self.permissions.pending.is_some()
+            || self.global_permissions_pending.is_some()
+        {
             return;
         }
-        if self.online {
-            self.permissions.pending = self.request(
+        if self.session.is_empty() {
+            // After a failed global sync even a choice matching the saved
+            // preference needs an explicit acknowledgement before first send.
+            self.permissions.is_override =
+                mode != self.prefs.permission_mode || !self.permissions.error.is_empty();
+            self.clear_permission_failure();
+        } else {
+            let Some(id) = self.request(
                 "set_session_permissions",
                 json!({
                     "session_id": self.session,
                     "mode": mode.wire_name(),
                 }),
-            );
+            ) else {
+                self.permission_failure(self.error.clone());
+                return;
+            };
+            self.permissions.pending = Some(PendingPermission {
+                id,
+                previous: self.permissions.mode,
+                was_override: self.permissions.is_override,
+                submit,
+            });
+            self.permissions.is_override = true;
         }
+        self.permissions.mode = mode;
     }
 
     pub(crate) fn permissions_reply(&mut self, id: u64, result: Result<Value, String>) {
-        if self.permissions.pending == Some(id) {
+        if let Some(change) = self.permissions.pending.filter(|change| change.id == id) {
             self.permissions.pending = None;
-            match result {
-                Ok(v) if v["session_id"] == self.session => {
+            let expected = self.permissions.mode.wire_name();
+            if let Ok(v) = &result {
+                if v["session_id"] == self.session
+                    && v["mode"] == expected
+                    && v["override"] == expected
+                {
                     self.permissions =
-                        SessionPermissions::from_snapshot(&v, self.prefs.permission_mode);
+                        SessionPermissions::from_snapshot(v, self.prefs.permission_mode);
+                    self.clear_permission_failure();
+                    if change.submit {
+                        self.submit();
+                    }
+                    return;
                 }
-                Ok(_) => {}
-                Err(msg) => self.permissions.error = msg,
             }
+            self.permissions.mode = change.previous;
+            self.permissions.is_override = change.was_override;
+            self.permission_failure(
+                result
+                    .err()
+                    .unwrap_or_else(|| tr("Command access is unconfirmed.").into()),
+            );
             return;
         }
         if self.global_permissions_pending == Some(id) {
             self.global_permissions_pending = None;
             match result {
-                Ok(_) => {
+                Ok(v)
+                    if v["scope"] == "global"
+                        && v["mode"] == self.prefs.permission_mode.wire_name() =>
+                {
                     if self.permissions.pending.is_none() {
-                        self.permissions.error.clear();
+                        self.clear_permission_failure();
+                        if !self.permissions.is_override {
+                            self.permissions.mode = self.prefs.permission_mode;
+                        }
                     }
+                    self.capabilities_report = None;
+                    self.request("capabilities", json!({}));
                 }
-                Err(msg) => self.permissions.error = msg,
+                Ok(_) => self.permission_failure(tr("Command access is unconfirmed.").into()),
+                Err(msg) => self.permission_failure(msg),
             }
         }
     }
 
+    /// Only the settled permission mode of the attached session can justify a
+    /// broader choice. A pending preference change is not an active grant.
+    pub(crate) fn approval_mode(&self) -> Option<PermissionMode> {
+        (self.online
+            && !self.session.is_empty()
+            && self.permissions.session_id == self.session
+            && self.permissions.pending.is_none()
+            && self.permissions.error.is_empty()
+            && self.global_permissions_pending.is_none())
+        .then_some(self.permissions.mode)
+    }
+
+    fn can_extend_approval(&self, gate_id: &str) -> bool {
+        matches!(
+            self.approval_mode(),
+            Some(PermissionMode::Auto | PermissionMode::Ask)
+        ) && self
+            .conversation
+            .can_extend_approval(&self.session, gate_id)
+    }
+
     pub(crate) fn respond_approval(&mut self, gate_id: &str, decision: &str) {
         if !self.online || gate_id.is_empty() {
+            return;
+        }
+        if decision == "allow_similar" && !self.can_extend_approval(gate_id) {
             return;
         }
         let _ = self.request(
@@ -239,9 +355,13 @@ impl Desktop {
     }
 
     pub(crate) fn switch_full_access_and_approve(&mut self, gate_id: &str) {
-        // Immediate 1-click switch to Full access + approve the waiting gate.
+        if !self.can_extend_approval(gate_id) {
+            return;
+        }
         self.set_session_permission_mode(PermissionMode::FullAccess);
-        self.respond_approval(gate_id, "allow");
+        if self.permissions.pending.is_some() {
+            self.respond_approval(gate_id, "allow");
+        }
     }
 
     /// Sleek Material 3 Expressive 3-mode permission slider rendered in the
@@ -294,7 +414,9 @@ impl Desktop {
         for (i, mode) in PermissionMode::ALL.into_iter().enumerate() {
             let response = ui.interact(segments[i], slider_id.with(i), Sense::click());
             let enabled = response.enabled();
-            if response.clicked() && self.permissions.mode != mode {
+            if response.clicked()
+                && (self.permissions.mode != mode || !self.permissions.error.is_empty())
+            {
                 chosen = Some(mode);
             }
             let response = if enabled {
@@ -302,7 +424,20 @@ impl Desktop {
             } else {
                 response
             };
-            let response = response.on_hover_text(mode.description());
+            let text = if self.project.is_none() {
+                tr("No folder attached. File access and commands are off.")
+            } else if self.text_only_connection() {
+                tr("The selected connection only supports text.")
+            } else if self.prefs.effective_access() == crate::preferences::AccessLevel::ReadOnly {
+                crate::preferences::AccessLevel::ReadOnly.description()
+            } else if self.permissions.pending.is_some() && self.permissions.mode == mode {
+                tr("Checking access with Kepik…")
+            } else {
+                mode.description()
+            };
+            ui.ctx()
+                .accesskit_node_builder(response.id, |node| node.set_description(text));
+            let response = response.on_hover_text(text);
             responses[i] = Some(response);
         }
 
@@ -505,11 +640,19 @@ mod tests {
             ("Full access", "Accès complet"),
             ("Advanced", "Avancé"),
             ("Approval required", "Approbation requise"),
+            (
+                "Approval required even with Full access",
+                "Confirmation requise même en Accès complet",
+            ),
+            (
+                "modifying OS boot, registry, or antivirus security settings",
+                "Cette commande peut modifier les paramètres de démarrage, le registre ou l’antivirus.",
+            ),
             ("Allow once", "Autoriser une fois"),
-            ("Always allow", "Toujours autoriser"),
+            ("Allow for this chat", "Autoriser pour ce chat"),
             (
                 "Always allow similar (session)",
-                "Toujours autoriser similaire (session)",
+                "Autoriser les actions similaires pour cette conversation",
             ),
             ("Switch to Full access", "Passer en Accès complet"),
             ("Deny", "Refuser"),
@@ -542,6 +685,7 @@ mod tests {
         );
         app.online = true;
         app.session = "chat-ssh".into();
+        app.permissions.session_id = app.session.clone();
 
         // Attach a pending gate carrying a normalized scope pill.
         app.conversation.attach(&json!({
@@ -552,9 +696,29 @@ mod tests {
                 "description": "ssh admin@10.42.0.10 uptime",
                 "scope_key": "ssh:10.42.0.10",
                 "scope_label": "ssh → 10.42.0.10"
+            }, {
+                "gate_id": "g-once",
+                "gate_kind": "approval",
+                "description": "Irreversible action (test): example",
+                "scope_key": "example",
+                "scope_label": "example"
             }]
         }));
         assert!(app.conversation.blocked());
+
+        // A stale event, an already active grant and a pending change cannot
+        // turn a single approval into a session permission.
+        app.switch_full_access_and_approve("expired");
+        app.switch_full_access_and_approve("g-once");
+        app.respond_approval("g-once", "allow_similar");
+        app.permissions.mode = PermissionMode::FullAccess;
+        app.switch_full_access_and_approve("g-ssh");
+        app.respond_approval("g-ssh", "allow_similar");
+        app.permissions.mode = PermissionMode::Auto;
+        app.global_permissions_pending = Some(42);
+        app.switch_full_access_and_approve("g-ssh");
+        app.global_permissions_pending = None;
+        assert!(peer.next().is_none());
 
         // 1. Allow once
         app.respond_approval("g-ssh", "allow");
@@ -788,6 +952,100 @@ mod tests {
     }
 
     #[test]
+    fn full_access_distinguishes_windows_permissions_from_sandbox_access_in_both_languages() {
+        let windows = full_access_description(true);
+        assert!(windows.contains("directly on Windows"));
+        assert!(windows.contains("no administrator rights"));
+        let french = crate::preferences::locale::french(windows);
+        assert!(french.contains("droits actuels de votre compte"));
+        assert!(french.contains("aucun droit administrateur"));
+        let other = full_access_description(false);
+        assert!(other.contains("project sandbox"));
+        assert!(crate::preferences::locale::french(other).contains("bac à sable du projet"));
+        assert_eq!(
+            PermissionMode::FullAccess.description(),
+            tr(full_access_description(cfg!(windows)))
+        );
+    }
+
+    #[test]
+    fn blank_composer_pins_only_the_new_chat_before_sending_its_first_draft() {
+        for reply in [
+            Ok(json!({"session_id":"fresh","mode":"full_access","override":"full_access"})),
+            Ok(json!({"session_id":"another","mode":"full_access","override":"full_access"})),
+            Ok(json!({"session_id":"fresh","mode":"auto","override":"auto"})),
+            Ok(json!({"session_id":"fresh","mode":"full_access","override":"default"})),
+            Err("permission request refused".into()),
+        ] {
+            let ctx = egui::Context::default();
+            let (bridge, mut peer) = fixture::pair();
+            let mut app = Desktop::with_bridge(
+                &ctx,
+                PathBuf::from("chosen"),
+                bridge,
+                Preferences::default(),
+            );
+            app.online = true;
+            app.accounts.info = json!({"default_available":true,"default_model":"model"});
+            app.draft = "first question".into();
+            app.set_session_permission_mode(PermissionMode::FullAccess);
+            assert_eq!(app.prefs, Preferences::default());
+            assert!(
+                peer.next().is_none(),
+                "a draft should not change global permissions"
+            );
+            app.submit();
+            let (id, method, _) = peer.next().unwrap();
+            assert_eq!(method, "new");
+            peer.reply(id, &method, Ok(json!({"session":{"session_id":"fresh"}})));
+            app.receive(&ctx);
+            let (id, method, _) = peer.next().unwrap();
+            assert_eq!(method, "attach");
+            peer.reply(id, &method, Ok(json!({
+                "attached":true,"running":false,"recovery_required":false,
+                "live_tail":[],"replay":[],
+                "session":{"session_id":"fresh","model":"model","cwd":"chosen","folderless":false},
+                "permissions":{"session_id":"fresh","mode":"auto","override":"default"}
+            })));
+            app.receive(&ctx);
+            assert!(!app.ready_to_send());
+            app.submit();
+            let mut pending = None;
+            while let Some((id, method, params)) = peer.next() {
+                match method.as_str() {
+                    "library" => {}
+                    "set_session_permissions" => {
+                        assert_eq!(params, json!({"session_id":"fresh","mode":"full_access"}));
+                        assert!(pending.replace(id).is_none());
+                    }
+                    _ => panic!("unexpected RPC before mode acknowledgement: {method}"),
+                }
+            }
+            let confirmed = reply
+                .as_ref()
+                .is_ok_and(|v| v["session_id"] == "fresh" && v["override"] == "full_access");
+            peer.reply(pending.unwrap(), "set_session_permissions", reply);
+            app.receive(&ctx);
+            if confirmed {
+                let (_, method, params) = peer.next().unwrap();
+                assert_eq!(method, "chat");
+                assert_eq!(
+                    params,
+                    json!({"session_id":"fresh","text":"first question"})
+                );
+                assert_eq!(app.permissions.mode, PermissionMode::FullAccess);
+            } else {
+                assert_eq!(app.permissions.mode, PermissionMode::Auto);
+                assert!(!app.permissions.is_override);
+                assert!(!app.permissions.error.is_empty());
+                assert_eq!(app.draft, "first question");
+            }
+            assert!(peer.next().is_none());
+            assert_eq!(app.prefs, Preferences::default());
+        }
+    }
+
+    #[test]
     fn set_session_permissions_reply_clears_pending_and_live_frames_apply() {
         let ctx = egui::Context::default();
         let (bridge, mut peer) = fixture::pair();
@@ -805,7 +1063,7 @@ mod tests {
         let (id, method, params) = peer.next().expect("expected set_session_permissions RPC");
         assert_eq!(method, "set_session_permissions");
         assert_eq!(params, json!({"session_id": "chat-perm-1", "mode": "ask"}));
-        assert_eq!(app.permissions.pending, Some(id));
+        assert_eq!(app.permissions.pending.map(|change| change.id), Some(id));
 
         // RPC reply arrives via Bridge -> Desktop::receive -> Desktop::response.
         peer.reply(
@@ -839,6 +1097,45 @@ mod tests {
             app.permissions.allowlist,
             vec!["git:status".to_owned(), "cargo:test".to_owned()]
         );
+    }
+
+    #[test]
+    fn failed_mode_change_blocks_send_until_the_reselected_mode_is_confirmed() {
+        let ctx = egui::Context::default();
+        let (bridge, mut peer) = fixture::pair();
+        let mut app = Desktop::with_bridge(
+            &ctx,
+            PathBuf::from("chosen"),
+            bridge,
+            Preferences::default(),
+        );
+        app.online = true;
+        app.session = "retry".into();
+        app.draft = "keep this".into();
+        assert!(app.ready_to_send());
+        app.set_session_permission_mode(PermissionMode::Ask);
+        let (id, method, _) = peer.next().unwrap();
+        peer.reply(id, &method, Err("permission request refused".into()));
+        app.receive(&ctx);
+        assert!(!app.error.is_empty());
+        assert!(!app.ready_to_send());
+        app.submit();
+        assert!(peer.next().is_none());
+        assert_eq!(app.permissions.mode, PermissionMode::Auto);
+        app.set_session_permission_mode(PermissionMode::Auto);
+        let (id, method, params) = peer.next().unwrap();
+        assert_eq!(params["mode"], "auto");
+        assert!(!app.ready_to_send());
+        peer.reply(
+            id,
+            &method,
+            Ok(json!({"session_id":"retry","mode":"auto","override":"auto"})),
+        );
+        app.receive(&ctx);
+        assert!(app.error.is_empty() && app.permissions.error.is_empty());
+        assert!(app.ready_to_send());
+        assert_eq!(app.draft, "keep this");
+        assert!(peer.next().is_none());
     }
 
     #[test]
@@ -882,6 +1179,7 @@ mod tests {
         assert!(app.permissions.is_override);
         assert_eq!(app.permissions.allowlist, vec!["cargo:test".to_owned()]);
         assert!(app.permissions.error.is_empty());
+        assert_eq!(peer.next().unwrap().1, "capabilities");
 
         // Global errors must not be silently dropped.
         app.sync_global_permissions();
@@ -891,6 +1189,19 @@ mod tests {
         assert_eq!(app.global_permissions_pending, None);
         assert_eq!(app.permissions.error, "permission sync denied");
         assert_eq!(app.permissions.mode, PermissionMode::Ask);
+        app.draft = "unsent".into();
+        assert!(!app.ready_to_send());
+        app.sync_global_permissions();
+        let (id, method, _) = peer.next().unwrap();
+        peer.reply(
+            id,
+            &method,
+            Ok(json!({"scope":"global","mode":"full_access"})),
+        );
+        app.receive(&ctx);
+        assert!(app.permissions.error.is_empty() && app.error.is_empty());
+        assert_eq!(app.permissions.mode, PermissionMode::Ask);
+        assert!(app.ready_to_send());
     }
 
     #[test]
@@ -901,7 +1212,12 @@ mod tests {
         let mut prefs = Preferences::default();
         prefs.set_permission_mode(PermissionMode::Ask);
         let mut app = Desktop::with_bridge(&ctx, dir.path().to_path_buf(), bridge, prefs);
-        app.permissions.pending = Some(99);
+        app.permissions.pending = Some(PendingPermission {
+            id: 99,
+            previous: PermissionMode::Ask,
+            was_override: false,
+            submit: false,
+        });
         app.permissions.is_override = true;
         app.permissions.error = "prior error".into();
 

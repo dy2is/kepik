@@ -334,7 +334,14 @@ impl Desktop {
     }
 
     pub(crate) fn launch_prefs(&self) -> bridge::LaunchPrefs {
-        bridge::LaunchPrefs::from_prefs(&self.prefs)
+        let mut prefs = bridge::LaunchPrefs::from_prefs(&self.prefs);
+        if self.sync_permissions_on_ready {
+            prefs.pending_mode = Some(self.prefs.permission_mode);
+            if self.prefs.permission_mode == permissions::PermissionMode::Auto {
+                prefs.exec_net_full = Some(self.prefs.allow_network_in_auto);
+            }
+        }
+        prefs
     }
 
     fn can_change_access(&self) -> bool {
@@ -521,6 +528,8 @@ impl Desktop {
     fn controls_locked(&self) -> bool {
         self.importing.is_some()
             || self.scope.pending.is_some()
+            || self.permissions.pending.is_some()
+            || self.global_permissions_pending.is_some()
             || self.conversation.recovery_ui.pending()
             || self.opening.is_some()
             || self.effort.pending.is_some()
@@ -629,6 +638,7 @@ impl Desktop {
 
     fn can_override(&self, turn: &str) -> bool {
         self.online
+            && self.permissions.error.is_empty()
             && !self.threads.inspecting()
             && !self.locked()
             && !self.conversation.blocked()
@@ -1177,13 +1187,19 @@ impl Desktop {
                     self.error = tr("Incomplete session snapshot.").into();
                     return;
                 }
-                self.accept_snapshot(
-                    &v,
-                    self.project.clone(),
-                    (carry && scope::fresh_conversation(&v)) || (send && self.session.is_empty()),
-                );
+                let take_draft =
+                    (carry && scope::fresh_conversation(&v)) || (send && self.session.is_empty());
+                let draft_mode =
+                    (take_draft && self.session.is_empty() && self.permissions.is_override)
+                        .then_some(self.permissions.mode);
+                self.accept_snapshot(&v, self.project.clone(), take_draft);
                 self.refresh_sessions();
-                if send && !self.override_indeterminate_block {
+                let send = send && !self.override_indeterminate_block;
+                if let Some(mode) = draft_mode {
+                    // Pin the explicit choice to this new session before its
+                    // first turn. A failed acknowledgement leaves the draft here.
+                    self.request_session_mode(mode, send);
+                } else if send {
                     self.submit();
                 }
             }
@@ -1223,22 +1239,26 @@ impl Desktop {
                 Notice::Ready => {
                     self.online = true;
                     self.offline = false;
+                    let force_sync = std::mem::take(&mut self.sync_permissions_on_ready);
+                    if force_sync
+                        || self.prefs.permission_mode != permissions::PermissionMode::Auto
+                        || self.prefs.allow_network_in_auto
+                        || self.prefs.allow_read_outside_project
+                        || (self.prefs.exec_net_full == Some(false)
+                            && self.prefs.effective_access() == preferences::AccessLevel::Project)
+                    {
+                        self.sync_global_permissions();
+                    }
                     if !self.session.is_empty() {
                         // A reconnect is not navigation. Keep the current settings page open.
                         let sid = self.session.clone();
                         self.request_attachment(&sid);
                     }
                     self.settings(json!({"op":"status"}));
-                    self.request("capabilities", json!({}));
-                    self.refresh_sessions();
-                    let force_sync = std::mem::take(&mut self.sync_permissions_on_ready);
-                    if force_sync
-                        || self.prefs.permission_mode != permissions::PermissionMode::Auto
-                        || self.prefs.allow_network_in_auto
-                        || self.prefs.allow_read_outside_project
-                    {
-                        self.sync_global_permissions();
+                    if self.global_permissions_pending.is_none() {
+                        self.request("capabilities", json!({}));
                     }
+                    self.refresh_sessions();
                 }
                 // The report reply needs the context to open the page, so it
                 // settles here instead of in the generic RPC table.
@@ -1259,12 +1279,18 @@ impl Desktop {
                     }
                     if value["event"] == "permissions"
                         && value["session_id"] == self.session
+                        && !self.session.is_empty()
+                        && value["mode"]
+                            .as_str()
+                            .and_then(permissions::PermissionMode::parse)
+                            .is_some()
                         && self.permissions.pending.is_none()
                     {
                         self.permissions = permissions::SessionPermissions::from_snapshot(
                             &value,
                             self.prefs.permission_mode,
                         );
+                        self.clear_permission_failure();
                     }
                     let busy = self.conversation.busy();
                     self.conversation.frame(&value);
@@ -1325,8 +1351,7 @@ impl Desktop {
                     self.picker = models::Picker::default();
                     self.model_switch = None;
                     self.effort = Default::default();
-                    self.permissions =
-                        permissions::SessionPermissions::with_default(self.prefs.permission_mode);
+                    self.reset_permissions(true);
                     self.global_permissions_pending = None;
                     self.report_pending = None;
                     if let Some(remote) = &mut self.preview_remote {

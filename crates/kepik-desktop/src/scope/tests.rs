@@ -117,6 +117,51 @@ fn reconnect_retires_old_permissions_and_keeps_settings_and_draft() {
 }
 
 #[test]
+fn only_a_carried_blank_draft_keeps_its_mode_across_folders_and_disconnects() {
+    use crate::permissions::PermissionMode;
+    for (attached, carry) in [(false, true), (true, true), (false, false)] {
+        let (ctx, mut app, _original) = desktop();
+        app.prefs.set_permission_mode(PermissionMode::FullAccess);
+        app.draft = "before opening a folder".into();
+        app.session = if attached {
+            "existing".into()
+        } else {
+            String::new()
+        };
+        app.permissions.mode = PermissionMode::Ask;
+        app.permissions.is_override = true;
+        app.permissions.session_id = app.session.clone();
+        let (bridge, peer) = pair();
+        app.scope.pending = Some(Pending {
+            bridge,
+            plan: Proposal {
+                root: Some(PathBuf::from("chosen")),
+                destination: Destination::Blank { carry },
+                back: None,
+            },
+            stage: Stage::Starting,
+        });
+        peer.push(Notice::Ready);
+        app.poll_scope(&ctx);
+        let keep = carry && !attached;
+        assert!(app.session.is_empty());
+        assert_eq!(app.draft.is_empty(), !carry);
+        assert_eq!(app.permissions.is_override, keep);
+        let expected = if keep {
+            PermissionMode::Ask
+        } else {
+            PermissionMode::FullAccess
+        };
+        assert_eq!(app.permissions.mode, expected);
+        peer.push(Notice::Offline("lost link".into()));
+        app.receive(&ctx);
+        assert!(app.offline);
+        assert_eq!(app.permissions.mode, expected);
+        assert_eq!(app.permissions.is_override, keep);
+    }
+}
+
+#[test]
 fn a_first_draft_can_only_be_sent_to_an_idle_empty_conversation() {
     for (field, value) in [
         (

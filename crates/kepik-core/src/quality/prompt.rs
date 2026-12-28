@@ -20,7 +20,9 @@
 /// version 8 replaces robotic audit tags and sentence-level rules with natural
 /// anti-sycophancy, strict language lock, prose/code anti-slop, deduplicated
 /// tool rules, and conversational folderless task/planning modules.
-pub const PROMPT_VERSION: u32 = 8;
+/// Version 9 puts conversational intent before workspace instructions and
+/// scopes file inspection to requests that depend on local content.
+pub const PROMPT_VERSION: u32 = 9;
 
 /// Which composition a call site needs. All variants share the same modules
 /// except for the one that names their access limits or question policy.
@@ -158,18 +160,18 @@ mod tests {
     fn prompt_version_is_stable_and_rule_changes_bump_it() {
         // Changing a rule changes a digest. Bump PROMPT_VERSION and update
         // these three digests in the same commit; never edit a digest alone.
-        assert_eq!(PROMPT_VERSION, 8);
+        assert_eq!(PROMPT_VERSION, 9);
         assert_eq!(
             sha256_hex(PROJECT),
-            "6012b838f1f90457289eee694027e63a67374bbc8382c6fb27d9ff189f89d204"
+            "36ff235bac8de50983eebefc041aafd5abc19e6876775e6038f5dd6a3f6a91f4"
         );
         assert_eq!(
             sha256_hex(FOLDERLESS),
-            "d1c7e4043e98372adfa145e689d5c7db34d8b84f2f47d2b342ffd3ca54cab62d"
+            "634861e74c3170f2504451f4af7e24a65a21044af04479fdd39f79eb92d25cbd"
         );
         assert_eq!(
             sha256_hex(SUBAGENT),
-            "2fb5715672e0f2208a7db168c6b650a3e9c44385ad2e9de8905b057fbf972573"
+            "8448e0baad42a88b00a2244700c66e687dfcf2021797b758d5a6929d1240dfa0"
         );
     }
 
@@ -181,6 +183,20 @@ mod tests {
         assert_eq!(compose(PromptMode::Project), PROJECT);
         assert_eq!(compose(PromptMode::Folderless), FOLDERLESS);
         assert_eq!(compose(PromptMode::Subagent), SUBAGENT);
+    }
+
+    #[test]
+    fn conversation_guidance_precedes_tool_rules_in_both_chat_modes() {
+        for prompt in [PROJECT, FOLDERLESS] {
+            let opening = prompt.split_once("## Effects").unwrap().0;
+            assert!(opening.contains("answer directly without tools"));
+            assert!(opening.contains("ordinary meaning"));
+            assert!(prompt.contains("Match the user's tone"));
+            assert!(!prompt.contains("a sharp partner for code"));
+            assert!(!prompt.contains("Inspect files and conventions first"));
+        }
+        assert!(PROJECT.contains("Only inspect files when the request depends on them"));
+        assert!(PROJECT.contains("use tools before guessing"));
     }
 
     #[test]

@@ -18,35 +18,32 @@ arrow keys and Enter. Esc goes back. When space permits, click the settings hint
 
 ## Desktop file and command access
 
-Open **Settings → Project and tools → Access and sandbox**. The project is
-either the folder you selected or the managed folder for the conversation.
-All relative paths and commands start there. A chat with no folder has no tools.
+Choose a default under **Settings → Project and tools → Permissions**.
+The selector under the composer applies to one conversation. For a new chat,
+Kepik waits for the daemon to confirm a different selection before sending
+the first message. A failed change leaves that message in the composer.
 
-| File access | What the model can do | Command access |
+| Mode | Project files | Commands |
 | --- | --- | --- |
-| Read only | Read, list and search in the project | Off, including subagents |
-| Project folder (default) | Also edit and write inside the project without asking for each change | Project sandbox when available |
-| Whole PC | Also use absolute paths to read and change files in other local folders without asking | Project sandbox until you enable **Allow commands outside the project folder** on Windows |
+| Ask | Read and search. Confirm each write or edit. | Off |
+| Auto | Read and change files inside the project. | Project sandbox when available. Choose network access under **Advanced**. |
+| Full access | Also use absolute paths in eligible local folders. | Direct Windows commands with the account's current rights and network access. On Linux, commands stay in the project sandbox. |
 
-**Allow commands full network access** is independent of file access. Leave
-it off to isolate commands from the network and host loopback. Enabling it
-allows commands to communicate with other machines and local services.
-This switch governs the command sandbox. Model connections and configured
-integrations have their own settings. File content can reach a provider even
-when command networking is isolated.
+A managed conversation has its own folder. A folderless conversation has no
+local file tools. A read-only connection cannot run commands or edit files.
+Sharing a reference folder adds only read access. Provider connections and
+integrations have separate settings.
 
-Changes are saved on this device. While idle, the window reconnects to its
-paired daemon and keeps the conversation, draft and settings page open.
-The status below the switches shows the daemon-confirmed command scope and
-network after reconnection. Other open windows keep their current connection.
-Leaving Whole PC clears the additional command grant. Selecting it again
-requires a new opt-in. The network preference is remembered during read-only
-mode and applies when commands are enabled again.
+Full access does not make Kepik an administrator. For example, Windows
+requires administrator rights even to [list the boot configuration](https://learn.microsoft.com/en-us/windows-hardware/drivers/devtest/bcdedit--enum).
+When a command reports access denied, keep the results of completed checks
+and investigate the specific resource. Approving the same command again
+does not change Windows permissions.
 
-On Linux and WSL, commands stay inside the project. On Windows, Whole PC
-means eligible local folders on fixed drives. Protected state, system policy,
-permissions and link restrictions still apply. Use a project grant when
-working with untrusted prompts or files. See the [technical boundaries](decisions/006-workspace-access.md).
+High-risk operations still need a separate decision. Review the full command
+in the approval card, including the last operation in a pipeline. Sensitive
+values may be redacted. These one-time decisions cannot become a rule for
+the rest of the conversation. See the [technical boundaries](decisions/006-workspace-access.md).
 
 ## Connecting
 

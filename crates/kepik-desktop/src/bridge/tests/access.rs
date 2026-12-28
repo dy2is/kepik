@@ -225,9 +225,44 @@ fn restricted_handshake_requires_exact_read_only_session_tools() {
 }
 
 #[test]
+fn ask_handshake_requires_staged_edits_isolated_network_and_no_commands() {
+    let launch = LaunchScope {
+        ask: true,
+        access: AccessLevel::Project,
+        ..Default::default()
+    };
+    let report = json!({"folderless":false,"tools_posture":"staged","effects_posture":"staged",
+        "enabled_tools":["read","write","edit"],"approval_required_tools":["write","edit"],
+        "sandbox":{"network":"isolated","command_root":"off"}});
+    assert!(launch.accepts(&report, false));
+    assert!(!launch.accepts(&report, true));
+    assert!(!LaunchScope {
+        ask: false,
+        ..launch
+    }
+    .accepts(&report, false));
+    for (field, value) in [
+        ("effects_posture", json!("project")),
+        ("effects_posture", json!("machine")),
+        ("approval_required_tools", json!(["edit"])),
+        ("sandbox", json!({"network":"full","command_root":"off"})),
+    ] {
+        let mut bad = report.clone();
+        bad[field] = value;
+        assert!(!launch.accepts(&bad, false), "{field}");
+    }
+    let mut bad = report;
+    bad["enabled_tools"] = json!(["read", "exec"]);
+    bad["sandbox"]["command_root"] = json!("project");
+    assert!(!launch.accepts(&bad, false));
+}
+
+#[test]
 fn handshake_requires_the_effective_command_and_network_scope() {
     let launch = LaunchScope {
         access: AccessLevel::Machine,
+        ask: false,
+        pending_mode: None,
         full_network: true,
         machine_commands: true,
     };
@@ -252,6 +287,50 @@ fn handshake_requires_the_effective_command_and_network_scope() {
 
 #[test]
 #[ignore = "requires KEPIK_DESKTOP_TEST_DAEMON pointing at a built sibling daemon"]
+fn owned_daemon_confirms_ask_and_resets_stale_defaults_before_ready() {
+    use crate::permissions::PermissionMode;
+    let home = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let project = folder.path().canonicalize().unwrap();
+    for (ask, pending_mode, posture) in [
+        (true, None, "staged"),
+        (true, None, "staged"),
+        (false, Some(PermissionMode::Auto), "project"),
+        (false, Some(PermissionMode::Auto), "project"),
+    ] {
+        let bridge = Bridge::launch_configured(
+            project.clone(),
+            egui::Context::default(),
+            Ok(test_command(home.path())),
+            LaunchPrefs {
+                access: AccessLevel::Project,
+                ask,
+                pending_mode,
+                exec_net_full: Some(false),
+                ..Default::default()
+            },
+            None,
+        );
+        assert!(matches!(receive(&bridge), Notice::Ready));
+        let report = rpc(&bridge, "capabilities", json!({})).unwrap();
+        assert_eq!(report["effects_posture"], posture);
+        assert_eq!(report["sandbox"]["network"], "isolated");
+        if ask {
+            assert_eq!(report["sandbox"]["command_root"], "off");
+        } else {
+            // Simulate a previous default left behind during a mixed reset.
+            rpc(
+                &bridge,
+                "permissions",
+                json!({"scope":"global","mode":"full_access"}),
+            )
+            .unwrap();
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires KEPIK_DESKTOP_TEST_DAEMON pointing at a built sibling daemon"]
 fn owned_daemon_reconnects_with_each_access_level_and_keeps_the_settings_page() {
     let home = tempfile::tempdir().unwrap();
     let folder = tempfile::tempdir().unwrap();
@@ -271,6 +350,8 @@ fn owned_daemon_reconnects_with_each_access_level_and_keeps_the_settings_page() 
     ] {
         let prefs = LaunchPrefs {
             access,
+            ask: false,
+            pending_mode: None,
             exec_net_full: Some(network),
             exec_root_machine: wide,
             subagents_enabled: Some(false),

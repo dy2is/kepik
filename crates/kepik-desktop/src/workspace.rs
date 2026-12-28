@@ -537,7 +537,11 @@ impl Desktop {
                             && self.panel.is_none()
                             && self.preview_attachment.is_none()
                             && !self.override_indeterminate_block;
-                        if let Some(action) = self.conversation.show(ui, &t, available) {
+                        let mode = self.approval_mode();
+                        if let Some(action) = self
+                            .conversation
+                            .show_with_approval_mode(ui, &t, available, mode)
+                        {
                             match action {
                                 crate::conversation::MessageAction::OpenAgent(n) => {
                                     self.open_agent(n, true)
@@ -952,7 +956,13 @@ impl Desktop {
                 .inner;
             let left_w = (slider_rect.left() - inner.left() - 16.).max(0.);
             let font = type_scale::body_small();
-            if self.prefs.show_path && self.explicit_project().is_some() && welcome {
+            let checking_access =
+                self.permissions.pending.is_some() || self.global_permissions_pending.is_some();
+            if !checking_access
+                && self.prefs.show_path
+                && self.explicit_project().is_some()
+                && welcome
+            {
                 if left_w >= 48. {
                     let full = self
                         .project
@@ -979,6 +989,8 @@ impl Desktop {
             let configured = !self.model.is_empty() || self.default_model().is_some();
             let hint = if self.stopping {
                 Some(tr("Stopping…"))
+            } else if checking_access {
+                Some(tr("Checking access with Kepik…"))
             } else if busy
                 || !self.online
                 || self.conversation.blocked()
@@ -993,6 +1005,12 @@ impl Desktop {
                 Some(tr("Resume this turn"))
             } else if !self.prefs.hints {
                 None
+            } else if cfg!(windows)
+                && self.project.is_some()
+                && !self.text_only_connection()
+                && self.permissions.mode == permissions::PermissionMode::FullAccess
+            {
+                Some(tr("Windows permissions unchanged"))
             } else if keys.ctrl_enter {
                 Some(tr("Ctrl + Enter to send"))
             } else {

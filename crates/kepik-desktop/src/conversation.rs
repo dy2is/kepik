@@ -2,6 +2,7 @@
 use crate::tr;
 use kepik_types::command::{
     failures, file_observation, file_summary, process_meta, CommandOutcome, Failure, FileChecks,
+    WindowsAccessHint,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -214,6 +215,21 @@ pub struct PendingApproval {
 }
 
 impl PendingApproval {
+    /// Older daemons only supplied a short excerpt in the description. Keep it
+    /// as a fallback, never alongside a newer, separately redacted preview.
+    fn command_risk(&self) -> Option<(&str, &str)> {
+        let (reason, excerpt) = self
+            .description
+            .strip_prefix("Irreversible action (")?
+            .split_once("): ")?;
+        Some((reason, self.preview.as_deref().unwrap_or(excerpt)))
+    }
+
+    fn session_scope(&self) -> Option<&str> {
+        self.scope_key.as_ref()?;
+        self.scope_label.as_deref()
+    }
+
     fn from_value(v: &Value) -> Option<Self> {
         let id = gate_id(v);
         if id.is_empty() {
@@ -239,16 +255,25 @@ impl PendingApproval {
             .to_owned();
         let preview = v["preview"]
             .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.trim().is_empty())
             .map(str::to_owned);
+        // A label alone cannot authorize a broader choice. Even on mixed
+        // versions, a one-time confirmation must stay a one-time decision.
+        let one_time = kind == "ask"
+            || matches!(
+                v["family"].as_str(),
+                Some("exec:destructive" | "mcp:install" | "mcp:config")
+            )
+            || description.starts_with("Irreversible action")
+            || description.starts_with("Destructive command requires confirmation")
+            || description.starts_with("install MCP server ");
         let scope_key = v["scope_key"]
             .as_str()
-            .filter(|s| !s.is_empty())
+            .filter(|s| !one_time && !s.trim().is_empty())
             .map(str::to_owned);
         let scope_label = v["scope_label"]
             .as_str()
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.trim().is_empty())
             .map(str::to_owned);
         let options = v["options"]
             .as_array()
@@ -361,7 +386,6 @@ pub struct Conversation {
     layout_cache: render::LayoutCache,
     pinned_rows: BTreeSet<usize>,
     copied_action: Option<(usize, f64)>,
-    action_bar_rects: HashMap<usize, egui::Rect>,
     branch_points: HashMap<usize, String>,
     /// Most recently closed turn id. The override affordance exists
     /// only on this turn: the daemon refuses every older target.
@@ -381,6 +405,7 @@ pub struct Conversation {
     thread_tail: String,
     assignment: Option<String>,
     jump: bool,
+    show_latest: bool,
     summaries: HashMap<String, usize>,
     open_bursts: HashSet<usize>,
     options: DisplayOptions,
@@ -569,6 +594,10 @@ impl Activity {
             };
             let suffix =
                 header.strip_prefix(&format!("[process exit code {code}, {verdict}] {reason}"))?;
+            let suffix = match report.windows_access_hint {
+                Some(hint) => suffix.strip_suffix(hint.summary())?,
+                None => suffix,
+            };
             // Older receipts have no citation summary. A new success prefix
             // only exists when the daemon actually checked cited files.
             if !suffix.is_empty() || verdict == "succeeded" {
@@ -662,6 +691,7 @@ enum Status {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CommandReport {
     code: Option<i32>,
+    windows_access_hint: Option<WindowsAccessHint>,
     files: FileChecks,
     outcome: Option<CommandOutcome>,
     timings_ms: Option<[u32; 3]>,
@@ -694,10 +724,18 @@ impl CommandReport {
             })
             .flatten()
             .filter(|ms| *ms != 0);
+        let outcome = CommandOutcome::from_receipt(event);
+        let windows_access_hint = if matches!(outcome, Some(CommandOutcome::Failed(_))) {
+            meta.get("windows_access_hint")
+                .and_then(|value| WindowsAccessHint::deserialize(value).ok())
+        } else {
+            None
+        };
         Some(Self {
             code,
+            windows_access_hint,
             files: FileChecks::from_meta(meta),
-            outcome: CommandOutcome::from_receipt(event),
+            outcome,
             timings_ms: Self::timings(meta),
             timeout_ms,
         })
@@ -742,6 +780,14 @@ impl CommandReport {
             }
             FileChecks::Unavailable => tr("No reliable file check is available."),
         }
+    }
+
+    fn access_detail(self) -> Option<&'static str> {
+        Some(match self.windows_access_hint? {
+            WindowsAccessHint::BootStoreDenied => tr("BCDEdit reported access denied. Reading the Windows boot configuration requires administrator rights. Full access in Kepik does not grant those rights."),
+            WindowsAccessHint::ElevationRequired => tr("This command reports that it needs administrator rights. Full access in Kepik does not grant those rights."),
+            WindowsAccessHint::AccessDenied => tr("The command reported access denied. Check the target permissions. Approving a command in Kepik does not change Windows permissions."),
+        })
     }
 }
 
@@ -1004,6 +1050,16 @@ impl Conversation {
 
     pub fn blocked(&self) -> bool {
         self.blocked_reason().is_some()
+    }
+
+    pub(crate) fn can_extend_approval(&self, session: &str, gate_id: &str) -> bool {
+        self.session == session
+            && !self.resync
+            && !self.view_only
+            && self
+                .pending_approvals
+                .iter()
+                .any(|gate| gate.gate_id == gate_id && gate.session_scope().is_some())
     }
 
     pub(crate) fn can_review_reply(&self) -> bool {

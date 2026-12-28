@@ -56,6 +56,60 @@ fn read_file(i: usize, file: usize) -> Response {
     ))
 }
 
+// Exercise the real request body. The scripted replies prove neither model
+// compliance nor style, but the next turn must still be able to read a file.
+#[tokio::test]
+async fn conversation_guidance_reaches_tool_enabled_chats_and_preserves_file_followups() {
+    let question = "Comment je brise la glace avec mes nouveaux voisins ?";
+    for projected in [false, true] {
+        let provider = ScriptedProvider::start(vec![
+            answer("Tu peux commencer par leur dire bonjour en bas de chez toi."),
+            read_file(1, 0),
+            answer("Le rendez-vous est à midi."),
+        ])
+        .await;
+        let mut h = Harness::with_host(&provider, |host| Box::new(host.with_read_only_tools()));
+        h.engine = h.engine.with_session_tools(true);
+        if projected {
+            enable_test_spine(&mut h);
+        }
+        h.engine.chat(question).await.unwrap();
+        std::fs::write(h.workspace.path().join("item-0.txt"), "Rendez-vous à midi").unwrap();
+        h.engine
+            .chat("Lis item-0.txt et donne-moi l'heure.")
+            .await
+            .unwrap();
+
+        let requests = provider.finish().await;
+        assert_eq!(requests.len(), 3);
+        let first = &requests[0]["messages"];
+        assert_eq!(first[0]["role"], "system");
+        let system = first[0]["content"].as_str().unwrap();
+        assert!(system.contains("answer directly without tools"));
+        assert!(system.contains("Only inspect files when the request depends on them"));
+        if projected {
+            let context = first.to_string();
+            assert!(context.contains("Current turn budget:"));
+            assert!(!context.contains("steps without a verified effect"));
+        }
+        assert!(first
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message["role"] == "user"
+                && message["content"]
+                    .as_str()
+                    .is_some_and(|s| s.contains(question))));
+        assert_eq!(requests[0]["tools"], requests[1]["tools"]);
+        assert!(requests[1]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|schema| schema["function"]["name"] == "read"));
+        assert_play_history(&requests[2], "Rendez-vous à midi");
+    }
+}
+
 fn assert_play_history(request: &Value, evidence: &str) {
     let messages = request["messages"].as_array().unwrap();
     let body = request["messages"].to_string();

@@ -2405,6 +2405,11 @@ impl RuntimeToolHost {
 
     fn legacy_preview(call: &ToolCallEnvelope) -> Option<String> {
         match call.tool.as_str() {
+            // A short description can omit the operation at the end of a
+            // pipeline. Bind the entire redacted command to the decision.
+            "exec" => call.arguments["cmd"]
+                .as_str()
+                .map(crate::storage::redaction::redact_text_serving),
             "edit" => Some(format!(
                 "target: {}\nreplacement preview is available after validation",
                 call.arguments
@@ -3121,6 +3126,23 @@ mod tests {
             error: None,
             provider_id: None,
         }
+    }
+
+    #[test]
+    fn exec_approval_preview_includes_the_last_operation_without_secrets() {
+        let cmd = format!(
+            "{}[secret]private value[/secret]; Get-Date",
+            "Get-Item .; ".repeat(20)
+        );
+        let request = ToolCallEnvelope::from_provider(
+            &call("exec", serde_json::json!({"cmd":cmd})),
+            "session",
+        );
+        let preview = RuntimeToolHost::legacy_preview(&request).unwrap();
+        assert!(preview.starts_with("Get-Item .; "));
+        assert!(preview.ends_with("; Get-Date"));
+        assert!(!preview.contains("private value"));
+        assert_eq!(request.arguments["cmd"], cmd);
     }
 
     #[test]

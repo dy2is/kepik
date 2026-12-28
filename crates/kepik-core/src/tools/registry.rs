@@ -568,7 +568,7 @@ fn exec_descriptor(
     access: super::WorkspaceAccess,
 ) -> ToolDescriptor {
     let machine = access == super::WorkspaceAccess::MachineCommands;
-    let ps_tip = "In Windows PowerShell 5.1, chain with ';' instead of '&&', and pipe a single-quoted here-string (@' ... '@ | ssh host bash -s) for quoted/multiline remote or python commands instead of inline quotes.";
+    let ps_tip = "In Windows PowerShell 5.1, chain with ';' instead of '&&', and pipe a single-quoted here-string (@' ... '@ | ssh host bash -s) for quoted/multiline remote or python commands instead of inline quotes. Run checks that may require administrator rights separately. Keep useful partial results. A Kepik approval does not elevate Windows privileges.";
     let (shell, profile) = if machine {
         (
             "Windows PowerShell 5.1 (direct host)",
@@ -1162,6 +1162,12 @@ mod tests {
             assert!(machine.description.contains("USERPROFILE"));
             assert!(machine.description.contains("services"));
             assert!(machine.description.contains("direct host"));
+            assert!(machine
+                .description
+                .contains("does not elevate Windows privileges"));
+            assert!(machine
+                .description
+                .contains("administrator rights separately"));
             assert!(machine.description.contains("chain with ';'"));
             assert!(!machine.description.contains("in MXC"));
             assert!(!machine.description.contains("sandbox paths"));

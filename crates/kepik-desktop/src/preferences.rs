@@ -308,7 +308,7 @@ impl Preferences {
         self.machine_scope = level == AccessLevel::Machine;
     }
 
-    /// Set the 3-mode permission default with zero double-confirmation friction.
+    /// Keep the next launch consistent with the live permission default.
     pub(super) fn set_permission_mode(&mut self, mode: crate::permissions::PermissionMode) {
         self.permission_mode = mode;
         match mode {
@@ -333,6 +333,25 @@ impl Preferences {
     /// diff handler).
     pub(super) fn launch_differs(&self, other: &Self) -> bool {
         bridge::LaunchPrefs::from_prefs(self) != bridge::LaunchPrefs::from_prefs(other)
+    }
+
+    pub(super) fn permissions_differ(&self, other: &Self) -> bool {
+        self.permission_mode != other.permission_mode
+            || self.allow_network_in_auto != other.allow_network_in_auto
+            || self.allow_read_outside_project != other.allow_read_outside_project
+            || self.exec_net_full != other.exec_net_full
+    }
+
+    /// The daemon resolves permission defaults on each turn. Replacing the
+    /// bridge immediately would discard the queued permissions request.
+    pub(super) fn needs_relaunch(&self, other: &Self) -> bool {
+        self.launch_differs(other)
+            && (!self.permissions_differ(other)
+                || self.effective_access() == AccessLevel::ReadOnly
+                || other.effective_access() == AccessLevel::ReadOnly
+                || self.review_enabled != other.review_enabled
+                || self.subagents_enabled != other.subagents_enabled
+                || self.context_spine_enabled != other.context_spine_enabled)
     }
 
     pub(super) fn theme(&self, seed: Color32, system_dark: bool) -> Theme {
@@ -437,6 +456,18 @@ impl Desktop {
             return false;
         }
         true
+    }
+
+    /// Call only after the desktop preferences have been saved successfully.
+    pub(super) fn apply_saved_access(&mut self, before: Preferences, restart: bool) {
+        if !before.permissions_differ(&self.prefs) {
+            return;
+        }
+        if restart || !self.online {
+            self.sync_permissions_on_ready = true;
+        } else {
+            self.sync_global_permissions();
+        }
     }
 
     pub(super) fn zoom_shortcuts(&mut self, ctx: &Context) {
@@ -573,29 +604,17 @@ impl Desktop {
         if clicked {
             if armed {
                 let fresh = Preferences::default();
-                if self.prefs.launch_differs(&fresh) && !self.can_change_access() {
+                if (self.prefs.launch_differs(&fresh) || self.prefs.permissions_differ(&fresh))
+                    && !self.can_change_access()
+                {
                     self.error =
                         tr("Wait for the current operation to finish before changing access.")
                             .into();
                 } else {
-                    let restarts_bridge =
-                        self.prefs.launch_differs(&fresh) && self.project.is_some();
-                    let permission_changed = self.prefs.permission_mode != fresh.permission_mode
-                        || self.prefs.allow_network_in_auto != fresh.allow_network_in_auto
-                        || self.prefs.allow_read_outside_project
-                            != fresh.allow_read_outside_project;
                     self.prefs = fresh;
-                    if self.session.is_empty() {
-                        self.permissions = permissions::SessionPermissions::with_default(
-                            self.prefs.permission_mode,
-                        );
-                    }
-                    if restarts_bridge {
-                        if permission_changed {
-                            self.sync_permissions_on_ready = true;
-                        }
-                    } else {
-                        self.sync_global_permissions();
+                    if self.session.is_empty() && self.permissions.is_override {
+                        self.permissions =
+                            permissions::SessionPermissions::with_default(fresh.permission_mode);
                     }
                 }
             }

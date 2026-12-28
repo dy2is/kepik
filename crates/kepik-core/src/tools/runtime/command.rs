@@ -2,6 +2,7 @@
 //! workspace capability. A log handle is an identifier, never a caller path.
 use super::{Journal, ToolCallEnvelope, ToolErrorKind, ToolResult, ToolStatus};
 use crate::tools::{model::TOOL_RESULT_PROTOCOL, process};
+use kepik_types::command::WindowsAccessHint;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::io::{self, Read};
@@ -65,6 +66,54 @@ impl<'a> Request<'a> {
     }
 }
 
+/// PowerShell may merge native stderr into stdout. Only attach advice to
+/// observed failed exits. Never derive a policy decision from console text.
+fn windows_access_hint(
+    status: ToolStatus,
+    exit: Option<i32>,
+    command: &str,
+    output: &str,
+) -> Option<WindowsAccessHint> {
+    if status != ToolStatus::Failed || matches!(exit, None | Some(0)) {
+        return None;
+    }
+    let output = output.to_lowercase();
+    if [
+        "requires elevation",
+        "requires elevated privileges",
+        "nécessite une élévation",
+        "nécessite des privilèges élevés",
+        "requires administrator privileges",
+    ]
+    .iter()
+    .any(|message| output.contains(message))
+    {
+        return Some(WindowsAccessHint::ElevationRequired);
+    }
+    if ![
+        "access is denied",
+        "access denied",
+        "accès refusé",
+        "accès est refusé",
+        "unauthorizedaccessexception",
+        "permissiondenied:",
+    ]
+    .iter()
+    .any(|message| output.contains(message))
+    {
+        return None;
+    }
+    if (output.contains("boot configuration data store")
+        || output.contains("magasin des données de configuration de démarrage"))
+        && command
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|token| token.eq_ignore_ascii_case("bcdedit"))
+    {
+        return Some(WindowsAccessHint::BootStoreDenied);
+    }
+    Some(WindowsAccessHint::AccessDenied)
+}
+
 pub(super) fn foreground(call: &ToolCallEnvelope, run: process::ProcessRun) -> ToolResult {
     let status = match run.outcome.classify_status() {
         "succeeded" => ToolStatus::Succeeded,
@@ -81,6 +130,20 @@ pub(super) fn foreground(call: &ToolCallEnvelope, run: process::ProcessRun) -> T
         && run.stdout.trim().is_empty()
         && run.stderr.trim().is_empty();
     let mut text = run.output_excerpt;
+    let access_hint = if cfg!(windows)
+        && !run.supervision_failed
+        && !run.outcome.cancelled
+        && !run.outcome.timed_out
+    {
+        windows_access_hint(
+            status,
+            run.outcome.exit_code,
+            call.arguments["cmd"].as_str().unwrap_or_default(),
+            &text,
+        )
+    } else {
+        None
+    };
     if status != ToolStatus::Succeeded || text.is_empty() || !run.path_evidence.is_empty() {
         let exit = run.outcome.exit_code.map_or_else(
             || "no exit code".to_owned(),
@@ -129,6 +192,9 @@ pub(super) fn foreground(call: &ToolCallEnvelope, run: process::ProcessRun) -> T
                 file.error.is_some(),
             )
         })));
+        if let Some(hint) = access_hint {
+            summary.push_str(hint.summary());
+        }
         if verdict == "failed" && silent {
             summary.push_str(
                 " No console output captured. The exit code alone does not identify the cause.",
@@ -176,6 +242,9 @@ pub(super) fn foreground(call: &ToolCallEnvelope, run: process::ProcessRun) -> T
         "benign_exit": run.benign_exit,
         "path_evidence": run.path_evidence,
     });
+    if let Some(hint) = access_hint {
+        result.meta["windows_access_hint"] = json!(hint);
+    }
     if let Some(digest) = run.output_sha256 {
         result.meta["output_sha256"] = digest.into();
         result.meta["output_handle"] = run.output_path.file_stem().and_then(|v| v.to_str()).into();
@@ -444,6 +513,32 @@ mod tests {
     use super::*;
     use crate::provider::ToolCall;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn windows_access_hints_require_a_failed_exit_and_corroborating_output() {
+        use WindowsAccessHint::*;
+        let failed = |cmd, text| windows_access_hint(ToolStatus::Failed, Some(1), cmd, text);
+        for output in [
+            "tar.exe\nImpossible d’ouvrir le magasin des données de configuration de démarrage.\r\nAccès refusé.",
+            "The boot configuration data store could not be opened.\nAccess is denied.",
+        ] {
+            assert_eq!(failed("Get-Date; BCDEdit.exe /enum", output), Some(BootStoreDenied));
+            assert_eq!(failed("Get-Date", output), Some(AccessDenied));
+            for status in [ToolStatus::Succeeded, ToolStatus::Uncertain, ToolStatus::Aborted, ToolStatus::BenignNoMatch] {
+                assert_eq!(windows_access_hint(status, Some(1), "bcdedit", output), None);
+            }
+            for code in [None, Some(0)] {
+                assert_eq!(windows_access_hint(ToolStatus::Failed, code, "bcdedit", output), None);
+            }
+        }
+        assert_eq!(
+            failed("Get-Item", "The requested operation requires elevation."),
+            Some(ElevationRequired)
+        );
+        assert_eq!(failed("Get-Item", "Accès refusé."), Some(AccessDenied));
+        assert_eq!(failed("bcdedit /enum", "Unknown parameter"), None);
+        assert_eq!(failed("Get-Item", ""), None);
+    }
 
     fn scratch_fixture() -> (tempfile::TempDir, Arc<Mutex<Journal>>, String, String) {
         let home = tempfile::tempdir().unwrap();

@@ -1,12 +1,23 @@
-//! Clean 3-mode permission settings (`Ask` / `Auto` / `Full access`) with
-//! a collapsible Advanced drawer and zero double-confirmation friction.
+//! Permission defaults, advanced options and the daemon's reported command scope.
 use super::*;
 use crate::permissions::PermissionMode;
 
 fn sandbox_summary(report: &Value) -> String {
     let sandbox = &report["sandbox"];
-    if report["effects_posture"] == "off" {
+    if report["effects_posture"] == "off" || report["effects_posture"] == "staged" {
         return tr("Commands are off.").into();
+    }
+    if sandbox["command_root"] == "machine" {
+        return if report["effects_posture"] == "machine"
+            && report["enabled_tools"]
+                .as_array()
+                .is_some_and(|tools| tools.iter().any(|tool| tool == "exec"))
+            && sandbox["network"] == "full"
+        {
+            tr("Windows account · Local folders · Full network").into()
+        } else {
+            tr("Command access is unconfirmed.").into()
+        };
     }
     if sandbox["available"] != true || sandbox["command_root"] == "off" {
         return tr("Sandbox unavailable. Commands are off.").into();
@@ -17,7 +28,6 @@ fn sandbox_summary(report: &Value) -> String {
         _ => tr("Sandbox"),
     };
     let files = match sandbox["command_root"].as_str() {
-        Some("machine") => tr("Local folders"),
         Some("project") => tr("Project folder"),
         _ => return tr("Command access is unconfirmed.").into(),
     };
@@ -27,6 +37,26 @@ fn sandbox_summary(report: &Value) -> String {
         _ => return tr("Command access is unconfirmed.").into(),
     };
     format!("{backend} · {files} · {network}")
+}
+
+#[test]
+fn windows_machine_summary_follows_approved_command_scope_not_the_mxc_probe() {
+    let mut report = json!({
+        "effects_posture":"machine", "enabled_tools":["exec"],
+        "sandbox":{"available":false,"network":"full","command_root":"machine","kind":"windows_mxc"}
+    });
+    assert_eq!(
+        sandbox_summary(&report),
+        tr("Windows account · Local folders · Full network")
+    );
+    report["enabled_tools"] = json!(["read"]);
+    assert_eq!(
+        sandbox_summary(&report),
+        tr("Command access is unconfirmed.")
+    );
+    report["effects_posture"] = json!("staged");
+    report["sandbox"]["command_root"] = json!("off");
+    assert_eq!(sandbox_summary(&report), tr("Commands are off."));
 }
 
 impl AccessLevel {
@@ -55,7 +85,7 @@ impl Desktop {
             subtitle(
                 ui,
                 t,
-                tr("Default mode for new conversations. You can override it per chat in the composer."),
+                tr("Applies to chats that use the default. Choose a different mode in the composer for one chat."),
             );
             let editable = self.can_change_access();
             let report = self
@@ -63,7 +93,6 @@ impl Desktop {
                 .as_ref()
                 .filter(|_| self.online)
                 .cloned();
-            let mut sync_needed = false;
 
             ui.add_enabled_ui(editable, |ui| {
                 let mut mode = self.prefs.permission_mode;
@@ -81,12 +110,7 @@ impl Desktop {
                     ],
                 );
                 if mode != self.prefs.permission_mode {
-                    // 1-click switch with ZERO double-confirmation dialog.
                     self.prefs.set_permission_mode(mode);
-                    if self.session.is_empty() {
-                        self.permissions.mode = mode;
-                    }
-                    sync_needed = true;
                 }
                 ui.add_space(4.);
                 if mode == PermissionMode::FullAccess {
@@ -191,17 +215,6 @@ impl Desktop {
                                     if self.prefs.permission_mode == PermissionMode::Auto {
                                         self.prefs.exec_net_full = Some(net_auto);
                                     }
-                                    sync_needed = true;
-                                }
-                                let mut read_outside = self.prefs.allow_read_outside_project;
-                                if toggle(
-                                    ui,
-                                    t,
-                                    &mut read_outside,
-                                    tr("Allow reading files outside the project"),
-                                ) {
-                                    self.prefs.allow_read_outside_project = read_outside;
-                                    sync_needed = true;
                                 }
                                 let can_run =
                                     self.prefs.effective_access() != AccessLevel::ReadOnly;
@@ -254,16 +267,32 @@ impl Desktop {
                 );
             });
 
-            if sync_needed {
-                self.sync_global_permissions();
-            }
-
             ui.add_space(4.);
             ui.separator();
             if self.offline {
                 subtitle(ui, t, tr("Disconnected. Access is unconfirmed."));
+            } else if self.global_permissions_pending.is_some()
+                || self.permissions.pending.is_some()
+            {
+                subtitle(ui, t, tr("Checking access with Kepik…"));
+            } else if !self.permissions.error.is_empty() {
+                subtitle(ui, t, tr("Kepik could not confirm this access mode. Check permissions before sending."));
             } else if let Some(report) = report.as_ref() {
-                subtitle(ui, t, &sandbox_summary(report));
+                subtitle(
+                    ui,
+                    t,
+                    &format!("{} · {}", tr("Default"), sandbox_summary(report)),
+                );
+                if self.permissions.is_override {
+                    subtitle(
+                        ui,
+                        t,
+                        &format!("{} · {}", tr("This chat"), self.permissions.mode.label()),
+                    );
+                    if self.permissions.mode != self.prefs.permission_mode {
+                        subtitle(ui, t, self.permissions.mode.description());
+                    }
+                }
                 if !editable && self.locked() {
                     subtitle(
                         ui,

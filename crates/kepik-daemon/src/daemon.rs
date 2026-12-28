@@ -1340,6 +1340,16 @@ impl Daemon {
                     Err(error) => RpcResponse::failure(&request, "replay", error.to_string()),
                 },
             },
+            // A paired client changing startup options and permissions together
+            // must verify the new launch before replacing a stale saved default.
+            "capabilities" if request.params["scope"] == "launch" => RpcResponse::ok(
+                &request,
+                self.capability_report_with_permissions(
+                    self.effects_capabilities(),
+                    self.config.workspace_access(),
+                    self.config.sandbox_exec_net(),
+                ),
+            ),
             "capabilities" => RpcResponse::ok(&request, self.capabilities_report()),
             "approve" => match self.respond_gate(&request.params, GateKind::Approval).await {
                 Ok(value) => RpcResponse::ok(&request, value),
@@ -8151,6 +8161,19 @@ mod effects_host_tests {
         assert_eq!(caps["tools_posture"], json!("machine"));
         assert_eq!(caps["sandbox"]["network"], json!("full"));
         assert_eq!(caps["exec_network_default"], json!("full"));
+
+        let launch = daemon
+            .handle_request(RpcRequest::new(
+                "launch",
+                "capabilities",
+                json!({"scope":"launch"}),
+            ))
+            .await
+            .result
+            .unwrap();
+        assert_eq!(launch["effects_posture"], "project");
+        assert_eq!(launch["sandbox"]["network"], "isolated");
+        assert_eq!(daemon.capabilities_report()["effects_posture"], "machine");
 
         // Global tools report reflects live FullAccess; session-scoped tools report respects Ask override.
         let global_tools = daemon
