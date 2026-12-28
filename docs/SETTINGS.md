@@ -18,7 +18,7 @@ arrow keys and Enter. Esc goes back. When space permits, click the settings hint
 
 ## Desktop file and command access
 
-Choose a default under **Settings → Project and tools → Permissions**.
+Choose a standard default under **Settings → Project and tools → Permissions**.
 The selector under the composer applies to one conversation. For a new chat,
 Kepik waits for the daemon to confirm a different selection before sending
 the first message. A failed change leaves that message in the composer.
@@ -45,29 +45,55 @@ in the approval card, including the last operation in a pipeline. Sensitive
 values may be redacted. These one-time decisions cannot become a rule for
 the rest of the conversation. See the [technical boundaries](decisions/006-workspace-access.md).
 
-### Windows administrator windows
+### Windows administrator access for one chat
 
-After an access error, first check whether the resource actually requires
-administrator rights. If it does, expand the failed command and choose
-**Open administrator window**, or use **Settings → Project and tools →
-Windows administrator**. Review the warning and choose **Continue to Windows**.
-Windows controls the User Account Control (UAC) prompt.
+**Admin** gives one chat Full access with Windows administrator rights.
+Commands can change protected files and security settings for everyone on
+the PC. Use this only with trusted content. High-risk actions still require
+separate approval.
 
-The new window starts separately, with an administrator banner. Your draft,
-the command and the project stay in the original window. Check what already
-ran before asking for the blocked step again. If Windows requests a different
-account, its profile and conversations may differ.
+- **Existing chat.** Wait for work to finish, choose **Admin** under the
+  composer, review the warning and choose **Continue to Windows**. A failed
+  command can also offer **Request administrator access** in its details.
+  The change keeps your conversation open and leaves the draft unsent.
+  Check which steps already ran before asking for the blocked step again.
+  Kepik never replays the failed command automatically.
+- **New chat.** Choose **Admin** before sending. **Admin on send** means
+  the request is pending. On the first send, review the warning and choose
+  **Authorize and send**. Kepik sends the unchanged draft only after it
+  verifies administrator access for that chat. Cancellation keeps your
+  draft and previous permissions.
+- **Default for new chats.** Under **Settings → Project and tools → Windows
+  administrator**, enable **Offer Admin for new chats** and confirm
+  **Use for new chats**. This option starts off. It preselects **Admin on
+  send** for new chats with a workspace and tool access. You can still
+  choose a standard mode. Opening Desktop never triggers this request.
 
-**Risk of system-wide changes.** Every conversation and tool in the new
-window can use administrator rights within its Kepik permissions. Open only
-trusted content. Close that window as soon as the work is done. Turning off
-the startup setting affects future launches, not a running process.
+Windows controls the [User Account Control (UAC) prompt](https://learn.microsoft.com/en-us/windows/security/application-security/application-control/user-account-control/how-it-works)
+each time Kepik starts an administrator daemon. The daemon must run under
+the same Windows account as Desktop. Kepik saves the preference only.
+It never stores Windows credentials or reuses consent for another chat.
 
-**Request administrator access at startup** is off by default. When enabled,
-an ordinary launch without a folder asks Windows once for that process.
-Cancel the prompt to open a standard window. An explicit directory argument
-never triggers automatic elevation. Kepik stores only the preference. It
-does not save credentials, change UAC policy or install a background service.
+To end access, choose **Ask**, **Auto** or **Full access**, switch chats
+or close the window. Turning off the new-chat preference leaves the current
+chat unchanged. If you launched Desktop itself as administrator, close it
+and reopen it normally to return to standard Windows permissions.
+
+### Reading a Windows command failure
+
+Check the reported line and exit code. An unhandled native failure can stop
+the script before later commands run. An assignment can capture diagnostics
+and `Out-Null` can discard them. Kepik identifies these cases without
+printing the captured values. For optional checks, run them separately or
+inspect `$LASTEXITCODE` immediately and report the failure explicitly.
+
+For finite output, [`Select-Object -First 10 -Wait`](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.utility/select-object?view=powershell-5.1)
+shows at most ten items while the producer finishes. Kepik applies this
+behavior to direct listings such as `tar -tf archive.zip | Select-Object -First 10`
+so a late archive error still fails the command.
+
+An invalid `cited_paths` entry prevents launch. Declare only files expected
+to change and omit the list for read-only checks.
 
 ## Connecting
 

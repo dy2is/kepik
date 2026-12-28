@@ -197,7 +197,8 @@ pub(super) fn foreground(call: &ToolCallEnvelope, run: process::ProcessRun) -> T
         }
         if verdict == "failed" && silent {
             summary.push_str(
-                " No console output captured. The exit code alone does not identify the cause.",
+                " No console output captured. The exit code alone does not identify the cause. \
+                 Check captured variables, redirected logs and partial effects before retrying.",
             );
         }
         text = if text.is_empty() {
@@ -538,6 +539,23 @@ mod tests {
         assert_eq!(failed("Get-Item", "Accès refusé."), Some(AccessDenied));
         assert_eq!(failed("bcdedit /enum", "Unknown parameter"), None);
         assert_eq!(failed("Get-Item", ""), None);
+        for (command, output) in [
+            (
+                "wsl.exe",
+                "Le sous-système Windows pour Linux n'est pas installé.",
+            ),
+            ("tar.exe", "tar.exe: file.txt: Not found in archive"),
+            (
+                "tar.exe",
+                "tar.exe: Error opening archive: Zstd decompression failed",
+            ),
+            (
+                "utility.exe",
+                "Stopped after native failure on line 3 (exit 1).",
+            ),
+        ] {
+            assert_eq!(failed(command, output), None, "{output}");
+        }
     }
 
     fn scratch_fixture() -> (tempfile::TempDir, Arc<Mutex<Journal>>, String, String) {

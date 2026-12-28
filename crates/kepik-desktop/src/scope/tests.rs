@@ -133,6 +133,7 @@ fn only_a_carried_blank_draft_keeps_its_mode_across_folders_and_disconnects() {
         app.permissions.session_id = app.session.clone();
         let (bridge, peer) = pair();
         app.scope.pending = Some(Pending {
+            admin: None,
             bridge,
             plan: Proposal {
                 root: Some(PathBuf::from("chosen")),
@@ -241,11 +242,128 @@ fn candidate(app: &mut Desktop, root: &Path) -> Peer {
     let (bridge, peer) = pair();
     app.panel = None;
     app.scope.pending = Some(Pending {
+        admin: None,
         bridge,
         plan,
         stage: Stage::Starting,
     });
     peer
+}
+
+fn admin_snapshot(sid: &str, root: &Path, elevated: bool) -> Value {
+    let mut next = snapshot(sid, Some(root));
+    next["permissions"] = json!({"session_id":sid, "administrator":elevated,
+        "mode": if elevated {"full_access"} else {"auto"}, "override":"default"});
+    next["pending_gates"] = json!([]);
+    next["queue"] = json!([]);
+    next
+}
+
+fn stage_admin(app: &mut Desktop, ctx: &Context, change: AdminChange, reply: Value) -> Peer {
+    let (bridge, mut peer) = pair();
+    app.scope.pending = Some(Pending {
+        admin: Some(change),
+        bridge,
+        stage: Stage::Starting,
+        plan: Proposal {
+            root: app.project.clone(),
+            destination: Destination::Resume(app.session.clone()),
+            back: None,
+        },
+    });
+    peer.push(Notice::Ready);
+    app.poll_scope(ctx);
+    let (id, method, params) = peer.next().unwrap();
+    assert_eq!(method, "attach");
+    assert_eq!(params["session_id"], app.session);
+    peer.reply(id, "attach", Ok(reply));
+    app.poll_scope(ctx);
+    peer
+}
+
+#[test]
+fn admin_handoff_requires_verified_idle_session_and_preserves_a_working_bridge() {
+    let (ctx, mut app, mut original) = desktop();
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path();
+    app.accept_snapshot(
+        &admin_snapshot("selected", folder, false),
+        Some(folder.to_owned()),
+        false,
+    );
+    app.draft = "keep this".into();
+    let good = admin_snapshot("selected", folder, true);
+    for (field, bad) in [
+        ("/permissions/session_id", json!("elsewhere")),
+        ("/permissions/administrator", json!(false)),
+        ("/permissions/mode", json!("auto")),
+        ("/session/session_id", json!("another")),
+        ("/running", json!(true)),
+        ("/recovery_required", json!(true)),
+        ("/pending_gates", json!([{}])),
+        ("/pending_gates", Value::Null),
+        ("/queue", json!({})),
+        ("/queue", json!([{"state":"queued"}])),
+        ("/queue", json!([{"state":"injecting"}])),
+        ("/queue", json!([{"state":"unknown"}])),
+    ] {
+        let mut reply = good.clone();
+        *reply.pointer_mut(field).unwrap() = bad;
+        let _ = stage_admin(&mut app, &ctx, AdminChange::Enter(None), reply);
+        assert!(!app.admin_active() && !app.elevation.paired(), "{field}");
+        assert_eq!(app.draft, "keep this");
+        let probe = app.request("ping", json!({})).unwrap();
+        assert!(std::iter::from_fn(|| original.next())
+            .any(|(id, method, _)| id == probe && method == "ping"));
+    }
+    let mut reply = good;
+    reply["queue"] = json!([{"state":"injected"},{"state":"promoted"},{"state":"expired"},{"state":"cancelled"}]);
+    let mut elevated = stage_admin(&mut app, &ctx, AdminChange::Enter(None), reply);
+    assert!(app.admin_active());
+    assert_eq!(app.draft, "keep this");
+    assert!(std::iter::from_fn(|| elevated.next()).all(|(_, method, _)| method != "chat"));
+    let mut normal = stage_admin(
+        &mut app,
+        &ctx,
+        AdminChange::Leave(permissions::PermissionMode::Ask),
+        admin_snapshot("selected", folder, false),
+    );
+    assert!(!app.admin_active() && !app.elevation.paired());
+    assert_eq!(app.draft, "keep this");
+    let (_, _, mode) = std::iter::from_fn(|| normal.next())
+        .find(|(_, method, _)| method == "set_session_permissions")
+        .unwrap();
+    assert_eq!(mode["mode"], "ask");
+}
+
+#[test]
+fn admin_authorized_first_send_requires_the_same_draft_and_empty_history() {
+    for (changed, existing) in [(true, false), (false, true), (false, false)] {
+        let (ctx, mut app, _original) = desktop();
+        let root = tempfile::tempdir().unwrap();
+        let mut next = admin_snapshot("fresh", root.path(), true);
+        let mut normal = admin_snapshot("fresh", root.path(), false);
+        normal["replay"] = json!([]);
+        app.accept_snapshot(&normal, Some(root.path().to_owned()), false);
+        app.draft = "reviewed text".into();
+        let request = AdminChange::Enter(Some(app.admin_draft()));
+        if changed {
+            app.draft = "edited".into();
+        }
+        if !existing {
+            next["replay"] = json!([]);
+        }
+        let mut peer = stage_admin(&mut app, &ctx, request, next);
+        let chats = std::iter::from_fn(|| peer.next())
+            .filter(|(_, name, _)| name == "chat")
+            .collect::<Vec<_>>();
+        assert_eq!(app.admin_active(), !existing);
+        assert_eq!(chats.len(), usize::from(!changed && !existing));
+        if let Some((_, _, params)) = chats.first() {
+            assert_eq!(params["session_id"], "fresh");
+            assert_eq!(params["text"], "reviewed text");
+        }
+    }
 }
 
 #[test]

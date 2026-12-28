@@ -645,8 +645,8 @@ impl SupervisedCommand {
                 .lock()
                 .expect("process output lock poisoned");
             (
-                String::from_utf8_lossy(&live.stdout).into_owned(),
-                String::from_utf8_lossy(&live.stderr).into_owned(),
+                console_text(&live.stdout, cfg!(windows)),
+                console_text(&live.stderr, cfg!(windows)),
                 live.truncated,
             )
         };
@@ -994,12 +994,22 @@ impl CitedOutputs {
         let project = PathCapability::workspace(workspace, Access::Read)?;
         let mut roots = HashMap::new();
         let mut files = Vec::<CitedFile>::new();
-        for path in paths {
+        for (index, path) in paths.iter().enumerate() {
+            let invalid = |e: io::Error| {
+                io::Error::new(
+                    e.kind(),
+                    format!(
+                        "invalid cited_paths entry at index {index}: {e}. \
+                         Cite only files expected to change in writable folders. \
+                         Omit cited_paths for read-only checks. The command's access limits still apply."
+                    ),
+                )
+            };
             if path.trim().is_empty() {
-                return Err(io::Error::new(
+                return Err(invalid(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "cited path must be non-empty",
-                ));
+                )));
             }
             let project_target = || {
                 project
@@ -1013,12 +1023,11 @@ impl CitedOutputs {
             };
             #[cfg(not(windows))]
             let target = project_target();
-            let (base, relative) = target
-                .map_err(|e| io::Error::new(e.kind(), format!("invalid cited_paths entry: {e}")))?;
+            let (base, relative) = target.map_err(invalid)?;
             let root = match roots.entry(base) {
                 std::collections::hash_map::Entry::Occupied(entry) => Arc::clone(entry.get()),
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    let root = Arc::new(RootedDir::new(entry.key().clone())?);
+                    let root = Arc::new(RootedDir::new(entry.key().clone()).map_err(invalid)?);
                     entry.insert(root.clone());
                     root
                 }
@@ -1031,12 +1040,7 @@ impl CitedOutputs {
             if files.iter().any(|file| file.evidence.path == display) {
                 continue;
             }
-            let before = capture_signature(&root, &relative, &display).map_err(|error| {
-                io::Error::new(
-                    error.kind(),
-                    format!("cannot check declared output {relative:?}: {error}"),
-                )
-            })?;
+            let before = capture_signature(&root, &relative, &display).map_err(invalid)?;
             files.push(CitedFile {
                 root,
                 relative,
@@ -1426,6 +1430,78 @@ where
     }
 }
 
+/// Native Windows tools can write UTF-16LE directly between UTF-8 PowerShell
+/// lines, including a final UTF-8 stop diagnostic. Decode before redaction,
+/// excerpting and retention, using the same view for live and terminal logs.
+fn console_text(mut bytes: &[u8], windows: bool) -> String {
+    if !windows || (!bytes.contains(&0) && !bytes.starts_with(&[0xff, 0xfe])) {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let mut text = String::new();
+    let mut after_wide = false;
+    while !bytes.is_empty() {
+        let (pairs, _) = bytes.as_chunks::<2>();
+        // Check a short prefix before choosing the line delimiter. A single
+        // 0x0a byte can be part of a surrogate pair in UTF-16 (e.g. 😊).
+        let mut zeros = 0;
+        for pair in pairs.iter().take(8) {
+            zeros += usize::from(pair[1] == 0);
+            if pair == b"\n\0" || (zeros == 0 && pair.contains(&b'\n')) {
+                break;
+            }
+        }
+        let wide = bytes.starts_with(&[0xff, 0xfe]) || zeros >= 6 || (after_wide && zeros > 0);
+        let end = if wide {
+            pairs
+                .iter()
+                .position(|pair| pair == b"\n\0")
+                .map(|i| 2 * (i + 1))
+        } else {
+            bytes.iter().position(|&b| b == b'\n').map(|i| i + 1)
+        }
+        .unwrap_or(bytes.len());
+        let (record, rest) = bytes.split_at(end);
+        bytes = rest;
+        if wide {
+            if let Some(line) = utf16le_line(record, after_wide) {
+                text.push_str(&line);
+                after_wide = true;
+                continue;
+            }
+        }
+        text.push_str(&String::from_utf8_lossy(record));
+        after_wide = false;
+    }
+    text
+}
+
+fn utf16le_line(bytes: &[u8], after_wide_line: bool) -> Option<String> {
+    let bom = bytes.strip_prefix(&[0xff, 0xfe]);
+    let (pairs, trailing) = bom.unwrap_or(bytes).as_chunks::<2>();
+    if pairs.is_empty() || !trailing.is_empty() {
+        return None;
+    }
+    // Occasional NULs (e.g. a filename separator) are insufficient. Accept
+    // short continuation lines only with a UTF-16 newline and aligned NULs.
+    if bom.is_none() {
+        let zeros = pairs.iter().filter(|pair| pair[1] == 0).count();
+        if zeros * 4 < pairs.len() * 3
+            || (pairs.len() < 8 && !(after_wide_line && bytes.ends_with(b"\n\0")))
+        {
+            return None;
+        }
+    }
+    let mut line = String::new();
+    for c in char::decode_utf16(pairs.iter().copied().map(u16::from_le_bytes)) {
+        let c = c.ok()?;
+        if c.is_control() && !matches!(c, '\r' | '\n' | '\t') {
+            return None;
+        }
+        line.push(c);
+    }
+    Some(line)
+}
+
 fn format_capture(stdout: &str, stderr: &str) -> String {
     match (stdout.is_empty(), stderr.is_empty()) {
         (false, true) => stdout.into(),
@@ -1604,8 +1680,8 @@ fn render_live_output(process: &BackgroundProcess) -> String {
 fn render_live_output_locked(output: &LiveOutput) -> String {
     // F.3 output truth: live render is raw; serving redaction applies once when
     // the proc logs ToolResult is served.
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let stdout = console_text(&output.stdout, cfg!(windows));
+    let stderr = console_text(&output.stderr, cfg!(windows));
     format_capture(&stdout, &stderr)
 }
 
@@ -1719,6 +1795,48 @@ mod tests {
     #[cfg(unix)]
     use std::time::Duration;
     use tempfile::tempdir;
+
+    fn wide(text: &str) -> Vec<u8> {
+        text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+    }
+
+    #[test]
+    fn windows_console_decodes_mixed_native_and_shell_lines_before_redaction() {
+        let shell = "Résultat précédent ☀\r\n";
+        let native = "Le sous-système Windows pour Linux n'est pas installé.\r\n\r\n[secret]fixture[/secret] 😊\r\n";
+        let stop = "Stopped after native failure on line 3 (exit 1).\r\n";
+        let mut bytes = shell.as_bytes().to_vec();
+        bytes.extend(wide(native));
+        bytes.extend(stop.as_bytes());
+        let decoded = console_text(&bytes, true);
+        assert_eq!(decoded, format!("{shell}{native}{stop}"));
+        let (served, _) = super::super::redact::redact_tool_text(&decoded);
+        assert!(!served.contains("fixture"));
+        assert!(served.contains("n'est pas installé") && served.contains(stop));
+        assert_eq!(console_text(&bytes, false), String::from_utf8_lossy(&bytes));
+        assert_eq!(console_text(&wide("\u{feff}確定🔎"), true), "確定🔎");
+    }
+
+    #[test]
+    fn windows_console_preserves_utf8_and_ambiguous_binary_data() {
+        let mut invalid_pair = wide("native output");
+        invalid_pair.extend(0xd800u16.to_le_bytes());
+        let mut partial = wide("incomplete record");
+        partial.pop();
+        for bytes in [
+            "café 🔎\n".as_bytes(),
+            b"alpha\0bravo\0charlie\0",
+            b"a\0b\0",
+            &[0; 24],
+            &wide("binary\0with controls"),
+            b"a\0b\0c\0d\0e\0f\0g\0h\0plain-text",
+            b"a\0b\0c\0d\0e\0f\0",
+            &invalid_pair,
+            &partial,
+        ] {
+            assert_eq!(console_text(bytes, true), String::from_utf8_lossy(bytes));
+        }
+    }
 
     #[cfg(unix)]
     fn fixture_supervisor() -> (
@@ -2419,6 +2537,22 @@ mod tests {
         ] {
             assert!(observe(&[name(&forbidden)]).is_err(), "{forbidden:?}");
         }
+    }
+
+    #[test]
+    fn invalid_citation_identifies_the_entry_without_granting_access() {
+        let root = tempdir().unwrap();
+        let paths = ["allowed.txt".into(), "../outside.img".into()];
+        let error = CitedOutputs::observe(root.path(), &paths).err().unwrap();
+        let message = error.to_string();
+        assert!(
+            message.contains("invalid cited_paths entry at index 1"),
+            "{message}"
+        );
+        assert!(message.contains("Omit cited_paths for read-only checks"));
+        assert!(message.contains("access limits still apply"));
+        assert!(!message.contains("administrator"));
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
     }
 
     #[test]

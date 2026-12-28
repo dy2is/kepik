@@ -120,6 +120,7 @@ const SWARM_RPC_METHODS: &[&str] = &[
 ];
 pub(crate) const READ_ONLY_SLICE_CODE: &str = "read_only_slice";
 
+mod admin_session;
 mod attachments_rpc;
 mod permissions;
 mod providers_rpc;
@@ -128,6 +129,8 @@ mod settings;
 mod subagent_thread;
 #[derive(Clone)]
 pub struct Daemon {
+    // Only the private, one-client Windows transport sets this field.
+    admin_session: Option<String>,
     settings: Arc<settings::Settings>,
     pub(crate) config: DaemonConfig,
     pub(crate) sessions: Arc<RwLock<BTreeMap<String, SessionSummary>>>,
@@ -734,6 +737,7 @@ impl Daemon {
         let mcp_hub = Arc::new(Mutex::new(McpHubCache::default()));
         let (event_tx, _) = broadcast::channel(256);
         Ok(Self {
+            admin_session: None,
             settings: Arc::new(settings::Settings::new(
                 &config.kepik_home,
                 std::env::var("KEPIK_UI_CONTROL").ok(),
@@ -1478,7 +1482,11 @@ impl Daemon {
     /// scoped tool host and the `capabilities` report read this value, so
     /// advertisement and construction cannot drift apart.
     pub(crate) fn effects_capabilities(&self) -> EffectsCapabilities {
-        EffectsCapabilities::for_posture(self.config.effects, self.config.sandbox_exec_net())
+        EffectsCapabilities::for_access(
+            self.config.effects,
+            self.config.workspace_access(),
+            self.config.sandbox_exec_net(),
+        )
     }
 
     pub(crate) fn composer_metadata<'a>(
@@ -1748,7 +1756,8 @@ impl Daemon {
 
     fn capabilities_report_for_meta(&self, meta: &Map<String, Value>) -> Value {
         let perms = self.resolve_turn_permissions(meta);
-        let capabilities = EffectsCapabilities::for_posture(perms.posture, perms.network);
+        let capabilities =
+            EffectsCapabilities::for_access(perms.posture, perms.workspace_access, perms.network);
         self.capability_report_with_permissions(capabilities, perms.workspace_access, perms.network)
     }
 
@@ -1877,7 +1886,9 @@ impl Daemon {
             "off"
         };
         #[cfg(windows)]
-        let sandbox_status = if network == self.config.sandbox_exec_net() {
+        let sandbox_status = if machine && access == WorkspaceAccess::MachineCommands {
+            kepik_core::SandboxStatus::windows_trusted_host()
+        } else if network == self.config.sandbox_exec_net() {
             self.config.sandbox_status().clone()
         } else {
             kepik_core::SandboxStatus::windows_for_mode(network)
@@ -2882,7 +2893,8 @@ impl Daemon {
             .and_then(Value::as_str)
             .unwrap_or(effects_posture);
         let effective_mutating =
-            EffectsCapabilities::for_posture(perms.posture, perms.network).is_mutating();
+            EffectsCapabilities::for_access(perms.posture, perms.workspace_access, perms.network)
+                .is_mutating();
         let read_only =
             !effective_mutating && (self.config.read_only_slice || tools_posture == "read");
         Ok(json!({
@@ -3123,6 +3135,13 @@ impl Daemon {
                             };
                             #[cfg(test)]
                             if let Some(response) = self.refuse_preview_rpc(&request) {
+                                let frame = serde_json::to_string(&ServerFrame::response(response))
+                                    .map_err(|error| io::Error::other(error.to_string()))?;
+                                enqueue_socket_message(&outgoing_tx, Message::Text(frame.into())).await?;
+                                continue;
+                            }
+                            if self.admin_session.as_deref().is_some_and(|sid| !admin_session::allows(sid, &request, || self.mutation_target_session(&request).and_then(Result::ok))) {
+                                let response = RpcResponse::failure(&request, "admin_scope", "Leave administrator mode before changing conversation or permissions.");
                                 let frame = serde_json::to_string(&ServerFrame::response(response))
                                     .map_err(|error| io::Error::other(error.to_string()))?;
                                 enqueue_socket_message(&outgoing_tx, Message::Text(frame.into())).await?;
@@ -5495,6 +5514,7 @@ impl Daemon {
 
         let turn_perms = self.resolve_turn_permissions(&meta);
         let effective_posture = turn_perms.posture;
+        let effective_access = turn_perms.workspace_access;
         let effective_network = turn_perms.network;
 
         // The mutating workspace boundary also applies to read-only controller
@@ -5609,7 +5629,12 @@ impl Daemon {
             let effective_scope = if thinking_locked {
                 EffectsScope::None
             } else {
-                EffectsCapabilities::for_posture(effective_posture, effective_network).scope()
+                EffectsCapabilities::for_access(
+                    effective_posture,
+                    effective_access,
+                    effective_network,
+                )
+                .scope()
             };
             // Register the scoped host's approval broker for every mutating
             // posture (`Staged`, `Project`, `Machine`). Even approval-free
@@ -6385,6 +6410,23 @@ pub(crate) struct EffectsCapabilities {
 }
 
 impl EffectsCapabilities {
+    /// The advertised tools, engine and host must all probe the selected
+    /// executor. A trusted Windows shell does not depend on MXC availability.
+    fn for_access(
+        posture: EffectsPosture,
+        access: WorkspaceAccess,
+        network: kepik_core::NetworkMode,
+    ) -> Self {
+        if posture == EffectsPosture::Machine && access == WorkspaceAccess::MachineCommands {
+            Self {
+                posture,
+                scope: EffectsScope::for_workspace(access, network),
+            }
+        } else {
+            Self::for_posture(posture, network)
+        }
+    }
+
     pub(crate) fn for_posture(posture: EffectsPosture, network: kepik_core::NetworkMode) -> Self {
         Self::for_posture_with_probe(posture, network, |mode| {
             #[cfg(windows)]
@@ -6635,8 +6677,12 @@ fn build_scoped_effects_host(
         ),
     };
     Ok(ScopedEffectsToolHost {
+        capabilities: EffectsCapabilities::for_access(
+            posture,
+            host.workspace_access(),
+            exec_network,
+        ),
         inner: host.with_approval_timeout(approval_timeout),
-        capabilities: EffectsCapabilities::for_posture(posture, exec_network),
         session_id: session_id.to_owned(),
         deepthink_read_only: false,
         deepthink_thinking_locks: None,

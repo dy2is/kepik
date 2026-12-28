@@ -1,6 +1,8 @@
 $ErrorActionPreference='Stop'
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
 $OutputEncoding=[Console]::OutputEncoding
+# Match WSL's redirected output to this child shell's UTF-8 pipes.
+if ($null -eq $env:WSL_UTF8) { $env:WSL_UTF8 = '1' }
 if ($private:KepikIsolated) {
     # MXC starts with a disposable profile. Point PowerShell at the project home.
     $env:USERPROFILE=$env:HOME
@@ -44,6 +46,21 @@ $private:program = & {
     $edits = [System.Collections.Generic.SortedList[int,string]]::new()
     $script:KepikTargets = [System.Collections.Generic.List[string]]::new()
     $script:KepikNative = @{}
+    # Resolve at execution time. A script may have defined functions or
+    # aliases shadowing either command. An empty splat adds no parameters.
+    $script:KepikListOptions = {
+        param($index)
+        $lookup = $ExecutionContext.InvokeCommand
+        $producer = $lookup.GetCommand($script:KepikTargets[$index], 'All')
+        $selector = $lookup.GetCommand($script:KepikTargets[$index+1], 'All')
+        if ($selector -is [System.Management.Automation.AliasInfo]) { $selector = $selector.ResolvedCommand }
+        if ($producer -is [System.Management.Automation.ApplicationInfo] -and
+            $selector -is [System.Management.Automation.CmdletInfo] -and
+            $selector.ImplementingType.FullName -eq 'Microsoft.PowerShell.Commands.SelectObjectCommand') {
+            return @{ Wait = $true }
+        }
+        return @{}
+    }
     # Avoid PowerShell's default formatter for native stderr merged into
     # stdout. It includes a source excerpt and an internal wrapper location.
     $script:KepikStream = { process {
@@ -91,9 +108,39 @@ $private:program = & {
                     $node.VariablePath.UserPath -in '?','LASTEXITCODE','global:LASTEXITCODE'
                 }, $false)
             }
+            $hint = ''
+            if ($first -is [System.Management.Automation.Language.CommandAst]) {
+                $stages = $first.Parent.PipelineElements
+                $selector = $stages[1]
+                # -First stops the upstream process early. For a finite tar
+                # listing, drain it once so even a late archive error survives.
+                # Never extend an arbitrary stream or an intervening command.
+                if ($selector -is [System.Management.Automation.Language.CommandAst] -and
+                    $selector.GetCommandName() -in 'Select-Object','select','Microsoft.PowerShell.Utility\Select-Object' -and
+                    $selector.CommandElements.ParameterName -contains 'First' -and
+                    !($selector.CommandElements.ParameterName -match '^Wai(t)?$') -and
+                    $selector.CommandElements.Splatted -notcontains $true -and
+                    $first.GetCommandName() -match '(^|[\\/])(bsd)?tar(\.exe)?$' -and
+                    $first.CommandElements[1].Extent.Text -cmatch '^(-?[vzjJ]*t[vzjJ]*f?|--list)$') {
+                    $index = $script:KepikTargets.Count
+                    $script:KepikTargets.Add($first.GetCommandName())
+                    $script:KepikTargets.Add($selector.GetCommandName())
+                    $edits[$step.Extent.StartOffset] = '$script:KepikListParams = & $script:KepikListOptions ' + $index + '; '
+                    $edits[$selector.CommandElements[0].Extent.EndOffset] = ' @script:KepikListParams'
+                }
+                # Describe hidden output without replaying it, quoting the
+                # command or reading a variable that may hold sensitive data.
+                if ($stages[-1].GetCommandName() -eq 'Out-Null') {
+                    $hint = ' Out-Null discards pipeline output.'
+                } elseif ($step -is [System.Management.Automation.Language.AssignmentStatementAst]) {
+                    $hint = ' The assignment captures output. Check `$LASTEXITCODE immediately to handle the failure.'
+                } elseif ($first.Redirections.Count) {
+                    $hint = ' The command redirects output.'
+                }
+            }
             # A wrapper would change the automatic $? observed by the caller.
             if ($handler -and $handler.VariablePath.UserPath -eq '?') { continue }
-            $guard = !$handler -and ($next -or $block.Parent -ne $ast)
+            $guard = !$handler -and ($next -or $block.Parent -ne $ast -or $hint)
             $failed = '!$?'
             # Stop turns even exit-zero native stderr into an exception
             # with 2>&1. Resolve the command at invocation time, scope the
@@ -118,7 +165,7 @@ $private:program = & {
                         $edits[$first.Extent.StartOffset+1] = ' { $KepikTarget = '
                         $edits[$target.Extent.EndOffset] = '; ' + $resolve + '& $KepikTarget'
                     } else {
-                        $edits[$first.Extent.StartOffset] = '& { $KepikTarget = $script:KepikTargets[' + $index + ']; ' + $resolve
+                        $edits[$first.Extent.StartOffset] += '& { $KepikTarget = $script:KepikTargets[' + $index + ']; ' + $resolve
                     }
                     $close = ' }'
                     if ($first.Redirections | Where-Object {
@@ -131,7 +178,7 @@ $private:program = & {
             }
             if ($guard) {
                 $end = $step.Extent.EndOffset
-                $edits[$end] += ';if (' + $failed + ' -and $LASTEXITCODE) { [Console]::Error.WriteLine("Stopped after native failure on line ' + $step.Extent.StartLineNumber + ' (exit $LASTEXITCODE)."); exit $LASTEXITCODE }'
+                $edits[$end] += ';if (' + $failed + ' -and $LASTEXITCODE) { [Console]::Error.WriteLine("Stopped after native failure on line ' + $step.Extent.StartLineNumber + ' (exit $LASTEXITCODE).' + $hint + '"); exit $LASTEXITCODE }'
             }
         }
     }

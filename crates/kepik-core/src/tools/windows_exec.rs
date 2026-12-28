@@ -539,11 +539,26 @@ fn trusted_test_shells() -> Vec<PathBuf> {
 
 #[cfg(test)]
 fn run_trusted_fixture(shell: &Path, source: &str) -> std::process::Output {
+    run_trusted_fixture_with_wsl_utf8(shell, source, None)
+}
+
+#[cfg(test)]
+fn run_trusted_fixture_with_wsl_utf8(
+    shell: &Path,
+    source: &str,
+    wsl_utf8: Option<&str>,
+) -> std::process::Output {
     use std::os::windows::process::CommandExt;
 
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("host-home");
-    let output = std::process::Command::new(shell)
+    let mut command = std::process::Command::new(shell);
+    if let Some(value) = wsl_utf8 {
+        command.env("WSL_UTF8", value);
+    } else {
+        command.env_remove("WSL_UTF8");
+    }
+    let output = command
         .args(TRUSTED_POWERSHELL_ARGS)
         .current_dir(dir.path())
         .env(EXEC_SOURCE, source)
@@ -556,6 +571,132 @@ fn run_trusted_fixture(shell: &Path, source: &str) -> std::process::Output {
         .unwrap();
     assert!(!home.exists(), "host command initialized an MXC profile");
     output
+}
+
+#[test]
+fn trusted_powershell_defaults_wsl_to_utf8_and_preserves_explicit_settings() {
+    for shell in trusted_test_shells() {
+        for (setting, expected) in [(None, "1"), (Some("0"), "0")] {
+            let result =
+                run_trusted_fixture_with_wsl_utf8(&shell, "cmd.exe /d /c echo %WSL_UTF8%", setting);
+            assert!(result.status.success(), "{shell:?} {result:?}");
+            assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), expected);
+        }
+    }
+}
+
+#[test]
+fn trusted_powershell_drains_tar_listings_and_preserves_late_failures() {
+    if !system_dir().unwrap().join(r"System32\tar.exe").is_file() {
+        eprintln!("skipped: the Windows tar executable is unavailable");
+        return;
+    }
+    // More than a pipe buffer of names forces the reader to keep draining.
+    // The missing pattern is only diagnosed after all matches are printed.
+    const ARCHIVE: &str = r#"
+        $env:PATH = "$env:SystemRoot\System32"
+        Add-Type -AssemblyName System.IO.Compression
+        $stream = [IO.File]::OpenWrite([IO.Path]::Combine($PWD.Path, "tiny.zip"))
+        $archive = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Create)
+        try {
+            for ($i=1; $i -le 5000; $i++) { [void]$archive.CreateEntry("entry-$i") }
+        } finally { $archive.Dispose() }
+    "#;
+    for shell in trusted_test_shells() {
+        for (src, code) in [
+            ("tar.exe -tf tiny.zip | Select-Object -First 3", 0),
+            ("$r = tar --list -f tiny.zip 2>&1 | select -First 3; $r", 0),
+            (
+                r#"
+                Set-StrictMode -Version Latest
+                function Select-Object {
+                    param($First)
+                    if ($args) { throw "unexpected parameter" }
+                    $input | Microsoft.PowerShell.Utility\Select-Object -First $First
+                }
+                tar.exe -tf tiny.zip | Select-Object -First 3
+                "#,
+                0,
+            ),
+            (
+                r#"tar.exe -tf tiny.zip "entry-*" missing | Select-Object -First 3; "unexpected""#,
+                1,
+            ),
+        ] {
+            let result = run_trusted_fixture(&shell, &format!("{ARCHIVE}\n{src}"));
+            assert_eq!(
+                result.status.code(),
+                Some(code),
+                "{shell:?} {src} {result:?}"
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&result.stdout)
+                    .lines()
+                    .collect::<Vec<_>>(),
+                ["entry-1", "entry-2", "entry-3"],
+                "{shell:?} {src} {result:?}"
+            );
+            if code != 0 {
+                assert!(
+                    String::from_utf8_lossy(&result.stderr).contains("missing"),
+                    "{result:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn trusted_powershell_preserves_select_short_circuit_and_real_negative_exit() {
+    for shell in trusted_test_shells() {
+        let result = run_trusted_fixture(
+            &shell,
+            r#"
+            function tar { 1; throw 'unexpected drain' }
+            tar -tf any | Select-Object -First 1
+            tar -tf any | Select-Object -First 1 -Wait:$false
+            cmd.exe /d /c exit -1 | Select-Object -First 1
+            "unexpected"
+            "#,
+        );
+        assert_eq!(result.status.code(), Some(-1), "{shell:?} {result:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&result.stdout)
+                .lines()
+                .collect::<Vec<_>>(),
+            ["1", "1"]
+        );
+    }
+}
+
+#[test]
+fn trusted_powershell_explains_hidden_output_without_disclosing_it() {
+    for shell in trusted_test_shells() {
+        for (src, hint) in [
+            (
+                r#"$r = cmd.exe /d /c "echo private-marker 1>&2 & exit /b 25" 2>&1; "result: $r""#,
+                "Check $LASTEXITCODE",
+            ),
+            (
+                r#"cmd.exe /d /c "echo private-marker 1>&2 & exit /b 25" 2>&1 | Out-Null"#,
+                "Out-Null discards",
+            ),
+            (
+                r#"cmd.exe /d /c "echo private-marker 1>&2 & exit /b 25" 2>$null"#,
+                "redirects output",
+            ),
+        ] {
+            let result = run_trusted_fixture(&shell, src);
+            assert_eq!(result.status.code(), Some(25), "{shell:?} {result:?}");
+            assert!(result.stdout.is_empty(), "{result:?}");
+            let err = String::from_utf8_lossy(&result.stderr);
+            assert!(
+                err.contains("line 1 (exit 25)") && err.contains(hint),
+                "{err}"
+            );
+            assert!(!err.contains("private-marker"), "{err}");
+        }
+    }
 }
 
 #[test]

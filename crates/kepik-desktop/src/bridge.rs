@@ -22,8 +22,8 @@ use tokio_tungstenite::{
     tungstenite::{protocol::WebSocketConfig, Message},
 };
 
-type Socket =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+type Socket<S = tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> =
+    tokio_tungstenite::WebSocketStream<S>;
 // A timed-out library read retains its id until the one late reply arrives.
 // Only two reads can occupy slots, so a stalled disk cannot starve chat.
 type Pending = BTreeMap<u64, (String, Option<Instant>)>;
@@ -119,6 +119,15 @@ impl Bridge {
         Self::launch_configured(project, ctx, Self::daemon(), prefs, None)
     }
 
+    pub(super) fn administrator(
+        project: PathBuf,
+        ctx: egui::Context,
+        prefs: LaunchPrefs,
+        sid: String,
+    ) -> Self {
+        Self::launch_worker(Some(project), ctx, Self::daemon(), prefs, None, Some(sid))
+    }
+
     fn daemon() -> std::io::Result<Command> {
         std::env::current_exe().map(|exe| {
             Command::new(
@@ -161,7 +170,17 @@ impl Bridge {
         prefs: LaunchPrefs,
         prior: Option<JoinHandle<()>>,
     ) -> Self {
-        let project = project.into();
+        Self::launch_worker(project.into(), ctx, daemon, prefs, prior, None)
+    }
+
+    fn launch_worker(
+        project: Option<PathBuf>,
+        ctx: egui::Context,
+        daemon: std::io::Result<Command>,
+        prefs: LaunchPrefs,
+        prior: Option<JoinHandle<()>>,
+        admin_session: Option<String>,
+    ) -> Self {
         let (requests, queue) = mpsc::channel(MAX_PENDING);
         let (notices, inbox) = sync_channel(256);
         let (stop, stopped) = oneshot::channel();
@@ -177,6 +196,14 @@ impl Bridge {
                     .build()
                     .map_err(|_| "Could not start the desktop worker.".to_owned())
                     .and_then(|runtime| {
+                        if let Some(_sid) = admin_session {
+                            #[cfg(windows)]
+                            return runtime.block_on(admin::supervise(
+                                project, _sid, prefs, queue, stopped, &ui,
+                            ));
+                            #[cfg(not(windows))]
+                            return Err("Administrator mode requires Windows.".to_owned());
+                        }
                         runtime.block_on(supervise(daemon, project, prefs, queue, stopped, &ui))
                     });
                 if let Err(message) = result {
@@ -590,6 +617,18 @@ impl LaunchScope {
             && sandbox["command_root"] == root
             && (!has_exec || (!self.ask && !folderless && self.access != AccessLevel::ReadOnly))
     }
+
+    // A standard launch may legitimately offer files only. The private
+    // administrator bridge promises a working host shell before it can be used.
+    fn accepts_administrator(self, report: &Value) -> bool {
+        self.access == AccessLevel::Machine
+            && self.machine_commands
+            && self.full_network
+            && self.pending_mode.is_none()
+            && self.accepts(report, false)
+            // accepts() requires the root to be "off" whenever exec is absent.
+            && report["sandbox"]["command_root"] == "machine"
+    }
 }
 
 async fn handshake(
@@ -619,9 +658,19 @@ async fn handshake(
     let config = WebSocketConfig::default()
         .max_message_size(Some(32 * 1024 * 1024))
         .max_frame_size(Some(32 * 1024 * 1024));
-    let (mut socket, _) = connect_async_with_config(endpoint, Some(config), true)
+    let (socket, _) = connect_async_with_config(endpoint, Some(config), true)
         .await
         .map_err(|_| "Could not connect to the local daemon.")?;
+    verify_peer(socket, cwd, control, expected, false).await
+}
+
+async fn verify_peer<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    mut socket: Socket<S>,
+    cwd: Option<&str>,
+    control: &str,
+    expected: LaunchScope,
+    administrator: bool,
+) -> Result<Socket<S>, String> {
     let version = probe(&mut socket, "version", json!({})).await?;
     if version["protocol"] != kepik_types::PROTOCOL
         || version["schema_version"] != kepik_types::SCHEMA_VERSION
@@ -633,7 +682,13 @@ async fn handshake(
     if expected.ask && cwd.is_some() && capabilities["effects_posture"] == "project" {
         pending = Some(crate::permissions::PermissionMode::Ask);
     }
-    if pending.is_some() {
+    if administrator {
+        if cwd.is_none() || !expected.accepts_administrator(&capabilities) {
+            return Err(
+                "Administrator mode requires Windows host commands for this project.".into(),
+            );
+        }
+    } else if pending.is_some() {
         // Authenticate the requested launch scope before sending a control
         // token. The live report may still reflect the previous default.
         let launch = LaunchScope {
@@ -678,7 +733,11 @@ async fn handshake(
 
 // The desktop protocol version predates folderless chat. Check the resolved
 // authority too, before sending a control token, prompt or session identifier.
-async fn probe(socket: &mut Socket, method: &str, params: Value) -> Result<Value, String> {
+async fn probe<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    socket: &mut Socket<S>,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
     socket
         .send(Message::Text(
             json!({"req_id":method,"method":method,"params":params})
@@ -843,8 +902,8 @@ async fn wait_for_timeout(pending: &Pending) {
     }
 }
 
-async fn pump(
-    socket: &mut Socket,
+async fn pump<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    socket: &mut Socket<S>,
     mut queue: mpsc::Receiver<Request>,
     cwd: Option<&str>,
     control: &str,
@@ -881,6 +940,8 @@ async fn pump(
     }
 }
 
+#[cfg(windows)]
+mod admin;
 #[cfg(windows)]
 mod child_job {
     use std::ffi::c_void;
@@ -1021,6 +1082,29 @@ mod lifecycle_tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+
+    #[test]
+    fn administrator_requires_host_exec_even_when_standard_files_only_is_valid() {
+        let scope = LaunchScope {
+            access: AccessLevel::Machine,
+            machine_commands: true,
+            full_network: true,
+            ..Default::default()
+        };
+        let mut report = json!({"folderless":false,"effects_posture":"machine",
+            "enabled_tools":["read","write"],"sandbox":{"network":"full","command_root":"off"}});
+        assert!(scope.accepts(&report, false));
+        assert!(!scope.accepts_administrator(&report));
+        report["sandbox"]["command_root"] = json!("machine");
+        assert!(!scope.accepts_administrator(&report));
+        report["enabled_tools"] = json!(["read", "write", "exec"]);
+        assert!(scope.accepts_administrator(&report));
+        report["sandbox"]["command_root"] = json!("project");
+        assert!(!scope.accepts_administrator(&report));
+        report["sandbox"]["command_root"] = json!("machine");
+        report["sandbox"]["network"] = json!("isolated");
+        assert!(!scope.accepts_administrator(&report));
+    }
 
     fn test_bridge(worker_fn: impl FnOnce(oneshot::Receiver<()>) + Send + 'static) -> Bridge {
         let (requests, _queue) = mpsc::channel(1);

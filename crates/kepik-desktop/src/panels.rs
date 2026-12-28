@@ -664,9 +664,9 @@ impl Desktop {
                     }
                 });
             });
-        if before.request_admin_on_start && !self.prefs.request_admin_on_start {
+        if before.admin_for_new_chats && !self.prefs.admin_for_new_chats {
             if self.persist_admin_choice(false) {
-                before.request_admin_on_start = false;
+                before.admin_for_new_chats = false;
             } else {
                 self.prefs = before;
             }

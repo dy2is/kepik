@@ -57,10 +57,7 @@ fn main() -> eframe::Result {
         .and_then(|p| std::fs::read(p).ok())
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
-    let Some(elevation) = elevation::State::startup(argument.as_deref(), &prefs) else {
-        return Ok(());
-    };
-    let project = initial_project(argument.filter(|arg| arg != elevation::MARKER));
+    let project = initial_project(argument);
     let icon = IconData {
         rgba: include_bytes!(concat!(env!("OUT_DIR"), "/mark.rgba")).to_vec(),
         width: 128,
@@ -82,8 +79,7 @@ fn main() -> eframe::Result {
             #[cfg(windows)]
             window_corners::apply(cc);
             let mut app = Desktop::open(&cc.egui_ctx, project, prefs);
-            app.elevation = elevation;
-            app.elevation.publish(&cc.egui_ctx);
+            app.elevation = elevation::State::startup();
             Ok(Box::new(AppShell(Some(app))))
         }),
     )
@@ -351,7 +347,8 @@ impl Desktop {
     }
 
     fn can_change_access(&self) -> bool {
-        !self.locked()
+        !self.elevation.paired()
+            && !self.locked()
             && self.can_carry_draft()
             && (self.offline || (self.online && self.accounts.request.is_none()))
     }
@@ -359,6 +356,7 @@ impl Desktop {
     /// Only idle connections can be replaced. Discard old capability and
     /// request IDs immediately, keeping the visible conversation and editor.
     fn restart_bridge(&mut self, ctx: &Context) {
+        self.elevation.detach();
         self.bridge
             .relaunch(self.project.clone(), ctx.clone(), self.launch_prefs());
         self.reset_connection();
@@ -757,6 +755,10 @@ impl Desktop {
             .any(|a| !a.belongs_to(self.project.as_deref()))
         {
             self.error = tr("An attachment is unavailable. Remove it or attach it again.").into();
+            return;
+        }
+        if !self.session.is_empty() && self.admin_selected() && !self.admin_active() {
+            self.elevation.request(elevation::Request::Send);
             return;
         }
         if let Some(target) = self.play_target() {
@@ -1199,10 +1201,14 @@ impl Desktop {
                 let draft_mode =
                     (take_draft && self.session.is_empty() && self.permissions.is_override)
                         .then_some(self.permissions.mode);
+                let request_admin = take_draft && self.session.is_empty() && self.admin_selected();
                 self.accept_snapshot(&v, self.project.clone(), take_draft);
+                self.elevation.on_send = request_admin.then_some(true);
                 self.refresh_sessions();
                 let send = send && !self.override_indeterminate_block;
-                if let Some(mode) = draft_mode {
+                if request_admin && send {
+                    self.submit();
+                } else if let Some(mode) = draft_mode {
                     // Pin the explicit choice to this new session before its
                     // first turn. A failed acknowledgement leaves the draft here.
                     self.request_session_mode(mode, send);
@@ -1300,6 +1306,7 @@ impl Desktop {
                         self.clear_permission_failure();
                     }
                     let busy = self.conversation.busy();
+                    self.elevation.observe(&value, &self.session, busy);
                     self.conversation.frame(&value);
                     if value["event"] == "turn_start"
                         && !self.session.is_empty()
@@ -1331,6 +1338,7 @@ impl Desktop {
                     }
                 }
                 Notice::Offline(reason) => {
+                    self.elevation.detach();
                     self.threads = Default::default();
                     self.review = None;
                     self.conversation.offline();
@@ -1437,7 +1445,9 @@ impl eframe::App for Desktop {
         }
         if self.panel.is_none() && self.preview_attachment.is_none() && !self.elevation.blocking() {
             use keys::Action;
-            if self.threads.inspecting()
+            if permissions::dismiss_selector(ctx) {
+                ctx.request_repaint();
+            } else if self.threads.inspecting()
                 && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
             {
                 self.threads.back();
@@ -1487,7 +1497,7 @@ impl Desktop {
         let wide = ctx.screen_rect().width() >= 840. && !self.prefs.compact;
         let t = self.theme;
         self.title_strip(ctx, wide);
-        self.elevation.banner(ctx, t);
+        self.elevation.publish(ctx);
         if self.updates.take_open_request() {
             self.sheet = Default::default();
             self.panel = Some(Panel::Updates);

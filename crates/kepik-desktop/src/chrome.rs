@@ -201,7 +201,11 @@ impl Desktop {
                             && self.online
                             && self.scope.pending.is_none();
                         let title = if show_opening(ctx, self.scope.pending.is_some()) {
-                            tr("Opening conversation…")
+                            if self.changing_admin() {
+                                tr("Changing Windows permissions…")
+                            } else {
+                                tr("Opening conversation…")
+                            }
                         } else if self.offline {
                             tr("Disconnected")
                         } else if !self.online {

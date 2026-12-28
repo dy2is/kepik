@@ -1,6 +1,6 @@
-//! Ask Windows to open a separate Desktop process. No project, chat,
-//! command, or caller-supplied argument crosses the elevation boundary.
+//! A UAC request targets the sibling daemon and one freshly allocated pipe.
 use std::io;
+use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::path::{Component, Path, Prefix};
 use windows::core::{w, Error, Owned, HSTRING, PCWSTR};
 use windows::Win32::{
@@ -12,10 +12,10 @@ use windows::Win32::{
     },
     UI::{
         Shell::{
-            ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_UNICODE,
-            SHELLEXECUTEINFOW,
+            ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS,
+            SEE_MASK_UNICODE, SHELLEXECUTEINFOW,
         },
-        WindowsAndMessaging::SW_SHOWNORMAL,
+        WindowsAndMessaging::SW_HIDE,
     },
 };
 
@@ -63,11 +63,14 @@ fn token_status(info: TOKEN_ELEVATION, written: u32) -> io::Result<bool> {
 struct DesktopImage {
     file: HSTRING,
     directory: HSTRING,
+    arguments: HSTRING,
 }
 
 impl DesktopImage {
-    fn new(path: &Path) -> io::Result<Self> {
-        if !path.is_absolute()
+    fn new(path: &Path, nonce: &str) -> io::Result<Self> {
+        if nonce.len() != 32
+            || !nonce.bytes().all(|b| b.is_ascii_hexdigit())
+            || !path.is_absolute()
             || !matches!(path.components().next(), Some(Component::Prefix(p))
                 if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
             || !path
@@ -78,7 +81,8 @@ impl DesktopImage {
         }
         let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
         Ok(Self {
-            file: path.into(),
+            file: path.with_file_name("kepik-daemon.exe").as_path().into(),
+            arguments: HSTRING::from(format!("--desktop-admin {} {nonce}", std::process::id())),
             directory: parent.into(),
         })
     }
@@ -88,22 +92,28 @@ impl DesktopImage {
             cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
             // This worker has no message pump. Wait for launch and report
             // errors in Desktop. Windows still owns the UAC consent UI.
-            fMask: SEE_MASK_NOASYNC | SEE_MASK_UNICODE | SEE_MASK_FLAG_NO_UI,
+            fMask: SEE_MASK_NOASYNC
+                | SEE_MASK_UNICODE
+                | SEE_MASK_FLAG_NO_UI
+                | SEE_MASK_NOCLOSEPROCESS,
             lpVerb: w!("runas"),
             lpFile: PCWSTR(self.file.as_ptr()),
-            lpParameters: w!("--kepik-admin-window"),
+            lpParameters: PCWSTR(self.arguments.as_ptr()),
             lpDirectory: PCWSTR(self.directory.as_ptr()),
-            nShow: SW_SHOWNORMAL.0,
+            nShow: SW_HIDE.0,
             ..Default::default()
         }
     }
 }
 
-pub(super) fn launch() -> io::Result<()> {
+pub(crate) fn launch(nonce: &str) -> io::Result<OwnedHandle> {
+    if cfg!(test) {
+        return Err(io::Error::from_raw_os_error(1223));
+    }
     if elevated()? {
         return Err(io::ErrorKind::AlreadyExists.into());
     }
-    let image = DesktopImage::new(&std::env::current_exe()?)?;
+    let image = DesktopImage::new(&std::env::current_exe()?, nonce)?;
     let mut request = image.request();
     // SAFETY: Use an STA on the calling worker. Both S_OK and S_FALSE
     // require a matching CoUninitialize on this same thread.
@@ -112,10 +122,14 @@ pub(super) fn launch() -> io::Result<()> {
             .ok()
             .map_err(os_error)?;
         // The image and fixed UTF-16 literals live through the synchronous
-        // call. We never request a handle to the elevated process.
+        // call. The process handle authenticates the pipe peer and tracks exit.
         let result = ShellExecuteExW(&mut request).map_err(os_error);
         CoUninitialize();
-        result
+        result?;
+        if request.hProcess.is_invalid() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(OwnedHandle::from_raw_handle(request.hProcess.0))
     }
 }
 
@@ -136,9 +150,11 @@ mod tests {
     }
 
     #[test]
-    fn uac_request_only_opens_desktop_with_its_fixed_marker() {
+    fn uac_request_only_opens_the_paired_daemon_with_a_valid_pipe_id() {
         let file = r"C:\Applications été\Kepik\kepik-desktop.exe";
-        let image = DesktopImage::new(Path::new(file)).unwrap();
+        let nonce = "a".repeat(32);
+        assert!(DesktopImage::new(Path::new(file), "invalid parameter").is_err());
+        let image = DesktopImage::new(Path::new(file), &nonce).unwrap();
         let SHELLEXECUTEINFOW {
             lpVerb: verb,
             lpFile: exe,
@@ -150,13 +166,19 @@ mod tests {
         // SAFETY: All strings belong to the still-live image or static literals.
         unsafe {
             assert_eq!(verb.to_string().unwrap(), "runas");
-            assert_eq!(exe.to_string().unwrap(), file);
+            assert_eq!(
+                exe.to_string().unwrap(),
+                r"C:\Applications été\Kepik\kepik-daemon.exe"
+            );
             assert_eq!(directory.to_string().unwrap(), r"C:\Applications été\Kepik");
-            assert_eq!(args.to_string().unwrap(), "--kepik-admin-window");
+            assert_eq!(
+                args.to_string().unwrap(),
+                format!("--desktop-admin {} {nonce}", std::process::id())
+            );
         }
         assert_eq!(
             flags,
-            SEE_MASK_NOASYNC | SEE_MASK_UNICODE | SEE_MASK_FLAG_NO_UI
+            SEE_MASK_NOASYNC | SEE_MASK_UNICODE | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOCLOSEPROCESS
         );
         for invalid in [
             "kepik-desktop.exe",
@@ -165,7 +187,7 @@ mod tests {
             r"\\server\share\kepik-desktop.exe",
             r"\\?\UNC\server\share\kepik-desktop.exe",
         ] {
-            assert!(DesktopImage::new(Path::new(invalid)).is_err());
+            assert!(DesktopImage::new(Path::new(invalid), &nonce).is_err());
         }
     }
 

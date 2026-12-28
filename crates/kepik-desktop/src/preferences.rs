@@ -225,8 +225,8 @@ pub(super) struct Preferences {
     pub machine_scope: bool,
     pub(super) access_level: Option<AccessLevel>,
     pub(super) permission_mode: crate::permissions::PermissionMode,
-    /// Ask Windows at launch. This preference never grants a chat more access.
-    pub(crate) request_admin_on_start: bool,
+    /// Offer elevation on first send in new chats. No authorization is persisted.
+    pub(crate) admin_for_new_chats: bool,
     pub(super) allow_network_in_auto: bool,
     pub(super) allow_read_outside_project: bool,
     /// `None` inherits the process environment (today's behavior);
@@ -265,7 +265,7 @@ impl Default for Preferences {
             machine_scope: false,
             access_level: None,
             permission_mode: crate::permissions::PermissionMode::Auto,
-            request_admin_on_start: false,
+            admin_for_new_chats: false,
             allow_network_in_auto: false,
             allow_read_outside_project: false,
             exec_net_full: None,

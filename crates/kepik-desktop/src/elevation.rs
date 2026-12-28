@@ -1,52 +1,27 @@
-//! An administrator window is a separate process. Only Windows grants elevation.
-//! Neither a model request nor a receipt can start a privileged process.
+//! Desktop never elevates itself. Windows verifies a new, session-bound
+//! daemon through the bridge. Only an authenticated attachment activates it.
 use super::*;
+use crate::permissions::PermissionMode;
 use design::{icons as ic, type_scale as ty, Kind};
-use std::io;
-use std::sync::mpsc::{self, Receiver, TryRecvError};
-
 #[cfg(windows)]
-mod native;
-
-pub(super) const MARKER: &str = "--kepik-admin-window";
+pub(crate) mod native;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Request {
-    OpenWindow,
-    EnableStartup,
+    ElevateChat,
+    DefaultForNewChats,
+    Send,
 }
 
 #[derive(Default)]
 pub(super) struct State {
-    // None on other platforms and when the Windows token could not be queried.
+    // The host may have been started manually from an elevated process.
     elevated: Option<bool>,
     pending: Option<Request>,
-    worker: Option<Receiver<io::Result<()>>>,
     notice: Option<&'static str>,
-}
-
-const CANCELLED: &str =
-    "The Windows prompt was cancelled. This window keeps its current permissions.";
-const FAILED: &str = "Windows could not open an administrator window. Check your account and the local installation.";
-const UNKNOWN: &str = "Kepik could not verify this window’s Windows permissions. Administrator requests are unavailable.";
-
-fn launch() -> io::Result<()> {
-    // Even an accidental confirmation in an interactive test must stay inert.
-    if cfg!(test) {
-        return Err(io::Error::from_raw_os_error(1223));
-    }
-    #[cfg(windows)]
-    return native::launch();
-    #[cfg(not(windows))]
-    Err(io::ErrorKind::Unsupported.into())
-}
-
-fn failure(error: io::Error) -> &'static str {
-    if error.raw_os_error() == Some(1223) {
-        CANCELLED
-    } else {
-        FAILED
-    }
+    bound: Option<String>,
+    pub(super) on_send: Option<bool>,
+    offer: Option<String>,
 }
 
 fn offer_id() -> Id {
@@ -55,73 +30,69 @@ fn offer_id() -> Id {
 fn click_id() -> Id {
     Id::new("windows-admin-click")
 }
-pub(crate) fn can_offer_window(ctx: &Context) -> bool {
+pub(crate) fn can_offer_admin(ctx: &Context) -> bool {
     ctx.data(|d| d.get_temp::<bool>(offer_id()) == Some(true))
 }
-pub(crate) fn request_window(ctx: &Context) {
-    if can_offer_window(ctx) {
+pub(crate) fn request_admin(ctx: &Context) {
+    if can_offer_admin(ctx) {
         ctx.data_mut(|d| d.insert_temp(click_id(), true));
     }
 }
-pub(crate) fn take_window_request(ctx: &Context) -> bool {
+pub(crate) fn take_admin_request(ctx: &Context) -> bool {
     ctx.data_mut(|d| d.remove_temp::<bool>(click_id()))
         .unwrap_or(false)
 }
 #[cfg(test)]
-pub(crate) fn set_test_window_offer(ctx: &Context, allowed: bool) {
+pub(crate) fn set_test_admin_offer(ctx: &Context, allowed: bool) {
     ctx.data_mut(|d| d.insert_temp(offer_id(), allowed));
 }
 
 impl State {
-    pub(super) fn startup(argument: Option<&std::ffi::OsStr>, prefs: &Preferences) -> Option<Self> {
+    pub(super) fn startup() -> Self {
         #[cfg(windows)]
         let elevated = native::elevated().ok();
         #[cfg(not(windows))]
         let elevated = None;
-        let mut state = Self {
+        Self {
             elevated,
             ..Self::default()
-        };
-        // The fixed marker neither grants access nor selects a project. No
-        // directory from a shortcut or command line is silently elevated.
-        if cfg!(windows) && elevated.is_none() {
-            state.notice = Some(UNKNOWN);
-        } else if state.should_launch(prefs.request_admin_on_start, argument.is_some()) {
-            match std::thread::Builder::new().spawn(launch).and_then(|task| {
-                task.join()
-                    .unwrap_or_else(|_| Err(io::Error::other("UAC worker stopped")))
-            }) {
-                Ok(()) => return None,
-                Err(error) => state.notice = Some(failure(error)),
-            }
-        } else if cfg!(windows)
-            && argument == Some(std::ffi::OsStr::new(MARKER))
-            && !state.is_elevated()
-        {
-            state.notice = Some(FAILED);
         }
-        Some(state)
     }
 
-    fn should_launch(&self, enabled: bool, has_argument: bool) -> bool {
-        enabled && !has_argument && self.elevated == Some(false)
+    pub(super) fn detach(&mut self) {
+        self.bound = None;
+        self.offer = None;
+        self.pending = None;
+        self.on_send = None;
+    }
+
+    pub(super) fn bind(&mut self, sid: &str) {
+        self.detach();
+        self.bound = Some(sid.to_owned());
+    }
+
+    pub(super) fn paired(&self) -> bool {
+        self.bound.is_some()
     }
 
     pub(super) fn is_elevated(&self) -> bool {
-        self.elevated == Some(true)
+        self.elevated == Some(true) || self.paired()
     }
 
     pub(super) fn publish(&self, ctx: &Context) {
-        ctx.data_mut(|d| d.insert_temp(offer_id(), self.elevated == Some(false)));
+        ctx.data_mut(|d| d.insert_temp(offer_id(), self.elevated == Some(false) && !self.paired()));
     }
 
     pub(super) fn blocking(&self) -> bool {
-        self.pending.is_some() || self.notice.is_some() || self.worker.is_some()
+        self.pending.is_some() || self.notice.is_some()
     }
 
     pub(super) fn request(&mut self, request: Request) {
-        if self.blocking() || (request == Request::OpenWindow && self.is_elevated()) {
+        if self.blocking() || (request != Request::DefaultForNewChats && self.is_elevated()) {
             return;
+        }
+        if request == Request::ElevateChat {
+            self.offer = None;
         }
         self.pending = Some(request);
     }
@@ -131,77 +102,116 @@ impl State {
         self.pending
     }
 
-    fn open_window(&mut self, ctx: Context) {
-        if self.elevated != Some(false) || self.worker.is_some() {
-            self.notice = Some(UNKNOWN);
+    pub(super) fn observe(&mut self, frame: &Value, sid: &str, busy: bool) {
+        if sid.is_empty()
+            || frame["session"] != sid
+            || self.elevated != Some(false)
+            || self.paired()
+        {
             return;
         }
-        let (tx, rx) = mpsc::channel();
-        match std::thread::Builder::new().spawn(move || {
-            let _ = tx.send(launch());
-            ctx.request_repaint();
-        }) {
-            Ok(_) => self.worker = Some(rx),
-            Err(_) => self.notice = Some(FAILED),
+        if frame["event"] == "turn_start" {
+            self.offer = None;
         }
-    }
-
-    fn poll(&mut self) {
-        if let Some(rx) = &self.worker {
-            self.notice = match rx.try_recv() {
-                Ok(Ok(())) => None,
-                Ok(Err(err)) => Some(failure(err)),
-                Err(TryRecvError::Disconnected) => Some(FAILED),
-                Err(TryRecvError::Empty) => return,
-            };
-            self.worker = None;
-        }
-    }
-
-    pub(super) fn banner(&self, ctx: &Context, t: Theme) {
-        if !self.is_elevated() {
-            return;
-        }
-        TopBottomPanel::top("administrator-active")
-            .frame(
-                Frame::NONE
-                    .fill(t.error_container)
-                    .inner_margin(Margin::symmetric(12, 5)),
+        if busy
+            && frame["event"] == "result"
+            && frame["status"] == "failed"
+            && frame["meta"]["exit_code"]
+                .as_i64()
+                .is_some_and(|code| code != 0)
+            && matches!(
+                frame["meta"]["windows_access_hint"].as_str(),
+                Some("boot_store_denied" | "elevation_required")
             )
-            .show_separator_line(false)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(ic::WARNING)
-                            .font(design::filled_symbol(20.))
-                            .color(t.on_error_container),
-                    );
-                    ui.add(
-                        Label::new(
-                            RichText::new(tr("Administrator access until this window closes"))
-                                .font(ty::emphasized(ty::label_large()))
-                                .color(t.on_error_container),
-                        )
-                        .wrap(),
-                    );
-                });
-            });
+        {
+            self.offer = Some(sid.to_owned());
+        }
     }
 }
 
 impl Desktop {
-    pub(super) fn elevation_dialog(&mut self, ctx: &Context) {
-        if take_window_request(ctx) && self.elevation.elevated == Some(false) {
-            self.elevation.request(Request::OpenWindow);
+    pub(super) fn admin_available(&self) -> bool {
+        self.elevation.elevated == Some(false)
+            && self.project.is_some()
+            && !self.text_only_connection()
+    }
+    pub(super) fn admin_active(&self) -> bool {
+        self.elevation.elevated == Some(true)
+            || (self.online
+                && !self.session.is_empty()
+                && self.elevation.bound.as_deref() == Some(&self.session))
+    }
+
+    pub(super) fn admin_selected(&self) -> bool {
+        self.admin_available()
+            && !self.admin_active()
+            && self
+                .elevation
+                .on_send
+                .unwrap_or(self.session.is_empty() && self.prefs.admin_for_new_chats)
+    }
+
+    pub(super) fn select_admin(&mut self, ctx: &Context) {
+        if !self.admin_available() || self.admin_active() {
+            return;
         }
-        self.elevation.poll();
+        if self.session.is_empty() {
+            self.elevation.on_send = Some(true);
+        } else {
+            self.elevation.request(Request::ElevateChat);
+        }
+        ctx.request_repaint();
+    }
+
+    pub(super) fn leave_admin(&mut self, mode: PermissionMode, ctx: &Context) {
+        if self.elevation.elevated == Some(true) {
+            self.elevation.notice = Some("Desktop itself is elevated. Close it and open Kepik normally to return to standard Windows permissions.");
+        } else if self.elevation.paired() {
+            self.begin_admin_change(ctx, scope::AdminChange::Leave(mode));
+        } else {
+            self.elevation.on_send = Some(false);
+            self.set_session_permission_mode(mode);
+        }
+    }
+
+    fn confirm_admin(&mut self, ctx: &Context, send: bool) {
+        if !self.admin_available() || self.admin_active() {
+            self.elevation.notice =
+                Some("The administrator request is unavailable for this conversation.");
+        } else if self.session.is_empty() {
+            self.elevation.on_send = Some(true);
+            self.panel = None;
+        } else {
+            let draft = send.then(|| self.admin_draft());
+            self.begin_admin_change(ctx, scope::AdminChange::Enter(draft));
+        }
+    }
+
+    pub(super) fn admin_draft(&self) -> Value {
+        let mut draft = json!({"text":self.draft,"session":self.session});
+        self.include_attachments(&mut draft);
+        draft
+    }
+
+    pub(super) fn elevation_dialog(&mut self, ctx: &Context) {
+        if take_admin_request(ctx) && self.elevation.elevated == Some(false) {
+            self.elevation.request(Request::ElevateChat);
+        }
+        if !self.locked()
+            && self.panel.is_none()
+            && !self.elevation.blocking()
+            && self.elevation.offer.take().as_deref() == Some(&self.session)
+            && self.admin_available()
+        {
+            self.elevation.request(Request::ElevateChat);
+        }
         if !self.elevation.blocking() {
             return;
         }
         let t = self.theme;
         let request = self.elevation.pending;
-        let waiting = self.elevation.worker.is_some();
-        let startup = request == Some(Request::EnableStartup);
+
+        let choose_default = request == Some(Request::DefaultForNewChats);
         let width = (ctx.screen_rect().width() - 64.).clamp(200., 408.);
         let mut confirm = false;
         let mut cancel = false;
@@ -215,23 +225,19 @@ impl Desktop {
                     ui.add(Label::new(RichText::new(tr("Windows administrator")).font(ty::emphasized(ty::title_large())).color(t.text)).wrap());
                 });
                 ui.add_space(8.);
-                if waiting {
-                    ui.label(tr("Waiting for Windows approval…"));
-                    return;
-                }
                 let detail = if let Some(message) = self.elevation.notice {
                     message
-                } else if startup {
-                    "At each normal launch, Windows will be asked to open Kepik as administrator. Cancel the prompt to open a standard window. This setting stores no password."
+                } else if choose_default {
+                    "New chats will offer Admin on the first send. Windows asks for consent when starting the administrator daemon, never at Desktop startup. You can choose a standard mode instead."
                 } else {
-                    "Windows will ask to open a separate window. Your draft stays here. Open a trusted conversation there and request only the step you need. Nothing is retried automatically."
+                    "Only the daemon for this chat will change. Switching chats ends administrator access. No failed command will be replayed."
                 };
                 ScrollArea::vertical().max_height((ctx.screen_rect().height() - 238.).max(60.)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     if request.is_some() {
                         Frame::NONE.fill(t.error_container).corner_radius(design::shape::MEDIUM).inner_margin(12)
                             .show(ui, |ui| {
-                                ui.add(Label::new(RichText::new(tr("All chats and tools in that window can use administrator rights within their permissions. A mistake could erase files, change security settings or prevent Windows from starting."))
+                                ui.add(Label::new(RichText::new(tr("Admin gives this chat full access with Windows administrator rights. A mistake can delete files, change security settings or stop Windows from starting. Use it only with trusted content."))
                                     .font(ty::emphasized(ty::body_medium())).color(t.on_error_container)).wrap());
                             });
                         ui.add_space(10.);
@@ -241,21 +247,22 @@ impl Desktop {
                 ui.add_space(12.);
                 let size = vec2(width, 42.);
                 if request.is_some() {
-                    let label = if startup { tr("Enable startup request") } else { tr("Continue to Windows") };
+                    let label = if choose_default { tr("Use for new chats") } else if request == Some(Request::Send) { tr("Authorize and send") } else { tr("Continue to Windows") };
                     confirm = design::control(ui, t, ic::WINDOWS_LOGO, label, Kind::Tonal, size).clicked();
                 }
                 cancel = design::control(ui, t, "", if request.is_some() { tr("Cancel") } else { tr("Close") }, Kind::Plain, size).clicked();
             });
-        if !waiting && (cancel || modal.should_close()) {
+        if cancel || modal.should_close() {
             self.elevation.pending = None;
             self.elevation.notice = None;
         } else if confirm {
             match self.elevation.pending.take() {
-                Some(Request::OpenWindow) => self.elevation.open_window(ctx.clone()),
-                Some(Request::EnableStartup) if !self.persist_admin_choice(true) => {
+                Some(Request::ElevateChat) => self.confirm_admin(ctx, false),
+                Some(Request::Send) => self.confirm_admin(ctx, true),
+                Some(Request::DefaultForNewChats) if !self.persist_admin_choice(true) => {
                     self.elevation.notice = Some("Could not save your desktop preferences.");
                 }
-                Some(Request::EnableStartup) | None => {}
+                Some(Request::DefaultForNewChats) | None => {}
             }
         }
         if cancel || confirm || !self.elevation.blocking() {
@@ -267,55 +274,72 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
-    fn uac_startup_needs_explicit_opt_in_a_standard_token_and_no_project_argument() {
-        for elevated in [None, Some(false), Some(true)] {
-            let state = State {
-                elevated,
-                ..State::default()
-            };
-            assert!(!state.should_launch(false, false));
-            assert!(!state.should_launch(true, true));
-            assert_eq!(state.should_launch(true, false), elevated == Some(false));
-            let ctx = Context::default();
-            state.publish(&ctx);
-            assert_eq!(can_offer_window(&ctx), elevated == Some(false));
-        }
+    fn admin_default_waits_for_first_send_and_never_follows_a_chat_switch() {
+        let (bridge, mut peer) = bridge::fixture::pair();
+        let ctx = Context::default();
+        let mut app = Desktop::with_bridge(
+            &ctx,
+            Some(PathBuf::from("Project")),
+            bridge,
+            Default::default(),
+        );
+        app.elevation.elevated = Some(false);
+        app.online = true;
+        app.prefs.admin_for_new_chats = true;
+        app.accounts.info = json!({"default_available":true,"default_model":"chosen"});
+        assert!(app.admin_selected() && !app.admin_active() && !app.elevation.blocking());
+        app.leave_admin(PermissionMode::Auto, &ctx);
+        assert!(!app.admin_selected());
+        app.select_admin(&ctx);
+        assert!(app.admin_selected() && !app.elevation.blocking() && peer.next().is_none());
+        app.draft = "first question".into();
+        app.submit();
+        let (id, method, _) = peer.next().unwrap();
+        assert_eq!(method, "new");
+        peer.reply(id, "new", Ok(json!({"session":{"session_id":"fresh"}})));
+        app.receive(&ctx);
+        let (id, method, _) = peer.next().unwrap();
+        assert_eq!(method, "attach");
+        peer.reply(id, "attach", Ok(json!({
+            "session":{"session_id":"fresh","folderless":false,"cwd":"Project","model":"chosen"},
+            "attached":true,"running":false,"recovery_required":false,"live_tail":[],"replay":[],"queue":[],"pending_gates":[]
+        })));
+        app.receive(&ctx);
+        assert_eq!(app.elevation.pending(), Some(Request::Send));
+        assert!(app.admin_selected() && !app.admin_active());
+        assert_eq!(app.draft, "first question");
+        assert!(std::iter::from_fn(|| peer.next()).all(|(_, name, _)| name != "chat"));
+        app.elevation.bind("fresh");
+        assert!(app.admin_active());
+        app.activate_blank("@another", app.project.clone(), false);
+        assert!(app.admin_selected() && !app.admin_active());
+        assert!(!app.elevation.paired() && app.elevation.pending().is_none());
     }
 
     #[test]
-    fn uac_rejects_duplicate_requests_and_never_promotes_the_calling_window() {
+    fn admin_scope_uses_only_confirmed_receipts_and_never_grants_on_observation() {
         let mut state = State {
-            elevated: Some(true),
-            ..State::default()
+            elevated: Some(false),
+            ..Default::default()
         };
-        state.request(Request::OpenWindow);
-        assert!(!state.blocking());
-        state.elevated = Some(false);
-        state.request(Request::OpenWindow);
-        state.request(Request::EnableStartup);
-        assert_eq!(state.pending(), Some(Request::OpenWindow));
-        assert!(state.worker.is_none());
-        for (result, notice) in [
-            (Err(io::Error::from_raw_os_error(1223)), Some(CANCELLED)),
-            (Err(io::Error::from_raw_os_error(5)), Some(FAILED)),
-            (Ok(()), None),
-        ] {
-            let (tx, rx) = mpsc::channel();
-            state.pending = None;
-            state.notice = None;
-            state.worker = Some(rx);
-            state.request(Request::OpenWindow);
-            assert_eq!(state.pending(), None);
-            tx.send(result).unwrap();
-            state.poll();
-            assert!(state.worker.is_none());
-            assert_eq!(state.notice, notice);
-            assert_eq!(state.elevated, Some(false));
-        }
+        let mut event = json!({"session":"a","event":"result","status":"failed","meta":{"exit_code":1,"windows_access_hint":"boot_store_denied"}});
+        state.observe(&event, "b", true);
+        state.observe(&event, "a", false);
+        assert!(state.offer.is_none());
+        event["meta"]["exit_code"] = json!(0);
+        state.observe(&event, "a", true);
+        assert!(state.offer.is_none());
+        event["meta"]["exit_code"] = json!(1);
+        state.observe(&event, "a", true);
+        assert_eq!(state.offer.as_deref(), Some("a"));
+        assert!(!state.paired() && state.pending().is_none());
+        state.bind("a");
+        state.request(Request::ElevateChat);
+        assert!(state.is_elevated() && !state.blocking());
+        state.detach();
+        assert!(!state.is_elevated() && state.offer.is_none());
     }
-
     #[test]
     fn uac_warning_is_dismissible_and_cannot_submit_the_draft() {
         let (bridge, _peer) = bridge::fixture::pair();
@@ -326,9 +350,9 @@ mod tests {
         app.draft = "untouched".into();
         app.elevation.elevated = Some(false);
         app.elevation.publish(&ctx);
-        for kind in [Request::OpenWindow, Request::EnableStartup] {
-            if kind == Request::OpenWindow {
-                request_window(&ctx);
+        for kind in [Request::ElevateChat, Request::DefaultForNewChats] {
+            if kind == Request::ElevateChat {
+                request_admin(&ctx);
             } else {
                 app.elevation.request(kind);
             }
@@ -340,10 +364,10 @@ mod tests {
             let _ = ctx.run(input(vec![]), |ctx| app.elevation_dialog(ctx));
             let out = ctx.run(input(vec![]), |ctx| app.elevation_dialog(ctx));
             let tree = out.platform_output.accesskit_update.unwrap();
-            let action = if kind == Request::OpenWindow {
+            let action = if kind == Request::ElevateChat {
                 "Continue to Windows"
             } else {
-                "Enable startup request"
+                "Use for new chats"
             };
             for label in [tr(action), tr("Cancel")] {
                 let button = tree
@@ -366,7 +390,7 @@ mod tests {
             };
             let _ = ctx.run(input(vec![escape]), |ctx| app.elevation_dialog(ctx));
             assert!(!app.elevation.blocking());
-            assert!(!app.prefs.request_admin_on_start);
+            assert!(!app.prefs.admin_for_new_chats);
             assert_eq!(app.draft, "untouched");
         }
     }

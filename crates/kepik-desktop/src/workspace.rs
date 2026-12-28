@@ -1009,6 +1009,8 @@ impl Desktop {
                 && self.project.is_some()
                 && !self.text_only_connection()
                 && self.permissions.mode == permissions::PermissionMode::FullAccess
+                && !self.admin_active()
+                && !self.admin_selected()
             {
                 Some(tr("Windows permissions unchanged"))
             } else if keys.ctrl_enter {
@@ -1671,8 +1673,7 @@ fn permission_slider_stays_visible_on_empty_unconfigured_and_single_line_model_b
     let ctx = Context::default();
     fonts(&ctx);
 
-    // 1. Blank, unconfigured, folderless welcome state ("Choose a model"):
-    //    the 3-mode permission slider must still appear and respond to 1 click.
+    // A folderless, unconfigured draft still exposes the current mode.
     let (bridge, _peer) = bridge::fixture::pair();
     let mut app = Desktop::with_bridge(&ctx, None, bridge, Preferences::default());
     app.online = true;
@@ -1689,7 +1690,16 @@ fn permission_slider_stays_visible_on_empty_unconfigured_and_single_line_model_b
             },
         )
     };
-    let out = render(&mut app, 920., vec![]);
+    let click = |app: &mut Desktop, width: f32, pos: Pos2| {
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        render(app, width, vec![Event::PointerMoved(pos), button(true)]);
+        render(app, width, vec![button(false)])
+    };
     let find_text = |out: &egui::FullOutput, label: &str| {
         out.shapes.iter().find_map(|s| match &s.shape {
             Shape::Text(t) if t.galley.job.text == label => Some((
@@ -1699,7 +1709,29 @@ fn permission_slider_stays_visible_on_empty_unconfigured_and_single_line_model_b
             _ => None,
         })
     };
+    let anchors = |app: &Desktop| {
+        (
+            app.folder_anchor.expect("folder anchor"),
+            app.model_anchor.expect("model anchor"),
+            ctx.read_response(Id::new("composer-primary-action"))
+                .map(|r| r.rect),
+        )
+    };
+    let out = render(&mut app, 920., vec![]);
     assert!(find_text(&out, tr("Choose a model")).is_some());
+    let auto = PermissionMode::Auto.label();
+    let full = PermissionMode::FullAccess.label();
+    let (active, _) = find_text(&out, auto).expect("current access mode");
+    assert!(find_text(&out, full).is_none());
+    assert!(find_text(&out, PermissionMode::Ask.label()).is_none());
+    let initial = anchors(&app);
+    assert_eq!(initial.0.height(), 36.);
+    assert_eq!(initial.1.height(), 40.);
+    assert!(initial.2.is_none());
+    let out = click(&mut app, 920., active.center());
+    assert_eq!(app.permissions.mode, PermissionMode::Auto);
+    assert!(app.panel.is_none());
+    assert_eq!(anchors(&app), initial);
     for mode in PermissionMode::ALL {
         assert!(
             find_text(&out, mode.label()).is_some(),
@@ -1707,31 +1739,14 @@ fn permission_slider_stays_visible_on_empty_unconfigured_and_single_line_model_b
             mode
         );
     }
-    assert_eq!(app.folder_anchor.expect("folder anchor").height(), 36.);
-    assert_eq!(app.model_anchor.expect("model CTA anchor").height(), 40.);
-
-    // Click Full access right from the blank unconfigured screen.
-    let (full_rect, _) = find_text(&out, PermissionMode::FullAccess.label()).unwrap();
-    let pt = full_rect.center();
-    for pressed in [true, false] {
-        render(
-            &mut app,
-            920.,
-            vec![
-                Event::PointerMoved(pt),
-                Event::PointerButton {
-                    pos: pt,
-                    button: PointerButton::Primary,
-                    pressed,
-                    modifiers: Modifiers::NONE,
-                },
-            ],
-        );
-    }
+    let (full_rect, _) = find_text(&out, full).unwrap();
+    let out = click(&mut app, 920., full_rect.center());
     assert_eq!(app.permissions.mode, PermissionMode::FullAccess);
+    assert!(find_text(&out, full).is_some());
+    assert!(find_text(&out, auto).is_none());
+    assert_eq!(anchors(&app), initial);
 
-    // 2. Configured model with a long name: single-line model pill (no 2-line wrap),
-    //    sleek 36px height, and footer hint never overlaps the right-aligned slider.
+    // A long model name remains on one line above the footer.
     app.model = "deepseek/deepseek-v4.1-flash-1214-free".into();
     let out = render(&mut app, 920., vec![]);
     let (model_text_rect, rows) =
@@ -1739,12 +1754,58 @@ fn permission_slider_stays_visible_on_empty_unconfigured_and_single_line_model_b
     assert_eq!(rows, 1, "model label must never wrap to 2 lines");
     assert!(model_text_rect.height() < 24.);
     assert_eq!(app.model_anchor.expect("model pill anchor").height(), 36.);
-    let (hint_rect, _) = find_text(&out, tr("Shift + Enter for a new line")).expect("footer hint");
-    let (ask_rect, _) = find_text(&out, PermissionMode::Ask.label()).expect("ask segment");
+    let hint = tr("Shift + Enter for a new line");
+    let (hint_rect, _) = find_text(&out, hint).expect("footer hint");
+    let (active, _) = find_text(&out, full).expect("selected mode");
     assert!(
-        hint_rect.right() < ask_rect.left(),
+        hint_rect.right() < active.left(),
         "footer hint must stay cleanly left of the permission slider"
     );
+
+    // At minimum width the hint can disappear. Dismissing over the model
+    // button must not open its picker or move the draft controls.
+    app.draft = "keep writing".into();
+    // read_response uses the previous pass until the new viewport settles.
+    let _ = render(&mut app, 460., vec![]);
+    let out = render(&mut app, 460., vec![]);
+    let compact = anchors(&app);
+    assert_eq!(compact.2.expect("send button").height(), 44.);
+    let (active, _) = find_text(&out, PermissionMode::FullAccess.short_label()).unwrap();
+    let open = click(&mut app, 460., active.center());
+    let mut left = 0.;
+    for mode in PermissionMode::ALL {
+        let (rect, rows) = find_text(&open, mode.short_label()).expect("compact mode");
+        assert_eq!(rows, 1);
+        assert!(rect.left() > left && rect.right() < 460.);
+        left = rect.right();
+    }
+    if let Some((text, _)) = find_text(&open, hint) {
+        assert!(
+            text.right()
+                < find_text(&open, PermissionMode::Ask.label())
+                    .unwrap()
+                    .0
+                    .left()
+        );
+    }
+    assert_eq!(anchors(&app), compact);
+    let closed = click(&mut app, 460., compact.1.center());
+    assert!(find_text(&closed, auto).is_none());
+    assert!(app.panel.is_none());
+    assert_eq!(app.permissions.mode, PermissionMode::FullAccess);
+    assert_eq!(app.draft, "keep writing");
+    assert_eq!(anchors(&app), compact);
+
+    app.project = Some(PathBuf::from("chosen"));
+    app.prefs.show_path = false;
+    app.session = "admin-chat".into();
+    let standard = render(&mut app, 920., vec![]);
+    let unchanged = tr("Windows permissions unchanged");
+    assert_eq!(find_text(&standard, unchanged).is_some(), cfg!(windows));
+    app.elevation.bind("admin-chat");
+    let elevated = render(&mut app, 920., vec![]);
+    assert!(find_text(&elevated, tr("Admin")).is_some());
+    assert!(find_text(&elevated, unchanged).is_none());
 }
 
 #[test]

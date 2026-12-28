@@ -2,12 +2,27 @@
 
 All notable changes to Kepik are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [Windows Preview 0.6.0.79](https://github.com/dy2is/kepik/releases/tag/preview-0.6.0.79)
+
+### Changed
+
+- The permission selector folds into the current mode under the composer. Expand it in place to choose Ask, Auto, Full access or Admin. A compact indicator replaces the persistent administrator banner.
+- On Windows, Admin requests consent for the active chat's daemon. Desktop stays open and keeps your draft. Switching chats or choosing a standard mode ends the elevated connection. High-risk actions still require approval.
+- **Offer Admin for new chats** replaces the old startup request. The new setting starts off. Enable it under **Settings → Project and tools** to request consent on first send. Windows controls each new elevated process. Kepik saves no administrator credentials.
+- A confirmed Windows elevation error can offer Admin after the turn. Kepik never replays failed commands automatically.
+
+### Fixed
+
+- A short preview of a tar archive listing now lets the command finish and reports its real exit code, including late failures.
+- Windows command receipts handle mixed Unicode output and explain hidden native failures and invalid file checks. WSL output defaults to UTF-8 unless explicitly configured.
+- Full access checks the availability of the Windows host shell independently of the project sandbox.
+
 ## [Windows Preview 0.6.0.78](https://github.com/dy2is/kepik/releases/tag/preview-0.6.0.78)
 
 ### Added
 
 - Open a separate administrator window from **Settings → Project and tools** or an expanded Windows access error. Kepik shows a warning before requesting Windows consent. A banner identifies elevated windows. No command is automatically repeated.
-- Optionally request administrator rights at each ordinary startup. The setting is off by default. Cancelling the Windows prompt opens a standard window. Launching with a folder skips the automatic request. [Read about administrator access](docs/SETTINGS.md#windows-administrator-windows).
+- Optionally request administrator rights at each ordinary startup. The setting is off by default. Cancelling the Windows prompt opens a standard window. Launching with a folder skips the automatic request. [Read about administrator access](docs/SETTINGS.md#windows-administrator-access-for-one-chat).
 
 ## [Windows Preview 0.6.0.77](https://github.com/dy2is/kepik/releases/tag/preview-0.6.0.77)
 

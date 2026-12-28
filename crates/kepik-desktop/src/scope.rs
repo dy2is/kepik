@@ -62,8 +62,44 @@ pub(super) struct Pending {
     bridge: Bridge,
     plan: Proposal,
     stage: Stage,
+    admin: Option<AdminChange>,
 }
 
+pub(super) enum AdminChange {
+    Enter(Option<Value>),
+    Leave(permissions::PermissionMode),
+}
+
+impl AdminChange {
+    fn accepts(&self, snapshot: &Value, sid: &str) -> bool {
+        let p = &snapshot["permissions"];
+        snapshot["running"] == false
+            && snapshot["recovery_required"] == false
+            && snapshot["view_only"] != true
+            && snapshot["session"]["view_only"] != true
+            && snapshot["session"]["running"] != true
+            && snapshot["pending_gates"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+            && snapshot["queue"].as_array().is_some_and(|rows| {
+                rows.iter().all(|row| {
+                    matches!(
+                        row["state"].as_str(),
+                        Some("injected" | "cancelled" | "promoted" | "expired")
+                    )
+                })
+            })
+            && p["session_id"] == sid
+            && match self {
+                Self::Enter(draft) => {
+                    p["administrator"] == true
+                        && p["mode"] == "full_access"
+                        && (draft.is_none() || fresh_conversation(snapshot))
+                }
+                Self::Leave(_) => p["administrator"] == false,
+            }
+    }
+}
 enum Stage {
     Starting,
     Forking(u64),
@@ -130,7 +166,7 @@ impl Pending {
 
     fn advance(&mut self, notice: Notice) -> Result<Progress, String> {
         match (&self.stage, notice) {
-            (_, Notice::Offline(message)) => Err(message),
+            (_, Notice::Offline(message)) => Err(tr(&message).into()),
             (_, Notice::Frame(_)) => Ok(Progress::Waiting),
             (Stage::Starting, Notice::Ready) => {
                 // Ready is emitted only after the paired scope handshake.
@@ -168,7 +204,12 @@ impl Pending {
                 if id == *expected && method == "attach" =>
             {
                 let snapshot = result?;
-                if !valid_snapshot(&snapshot, Some(sid), self.plan.root.as_deref()) {
+                if !valid_snapshot(&snapshot, Some(sid), self.plan.root.as_deref())
+                    || self
+                        .admin
+                        .as_ref()
+                        .is_some_and(|change| !change.accepts(&snapshot, sid))
+                {
                     return Err(incomplete());
                 }
                 Ok(Progress::Activate(Some(snapshot)))
@@ -179,6 +220,13 @@ impl Pending {
 }
 
 impl Desktop {
+    pub(super) fn changing_admin(&self) -> bool {
+        self.scope
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.admin.is_some())
+    }
+
     // This is the daemon's explicit connection label. A model name alone
     // never determines whether its route supports workspace tools.
     pub(super) fn text_only_connection(&self) -> bool {
@@ -208,11 +256,14 @@ impl Desktop {
     }
 
     pub(super) fn can_switch_in_scope(&self) -> bool {
-        self.online && !self.controls_locked() && self.accounts.request.is_none()
+        self.online
+            && !self.controls_locked()
+            && self.accounts.request.is_none()
+            && !(self.elevation.paired() && self.conversation.busy())
     }
 
     pub(super) fn fresh_preserving_running(&mut self) {
-        if !self.can_switch_in_scope() || self.project.is_none() {
+        if !self.can_switch_in_scope() || self.project.is_none() || self.elevation.paired() {
             return;
         }
         if self.conversation.busy() && !self.session.is_empty() {
@@ -257,6 +308,11 @@ impl Desktop {
         };
         if id == key.as_str() && project == self.project {
             return;
+        }
+        let choice = self.elevation.on_send;
+        self.elevation.detach();
+        if carry && self.session.is_empty() && (id.is_empty() || id.starts_with('@')) {
+            self.elevation.on_send = choice;
         }
         self.edit_warning = None;
         // A note or an uncertain delivery belongs only to its original
@@ -460,6 +516,21 @@ impl Desktop {
             self.library.reveal = None;
             return;
         }
+        if root == self.project && self.elevation.paired() && id != self.session {
+            // Same folder does not mean same authority. Reconnect through a
+            // normal daemon even for two chats in the same project.
+            if self.can_navigate() {
+                self.begin_scope(
+                    ctx,
+                    Proposal {
+                        root,
+                        destination: Destination::Resume(id.to_owned()),
+                        back: self.panel,
+                    },
+                );
+            }
+            return;
+        }
         if root == self.project {
             if !self.can_switch_in_scope() {
                 self.threads.expand_on_attach = None;
@@ -520,6 +591,49 @@ impl Desktop {
             bridge: Bridge::open(plan.root.clone(), ctx.clone(), self.launch_prefs()),
             plan,
             stage: Stage::Starting,
+            admin: None,
+        });
+        ctx.request_repaint();
+    }
+
+    pub(super) fn begin_admin_change(&mut self, ctx: &Context, change: AdminChange) {
+        if !self.can_navigate()
+            || self.library.has_running()
+            || !self.can_carry_draft()
+            || self.session.is_empty()
+            || self.conversation.blocked()
+            || self.edit_draft.is_some()
+            || self.threads.inspecting()
+            || self.session != self.conversation.session_id()
+        {
+            self.error =
+                tr("Wait for the current operation to finish before changing access.").into();
+            return;
+        }
+        let Some(root) = self.project.clone() else {
+            return;
+        };
+        let sid = self.session.clone();
+        let bridge = match &change {
+            AdminChange::Enter(_) if !self.elevation.paired() => {
+                Bridge::administrator(root.clone(), ctx.clone(), self.launch_prefs(), sid.clone())
+            }
+            AdminChange::Leave(_) if self.elevation.paired() => {
+                Bridge::open(Some(root.clone()), ctx.clone(), self.launch_prefs())
+            }
+            _ => return,
+        };
+        self.panel = None;
+        self.error.clear();
+        self.scope.pending = Some(Pending {
+            plan: Proposal {
+                root: Some(root),
+                destination: Destination::Resume(sid),
+                back: None,
+            },
+            bridge,
+            stage: Stage::Starting,
+            admin: Some(change),
         });
         ctx.request_repaint();
     }
@@ -579,6 +693,26 @@ impl Desktop {
         self.settings(json!({"op":"status"}));
         self.request("capabilities", json!({}));
         self.refresh_sessions();
+        match pending.admin {
+            Some(AdminChange::Enter(draft)) => {
+                self.elevation.bind(&self.session);
+                if let Some(sent) = draft {
+                    if self.admin_draft() == sent && self.ready_to_send() {
+                        self.submit();
+                    } else {
+                        self.error = tr(
+                            "The conversation changed. Review your draft before sending it again.",
+                        )
+                        .into();
+                    }
+                }
+            }
+            Some(AdminChange::Leave(mode)) => {
+                self.elevation.detach();
+                self.set_session_permission_mode(mode);
+            }
+            None => {}
+        }
     }
 
     pub(super) fn poll_scope(&mut self, ctx: &Context) {
@@ -593,6 +727,18 @@ impl Desktop {
             match pending.advance(notice) {
                 Ok(Progress::Waiting) => {}
                 Ok(Progress::Activate(snapshot)) => {
+                    if pending.admin.is_some()
+                        && (!self.online
+                            || self.conversation.busy()
+                            || self.project != pending.plan.root
+                            || snapshot
+                                .as_ref()
+                                .is_none_or(|s| s["session"]["session_id"] != self.session))
+                    {
+                        pending.bridge.retire();
+                        self.error = incomplete();
+                        return;
+                    }
                     panels::clear_key_field(ctx);
                     self.activate_scope(pending, snapshot);
                     ctx.request_repaint();

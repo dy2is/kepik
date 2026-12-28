@@ -1571,11 +1571,11 @@ fn activity(
                 if let Some(hint) = item.command.and_then(CommandReport::access_detail) {
                     ui.add_space(4.);
                     plain(ui, hint, ty::body_medium(), 20., t.text);
-                    if crate::elevation::can_offer_window(ui.ctx())
-                        && inline_action(ui, t, tr("Open administrator window"))
+                    if crate::elevation::can_offer_admin(ui.ctx())
+                        && inline_action(ui, t, tr("Request administrator access"))
                     {
                         // Only request the confirmation UI. Never forward a command or replay it.
-                        crate::elevation::request_window(ui.ctx());
+                        crate::elevation::request_admin(ui.ctx());
                     }
                 }
                 if !item.displayed_output().is_empty() {

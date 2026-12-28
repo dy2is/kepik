@@ -4,24 +4,44 @@
   "entries": [
     {
       "id": "desktop.windows_elevation",
-      "owner": "kepik-desktop",
-      "contract": "Only a confirmed operator request or an explicit startup preference can request a separate administrator window. Windows decides consent and elevation. The request never forwards a project, conversation or command. Existing permission modes and one-time approvals remain in force.",
+      "owner": "kepik-desktop + kepik-daemon",
+      "contract": "Offer Admin for one idle conversation. A saved preference preselects it on first send. A failed command can offer a warning but cannot authorize a launch or replay the command. After confirmation, request Windows consent for a dedicated daemon. Verify the two processes and the same Windows account over a private pipe, then check the project, chat and effective Full access before switching. Send only an unchanged, explicitly authorized first draft. End the grant on chat switch or return to standard access. Persist neither credentials nor elevation.",
       "paths": [
         "crates/kepik-desktop/src/elevation.rs",
         "crates/kepik-desktop/src/elevation/native.rs",
+        "crates/kepik-desktop/src/main.rs",
+        "crates/kepik-desktop/src/bridge.rs",
+        "crates/kepik-desktop/src/bridge/admin.rs",
+        "crates/kepik-desktop/src/scope.rs",
+        "crates/kepik-desktop/src/permissions/selector.rs",
         "crates/kepik-desktop/src/preferences/admin.rs",
-        "crates/kepik-desktop/src/conversation/render.rs"
+        "crates/kepik-desktop/src/conversation/render.rs",
+        "crates/kepik-daemon/src/desktop_admin.rs",
+        "crates/kepik-daemon/src/daemon.rs",
+        "crates/kepik-daemon/src/daemon/admin_session.rs",
+        "crates/kepik-daemon/src/daemon/permissions.rs"
       ],
       "tests": [
-        "elevation::tests::uac_startup_needs_explicit_opt_in_a_standard_token_and_no_project_argument",
+        "elevation::tests::admin_scope_uses_only_confirmed_receipts_and_never_grants_on_observation",
         "elevation::tests::uac_warning_is_dismissible_and_cannot_submit_the_draft",
-        "elevation::native::tests::uac_request_only_opens_desktop_with_its_fixed_marker",
+        "elevation::native::tests::uac_request_only_opens_the_paired_daemon_with_a_valid_pipe_id",
+        "elevation::native::tests::uac_cancellation_is_distinct_from_access_denied",
+        "permissions::selector::tests::folded_admin_label_requires_the_confirmed_chat_and_online_connection",
+        "permissions::selector::tests::releasing_a_press_in_another_chat_does_not_transfer_the_choice",
+        "bridge::lifecycle_tests::administrator_requires_host_exec_even_when_standard_files_only_is_valid",
+        "scope::tests::admin_handoff_requires_verified_idle_session_and_preserves_a_working_bridge",
+        "scope::tests::admin_authorized_first_send_requires_the_same_draft_and_empty_history",
         "conversation::tests::interaction::administrator_window_requires_a_failed_receipt_and_a_user_click",
-        "preferences::admin::tests::admin_startup_merges_across_standard_and_elevated_windows"
+        "preferences::admin::tests::admin_default_is_opt_in_and_does_not_change_daemon_access",
+        "preferences::admin::tests::admin_default_switch_waits_for_confirmation_but_allows_immediate_opt_out",
+        "preferences::admin::tests::admin_default_merges_across_standard_and_elevated_windows",
+        "daemon::admin_session::tests::admin_channel_binds_attachments_and_effects_to_one_existing_session",
+        "daemon::admin_session::tests::admin_socket_attaches_one_chat_without_changing_its_saved_mode",
+        "elevation::tests::admin_default_waits_for_first_send_and_never_follows_a_chat_switch"
       ],
-      "negative_control": "Remove the explicit startup opt-in or the no-argument guard. Offer an elevated window from an ordinary receipt. Restore a stale startup choice during an unrelated save. Each corresponding test must fail.",
+      "negative_control": "A cancelled warning must leave the draft intact. Reject a mismatched or absent session ID, a second conversation, a pending turn, a global permission change, and an administrator handshake with only file access. A changed draft or nonempty history must prevent first send. A stale preference save cannot grant access, and an offline or different chat cannot display the confirmed grant.",
       "cost": "M",
-      "removal_condition": "Remove when a platform-owned equivalent provides visible, revocable per-window elevation with separate account consent."
+      "removal_condition": "Replace when a platform mechanism provides equivalent revocable, visible, same-account elevation for a single conversation without a reusable endpoint."
     },
     {
       "id": "tools.workspace_access",
@@ -394,7 +414,7 @@
     {
       "id": "core.exec_results",
       "owner": "kepik-core + kepik-types + kepik-desktop",
-      "contract": "Separate launch, exit, supervision loss, file observations and output retention in the live transcript, the next request and history. Use receipt evidence for bounded recovery advice. Preserve shell error locations without embedding user code in the runner. Stop sequential project and trusted-host commands on unhandled errors before a later success can replace the failing exit code. Offer only foreground commands and bounded, redacted log windows from a matching visible session receipt. Reuse read for pagination without another tool schema. Use the same bounded timeout at validation, supervision and receipt creation. Report Windows access failures as advice without granting permissions. Separate a native stderr diagnostic from process status. Attribute a source line only when it matches the submitted script.",
+      "contract": "Separate launch, exit, supervision loss, file observations and output retention in the live transcript, the next request and history. Identify invalid declared outputs before launch. Use receipt evidence for bounded recovery advice. Preserve shell error locations without embedding user code in the runner. Stop sequential project and trusted-host commands on unhandled errors before a later success can replace the failing exit code. Offer only foreground commands and bounded, redacted log windows from a matching visible session receipt. Reuse read for pagination without another tool schema. Use the same bounded timeout at validation, supervision and receipt creation. Report Windows access failures as advice without granting permissions. Decode recognizable UTF-16LE console lines before redaction. Separate a native stderr diagnostic from process status. Explain hidden output without printing captured data. Drain direct tar listings piped to Select-Object -First to preserve the producer's true exit. Attribute a source line only when it matches the submitted script.",
       "paths": [
         "crates/kepik-types/src/command.rs",
         "crates/kepik-core/src/engine.rs",
@@ -418,6 +438,14 @@
         "windows_exec::powershell_diagnostics_distinguish_parse_errors_from_runtime_failures",
         "tools::windows_exec::trusted_powershell_stops_unhandled_failures_before_follow_up_commands",
         "tools::windows_exec::trusted_powershell_keeps_host_profile_optional_queries_and_explicit_handlers",
+        "tools::windows_exec::trusted_powershell_defaults_wsl_to_utf8_and_preserves_explicit_settings",
+        "tools::windows_exec::trusted_powershell_drains_tar_listings_and_preserves_late_failures",
+        "tools::windows_exec::trusted_powershell_preserves_select_short_circuit_and_real_negative_exit",
+        "tools::windows_exec::trusted_powershell_explains_hidden_output_without_disclosing_it",
+        "tools::process::tests::windows_console_decodes_mixed_native_and_shell_lines_before_redaction",
+        "tools::process::tests::windows_console_preserves_utf8_and_ambiguous_binary_data",
+        "tools::process::tests::invalid_citation_identifies_the_entry_without_granting_access",
+        "tools::registry::tests::exec_contract_tracks_command_authority_independently_of_files_and_network",
         "tools::runtime::command::tests::windows_access_hints_require_a_failed_exit_and_corroborating_output",
         "conversation::tests::windows_access_hint_preserves_console_and_requires_a_failed_receipt",
         "conversation::tests::exec_console_needs_a_matching_header_for_current_file_checks",
@@ -430,7 +458,7 @@
         "windows_exec::redirected_native_stderr_preserves_the_exit_and_powershell_policy",
         "engine::tests::provider_presented_exec_descriptor_reflects_full_network_mode"
       ],
-      "negative_control": "A later successful command must not run after an unhandled failure. Explicitly handled exits, stderr-only warnings and literal separators are not failures. Also project_exec::log_windows_require_current_receipt_and_matching_bytes and engine::tests::uncertain_exec_needs_a_real_failure_to_abort_siblings. Remove the scoped native preference or stop checking directly invoked blocks. Restore a module-relative line as a caller location.",
+      "negative_control": "A later successful command must not run after an unhandled failure. Preserve explicit exit handlers, stderr-only warnings, literal separators and true negative exits. Remove the scoped native preference or stop checking directly invoked blocks. Restore a module-relative line as a caller location. Remove the tar drain to lose a late archive error, or apply it to a shadowing function and observe unwanted processing. Reject leaked assignment text, misidentified binary data and access hints inferred from a missing archive entry. Also project_exec::log_windows_require_current_receipt_and_matching_bytes and engine::tests::uncertain_exec_needs_a_real_failure_to_abort_siblings.",
       "cost": "M",
       "removal_condition": "Remove when a shared process receipt supplies the same lifecycle distinctions, scoped output windows, and compact history with equivalent negative controls."
     },

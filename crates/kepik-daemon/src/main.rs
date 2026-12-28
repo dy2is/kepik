@@ -1,3 +1,5 @@
+#[cfg(windows)]
+mod desktop_admin;
 mod diagnostics;
 
 use kepik_daemon::{Daemon, DaemonConfig};
@@ -6,6 +8,11 @@ use std::io;
 use std::task::Poll;
 
 fn main() -> io::Result<()> {
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--desktop-admin")) {
+        // Never fall back to the public daemon entry point on a pairing error.
+        return desktop_admin::run();
+    }
     let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)

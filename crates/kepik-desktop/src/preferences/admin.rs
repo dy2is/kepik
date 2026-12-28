@@ -1,11 +1,11 @@
-//! Windows elevation is a window-level choice, separate from chat permissions.
+//! Only the default for new chats is persistent. No grant survives the daemon.
 use super::*;
 use crate::elevation::Request;
 use std::{fs, io, path::Path};
 
 impl Preferences {
-    /// A regular settings save keeps the current startup choice on disk.
-    /// Explicit startup changes preserve all other fields, including newer ones.
+    /// A regular settings save keeps the current admin default on disk.
+    /// Explicit default changes preserve all other fields, including newer ones.
     pub(super) fn write_windows(&mut self, path: &Path, choice: Option<bool>) -> io::Result<()> {
         fs::create_dir_all(path.parent().expect("preferences directory"))?;
         // The JSON is atomically replaced, so lock a stable sibling. A leftover
@@ -27,20 +27,20 @@ impl Preferences {
             // Never enable an unreadable configuration with unknown grants.
             current?;
             let mut fields: serde_json::Map<String, Value> = serde_json::from_slice(&bytes)?;
-            fields.insert("request_admin_on_start".into(), Value::Bool(enabled));
+            fields.insert("admin_for_new_chats".into(), Value::Bool(enabled));
             Self::write_json(path, &fields)?;
             enabled
         } else {
             // Recover invalid preferences like Desktop::open, with elevation off.
-            let enabled = current.unwrap_or_default().request_admin_on_start;
+            let enabled = current.unwrap_or_default().admin_for_new_chats;
             Self {
-                request_admin_on_start: enabled,
+                admin_for_new_chats: enabled,
                 ..*self
             }
             .write(path)?;
             enabled
         };
-        self.request_admin_on_start = enabled;
+        self.admin_for_new_chats = enabled;
         Ok(())
     }
 }
@@ -70,7 +70,7 @@ impl Desktop {
                             if elevated {
                                 ui.add(
                                     Label::new(
-                                        RichText::new(tr("Administrator access is active in this window. Close it to end access."))
+                                        RichText::new(tr("Windows administrator access is active for this chat"))
                                             .font(type_scale::emphasized(type_scale::title_small()))
                                             .color(t.on_error_container),
                                     )
@@ -79,7 +79,7 @@ impl Desktop {
                             }
                             ui.add(
                                 Label::new(
-                                    RichText::new(tr("An administrator window can change protected files and system settings for all users. Only open trusted projects."))
+                                    RichText::new(tr("Admin can change protected files and system settings for all users. Only use it in trusted chats."))
                                         .font(type_scale::body_medium())
                                         .color(t.on_error_container),
                                 )
@@ -89,35 +89,28 @@ impl Desktop {
                     });
                 });
             if !elevated
-                && action(
-                    ui,
-                    t,
-                    ic::ARROW_SQUARE_OUT,
-                    tr("Open administrator window…"),
-                )
+                && self.admin_available()
+                && !self.admin_selected()
+                && action(ui, t, ic::ARROW_SQUARE_OUT, tr("Admin for this chat…"))
             {
-                self.elevation.request(Request::OpenWindow);
+                self.select_admin(ui.ctx());
+                self.panel = None;
             }
 
-            let mut startup = self.prefs.request_admin_on_start;
-            if toggle(
-                ui,
-                t,
-                &mut startup,
-                tr("Request administrator access at startup"),
-            ) {
-                if startup {
+            let mut default_admin = self.prefs.admin_for_new_chats;
+            if toggle(ui, t, &mut default_admin, tr("Offer Admin for new chats")) {
+                if default_admin {
                     // The preferences panel auto-saves changes after this frame.
                     // Only the warning dialog can commit a new opt-in.
-                    self.elevation.request(Request::EnableStartup);
+                    self.elevation.request(Request::DefaultForNewChats);
                 } else {
-                    self.prefs.request_admin_on_start = false;
+                    self.prefs.admin_for_new_chats = false;
                 }
             }
             subtitle(
                 ui,
                 t,
-                tr("Kepik asks Windows for permission once per launch. Windows controls the UAC prompt. Chat permissions stay separate."),
+                tr("Windows asks for consent on the first send in a new chat. Switching chats ends administrator access. Desktop starts normally."),
             );
         });
     }
@@ -128,12 +121,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn admin_startup_is_opt_in_and_does_not_change_daemon_access() {
-        let legacy: Preferences = serde_json::from_str(r#"{"machine_scope":true}"#).unwrap();
-        assert!(!legacy.request_admin_on_start);
-        assert!(!Preferences::default().request_admin_on_start);
+    fn admin_default_is_opt_in_and_does_not_change_daemon_access() {
+        let legacy: Preferences =
+            serde_json::from_str(r#"{"machine_scope":true,"request_admin_on_start":true}"#)
+                .unwrap();
+        assert!(!legacy.admin_for_new_chats);
+        assert!(!Preferences::default().admin_for_new_chats);
         let enabled = Preferences {
-            request_admin_on_start: true,
+            admin_for_new_chats: true,
             ..legacy
         };
         let bytes = serde_json::to_vec(&enabled).unwrap();
@@ -144,7 +139,7 @@ mod tests {
     }
 
     #[test]
-    fn admin_startup_merges_across_standard_and_elevated_windows() {
+    fn admin_default_merges_across_standard_and_elevated_windows() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config/desktop.json");
         let mut first = Preferences::default();
@@ -152,38 +147,38 @@ mod tests {
         let read = || serde_json::from_slice::<Preferences>(&fs::read(&path).unwrap()).unwrap();
 
         first.write_windows(&path, Some(true)).unwrap();
-        assert!(read().request_admin_on_start);
+        assert!(read().admin_for_new_chats);
         second.compact = true;
         second.write_windows(&path, None).unwrap();
-        assert!(read().request_admin_on_start);
-        assert!(second.request_admin_on_start);
+        assert!(read().admin_for_new_chats);
+        assert!(second.admin_for_new_chats);
         first.write_windows(&path, Some(false)).unwrap();
         assert!(read().compact);
-        assert!(!read().request_admin_on_start);
+        assert!(!read().admin_for_new_chats);
         second.write_windows(&path, None).unwrap();
-        assert!(!second.request_admin_on_start);
-        assert!(!read().request_admin_on_start);
+        assert!(!second.admin_for_new_chats);
+        assert!(!read().admin_for_new_chats);
 
         fs::write(&path, br#"{"compact":true,"future_key":11}"#).unwrap();
         first.write_windows(&path, Some(true)).unwrap();
         let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved["future_key"], 11);
         assert_eq!(saved["compact"], true);
-        assert_eq!(saved["request_admin_on_start"], true);
+        assert_eq!(saved["admin_for_new_chats"], true);
     }
 
     #[test]
-    fn admin_startup_failed_writes_keep_the_previous_choice() {
+    fn admin_default_failed_writes_keep_the_previous_choice() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("desktop.json");
         let mut prefs = Preferences::default();
-        let invalid = br#"{"request_admin_on_start":"yes"}"#;
+        let invalid = br#"{"admin_for_new_chats":"yes"}"#;
         fs::write(&path, invalid).unwrap();
         assert!(prefs.write_windows(&path, Some(true)).is_err());
-        assert!(!prefs.request_admin_on_start);
+        assert!(!prefs.admin_for_new_chats);
         assert_eq!(fs::read(&path).unwrap(), invalid);
         prefs.write_windows(&path, None).unwrap();
-        assert!(!prefs.request_admin_on_start);
+        assert!(!prefs.admin_for_new_chats);
         let lock = fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -191,18 +186,18 @@ mod tests {
             .unwrap();
         lock.try_lock().unwrap();
         assert!(prefs.write_windows(&path, Some(true)).is_err());
-        assert!(!prefs.request_admin_on_start);
+        assert!(!prefs.admin_for_new_chats);
         drop(lock);
         prefs.write_windows(&path, Some(true)).unwrap();
-        assert!(prefs.request_admin_on_start);
+        assert!(prefs.admin_for_new_chats);
         let unwritable = dir.path().join("directory.json");
         fs::create_dir(&unwritable).unwrap();
         assert!(prefs.write_windows(&unwritable, Some(false)).is_err());
-        assert!(prefs.request_admin_on_start);
+        assert!(prefs.admin_for_new_chats);
     }
 
     #[test]
-    fn admin_startup_switch_waits_for_confirmation_but_allows_immediate_opt_out() {
+    fn admin_default_switch_waits_for_confirmation_but_allows_immediate_opt_out() {
         use egui::accesskit::{Action, ActionRequest};
         for enabled in [false, true] {
             let (bridge, _peer) = bridge::fixture::pair();
@@ -210,7 +205,7 @@ mod tests {
             ctx.enable_accesskit();
             design::fonts(&ctx);
             let prefs = Preferences {
-                request_admin_on_start: enabled,
+                admin_for_new_chats: enabled,
                 ..Preferences::default()
             };
             let mut app = Desktop::with_bridge(&ctx, None, bridge, prefs);
@@ -227,8 +222,8 @@ mod tests {
             let (target, _) = tree
                 .nodes
                 .iter()
-                .find(|(_, n)| n.label() == Some(tr("Request administrator access at startup")))
-                .expect("administrator startup switch");
+                .find(|(_, n)| n.label() == Some(tr("Offer Admin for new chats")))
+                .expect("administrator default switch");
             let mut click = RawInput::default();
             click
                 .events
@@ -241,7 +236,7 @@ mod tests {
             assert_eq!(app.prefs, Preferences::default());
             assert_eq!(
                 app.elevation.pending(),
-                (!enabled).then_some(Request::EnableStartup)
+                (!enabled).then_some(Request::DefaultForNewChats)
             );
         }
     }

@@ -521,12 +521,12 @@ fn exec_console_shows_the_error_before_file_checks_and_copies_the_full_receipt()
 
 #[test]
 fn administrator_window_requires_a_failed_receipt_and_a_user_click() {
-    use crate::elevation::{set_test_window_offer, take_window_request};
+    use crate::elevation::{set_test_admin_offer, take_admin_request};
     use kepik_types::command::WindowsAccessHint::{
         AccessDenied, BootStoreDenied, ElevationRequired,
     };
 
-    let label = crate::tr("Open administrator window");
+    let label = crate::tr("Request administrator access");
     for (allowed, hint, exit, expected) in [
         (true, Some(AccessDenied), 1, true),
         (true, Some(BootStoreDenied), 1, true),
@@ -536,7 +536,7 @@ fn administrator_window_requires_a_failed_receipt_and_a_user_click() {
         (false, Some(BootStoreDenied), 1, false),
     ] {
         let ctx = context();
-        set_test_window_offer(&ctx, allowed);
+        set_test_admin_offer(&ctx, allowed);
         let mut c = attached();
         c.configure(false, false, true);
         let mut event = super::uncertain_process();
@@ -554,12 +554,12 @@ fn administrator_window_requires_a_failed_receipt_and_a_user_click() {
         let out = show(&ctx, &mut c, 0.1, false, None);
         let button = center(&out, label);
         assert_eq!(button.is_some(), expected, "{allowed} {hint:?} {exit}");
-        assert!(!take_window_request(&ctx));
+        assert!(!take_admin_request(&ctx));
         if let Some(point) = button {
             assert!(point.y < center(&out, "Access denied.").unwrap().y);
             assert_eq!(click(&ctx, &mut c, point), None);
-            assert!(take_window_request(&ctx));
-            assert!(!take_window_request(&ctx));
+            assert!(take_admin_request(&ctx));
+            assert!(!take_admin_request(&ctx));
         }
     }
 }

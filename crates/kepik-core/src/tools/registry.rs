@@ -568,10 +568,13 @@ fn exec_descriptor(
     access: super::WorkspaceAccess,
 ) -> ToolDescriptor {
     let machine = access == super::WorkspaceAccess::MachineCommands;
-    let ps_tip = "In Windows PowerShell 5.1, chain with ';' instead of '&&', and pipe a single-quoted here-string (@' ... '@ | ssh host bash -s) for quoted/multiline remote or python commands instead of inline quotes. Run checks that may require administrator rights separately. Keep useful partial results. A Kepik approval does not elevate Windows privileges.";
+    let ps_tip = "For 5.1 compatibility, chain with ';' instead of '&&'. Pipe a single-quoted here-string (@' ... '@ | ssh host bash -s) for multiline remote or Python commands. \
+                  Run optional probes and checks that may require administrator rights separately. A Kepik approval does not elevate Windows privileges. \
+                  An unhandled native failure can stop the script. Keep diagnostics visible and report failures handled via $LASTEXITCODE. \
+                  For finite native output, Select-Object -First 10 -Wait lets the program finish.";
     let (shell, profile) = if machine {
         (
-            "Windows PowerShell 5.1 (direct host)",
+            "PowerShell (direct host, pwsh preferred, Windows PowerShell 5.1 fallback)",
             format!(
                 "Commands run directly on the host with normal HOME, USERPROFILE, host services, credentials, and tools available (not sandboxed paths). {ps_tip}"
             ),
@@ -616,13 +619,13 @@ fn exec_descriptor(
         object_schema(
             &["cmd"],
             json!({
-                "cmd": bounded_string(1, 256 * 1024, "Issue independent checks in separate batches. A failure can skip later commands in the batch. Verify partial effects before retrying."),
+                "cmd": bounded_string(1, 256 * 1024, "Issue independent checks in separate batches. A failure can skip later calls in the batch. Keep partial results and verify effects. Check the reported cause and inputs before retrying."),
                 "timeout_ms": {
                     "type": "integer", "minimum": 1, "maximum": super::process::MAX_TIMEOUT_MS,
                     "description": format!("Milliseconds, including shell startup. Omit for {} ms. Example: 30000 means 30 seconds. A timeout may leave partial changes.", super::process::DEFAULT_TIMEOUT_MS)
                 },
                 "cited_paths": {
-                    "description": "Only expected file changes, including redirected logs. Omit for read-only checks. Paths are validated before launch. File changes and exit status are reported separately.",
+                    "description": "Only files expected to change, including redirected logs. Exclude inputs, directories and mount points. Omit for read-only checks. An invalid path prevents launch. File changes and exit status are reported separately.",
                     "type": "array",
                     "items": bounded_string(1, 4096, output),
                     "maxItems": 32
@@ -1162,6 +1165,7 @@ mod tests {
             assert!(machine.description.contains("USERPROFILE"));
             assert!(machine.description.contains("services"));
             assert!(machine.description.contains("direct host"));
+            assert!(machine.description.contains("pwsh preferred"));
             assert!(machine
                 .description
                 .contains("does not elevate Windows privileges"));
@@ -1169,6 +1173,15 @@ mod tests {
                 .description
                 .contains("administrator rights separately"));
             assert!(machine.description.contains("chain with ';'"));
+            for detail in [
+                "optional probes",
+                "stop the script",
+                "$LASTEXITCODE",
+                "Select-Object -First 10 -Wait",
+            ] {
+                assert!(machine.description.contains(detail));
+                assert_eq!(project.description.contains(detail), cfg!(windows));
+            }
             assert!(!machine.description.contains("in MXC"));
             assert!(!machine.description.contains("sandbox paths"));
             assert!(project.description.contains("expire after each call"));
@@ -1193,6 +1206,10 @@ mod tests {
                     output.contains("absolute path"),
                     schema.description.contains("absolute paths")
                 );
+                let citations = fields["cited_paths"]["description"].as_str().unwrap();
+                assert!(citations.contains("Exclude inputs"));
+                assert!(citations.contains("Omit for read-only checks"));
+                assert!(citations.contains("prevents launch"));
                 assert!(fields["cmd"]["description"]
                     .as_str()
                     .unwrap()

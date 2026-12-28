@@ -628,7 +628,13 @@ impl Daemon {
         }
         let session_override = Self::session_permission_override(meta);
         let global_explicit = self.settings.explicit_permission_mode();
-        let effective_mode = session_override.or(global_explicit);
+        // Administrator authority is temporary and lives only on the private
+        // single-session connection. Never write it to the user's settings.
+        let effective_mode = if self.admin_session.is_some() {
+            Some(PermissionMode::FullAccess)
+        } else {
+            session_override.or(global_explicit)
+        };
         let posture = match effective_mode {
             Some(mode) => mode.to_effects_posture(),
             None => self.config.effects,
@@ -705,11 +711,17 @@ impl Daemon {
     pub(crate) fn permissions_state(&self, sid: &str, meta: &Map<String, Value>) -> Value {
         let global = self.settings.permission_settings();
         let session_override = Self::session_permission_override(meta);
-        let effective = session_override.unwrap_or(global.permission_mode);
+        let admin = self.admin_session.as_deref() == Some(sid);
+        let effective = if admin {
+            PermissionMode::FullAccess
+        } else {
+            session_override.unwrap_or(global.permission_mode)
+        };
         let override_wire = session_override.map_or("default", PermissionMode::wire_name);
         let allowlist = self.session_allowlist_entries(sid);
         json!({
             "session_id": sid,
+            "administrator": admin,
             "mode": effective.wire_name(),
             "override": override_wire,
             "default_mode": global.permission_mode.wire_name(),

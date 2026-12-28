@@ -128,6 +128,12 @@ impl SandboxStatus {
         super::windows_exec::status_for(mode)
     }
 
+    /// Full access uses the host shell even when MXC is unavailable.
+    #[cfg(windows)]
+    pub fn windows_trusted_host() -> Self {
+        super::windows_exec::trusted_status()
+    }
+
     /// A process supervisor alone cannot enforce workspace or network isolation.
     pub fn for_bwrap(binary: Option<&Path>) -> Self {
         if !cfg!(target_os = "linux") {
