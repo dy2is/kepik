@@ -520,6 +520,51 @@ fn exec_console_shows_the_error_before_file_checks_and_copies_the_full_receipt()
 }
 
 #[test]
+fn administrator_window_requires_a_failed_receipt_and_a_user_click() {
+    use crate::elevation::{set_test_window_offer, take_window_request};
+    use kepik_types::command::WindowsAccessHint::{
+        AccessDenied, BootStoreDenied, ElevationRequired,
+    };
+
+    let label = crate::tr("Open administrator window");
+    for (allowed, hint, exit, expected) in [
+        (true, Some(AccessDenied), 1, true),
+        (true, Some(BootStoreDenied), 1, true),
+        (true, Some(ElevationRequired), 740, true),
+        (true, None, 1, false),
+        (true, Some(AccessDenied), 0, false),
+        (false, Some(BootStoreDenied), 1, false),
+    ] {
+        let ctx = context();
+        set_test_window_offer(&ctx, allowed);
+        let mut c = attached();
+        c.configure(false, false, true);
+        let mut event = super::uncertain_process();
+        event["text"] = json!("Access denied.");
+        event["status"] = json!(if exit == 0 { "succeeded" } else { "failed" });
+        event["error_kind"] = if exit == 0 {
+            json!(null)
+        } else {
+            json!("environment")
+        };
+        event["meta"]["exit_code"] = json!(exit);
+        event["meta"]["windows_access_hint"] = json!(hint);
+        send(&mut c, "result", event);
+        show(&ctx, &mut c, 0., false, None);
+        let out = show(&ctx, &mut c, 0.1, false, None);
+        let button = center(&out, label);
+        assert_eq!(button.is_some(), expected, "{allowed} {hint:?} {exit}");
+        assert!(!take_window_request(&ctx));
+        if let Some(point) = button {
+            assert!(point.y < center(&out, "Access denied.").unwrap().y);
+            assert_eq!(click(&ctx, &mut c, point), None);
+            assert!(take_window_request(&ctx));
+            assert!(!take_window_request(&ctx));
+        }
+    }
+}
+
+#[test]
 fn compact_timeout_shows_one_explanation_and_copies_the_original_receipt() {
     let ctx = context();
     let mut c = attached();

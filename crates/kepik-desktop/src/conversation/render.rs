@@ -775,6 +775,11 @@ fn report_button(ui: &mut Ui, t: Theme, enabled: bool) -> bool {
     } else {
         "Preparing the report…"
     });
+    ui.add_enabled_ui(enabled, |ui| inline_action(ui, t, label))
+        .inner
+}
+
+fn inline_action(ui: &mut Ui, t: Theme, label: &str) -> bool {
     let width = (ui
         .painter()
         .layout_no_wrap(label.into(), ty::emphasized(ty::label_large()), t.text)
@@ -782,18 +787,15 @@ fn report_button(ui: &mut Ui, t: Theme, enabled: bool) -> bool {
         .x
         + 58.)
         .min(ui.available_width());
-    ui.add_enabled_ui(enabled, |ui| {
-        control(
-            ui,
-            t,
-            icon::ARROW_SQUARE_OUT,
-            label,
-            Kind::Soft,
-            vec2(width, 34.),
-        )
-        .clicked()
-    })
-    .inner
+    control(
+        ui,
+        t,
+        icon::ARROW_SQUARE_OUT,
+        label,
+        Kind::Soft,
+        vec2(width, 34.),
+    )
+    .clicked()
 }
 
 fn render_action_bar(
@@ -1569,6 +1571,12 @@ fn activity(
                 if let Some(hint) = item.command.and_then(CommandReport::access_detail) {
                     ui.add_space(4.);
                     plain(ui, hint, ty::body_medium(), 20., t.text);
+                    if crate::elevation::can_offer_window(ui.ctx())
+                        && inline_action(ui, t, tr("Open administrator window"))
+                    {
+                        // Only request the confirmation UI. Never forward a command or replay it.
+                        crate::elevation::request_window(ui.ctx());
+                    }
                 }
                 if !item.displayed_output().is_empty() {
                     ui.add_space(6.);

@@ -638,7 +638,7 @@ impl Desktop {
         let page = Id::new((active_panel, depth, self.accounts.entry.is_some()));
         let motion = transition(ctx, page, depth, t.motion);
 
-        let before = self.prefs;
+        let mut before = self.prefs;
         let modal = Modal::new(id)
             .area(
                 Modal::default_area(id)
@@ -664,6 +664,13 @@ impl Desktop {
                     }
                 });
             });
+        if before.request_admin_on_start && !self.prefs.request_admin_on_start {
+            if self.persist_admin_choice(false) {
+                before.request_admin_on_start = false;
+            } else {
+                self.prefs = before;
+            }
+        }
         if before != self.prefs {
             if before.launch_differs(&self.prefs) || before.permissions_differ(&self.prefs) {
                 if !self.can_change_access() || !self.persist_preferences() {

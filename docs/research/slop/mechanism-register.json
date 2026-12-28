@@ -3,6 +3,27 @@
   "description": "Mechanisms that enforce Kepik invariants. Every entry has an owner, contract, tests, cost, and removal condition.",
   "entries": [
     {
+      "id": "desktop.windows_elevation",
+      "owner": "kepik-desktop",
+      "contract": "Only a confirmed operator request or an explicit startup preference can request a separate administrator window. Windows decides consent and elevation. The request never forwards a project, conversation or command. Existing permission modes and one-time approvals remain in force.",
+      "paths": [
+        "crates/kepik-desktop/src/elevation.rs",
+        "crates/kepik-desktop/src/elevation/native.rs",
+        "crates/kepik-desktop/src/preferences/admin.rs",
+        "crates/kepik-desktop/src/conversation/render.rs"
+      ],
+      "tests": [
+        "elevation::tests::uac_startup_needs_explicit_opt_in_a_standard_token_and_no_project_argument",
+        "elevation::tests::uac_warning_is_dismissible_and_cannot_submit_the_draft",
+        "elevation::native::tests::uac_request_only_opens_desktop_with_its_fixed_marker",
+        "conversation::tests::interaction::administrator_window_requires_a_failed_receipt_and_a_user_click",
+        "preferences::admin::tests::admin_startup_merges_across_standard_and_elevated_windows"
+      ],
+      "negative_control": "Remove the explicit startup opt-in or the no-argument guard. Offer an elevated window from an ordinary receipt. Restore a stale startup choice during an unrelated save. Each corresponding test must fail.",
+      "cost": "M",
+      "removal_condition": "Remove when a platform-owned equivalent provides visible, revocable per-window elevation with separate account consent."
+    },
+    {
       "id": "tools.workspace_access",
       "owner": "kepik-core + kepik-daemon + kepik-desktop + kepik-cli",
       "contract": "File access, Windows command reach and networking are separate operator decisions. Keep project identity, relative paths and evidence anchored to the launch directory. Enforce exclusions on discovery, direct tools and bounded sibling suggestions. Advertise the actual shell, isolated profile and grants independently. Never grant a machine command based on a model argument. Retire a paired daemon only while idle. Confirm the new scope before attaching. Children inherit the authorized file scope. Read-only delegates have no mutation tools. Neither mode inherits a shell. Initialize the tool profile inside isolation and keep machine configuration private to each command. Align native streams without importing host profiles.",

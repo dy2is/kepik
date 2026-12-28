@@ -45,6 +45,30 @@ in the approval card, including the last operation in a pipeline. Sensitive
 values may be redacted. These one-time decisions cannot become a rule for
 the rest of the conversation. See the [technical boundaries](decisions/006-workspace-access.md).
 
+### Windows administrator windows
+
+After an access error, first check whether the resource actually requires
+administrator rights. If it does, expand the failed command and choose
+**Open administrator window**, or use **Settings → Project and tools →
+Windows administrator**. Review the warning and choose **Continue to Windows**.
+Windows controls the User Account Control (UAC) prompt.
+
+The new window starts separately, with an administrator banner. Your draft,
+the command and the project stay in the original window. Check what already
+ran before asking for the blocked step again. If Windows requests a different
+account, its profile and conversations may differ.
+
+**Risk of system-wide changes.** Every conversation and tool in the new
+window can use administrator rights within its Kepik permissions. Open only
+trusted content. Close that window as soon as the work is done. Turning off
+the startup setting affects future launches, not a running process.
+
+**Request administrator access at startup** is off by default. When enabled,
+an ordinary launch without a folder asks Windows once for that process.
+Cancel the prompt to open a standard window. An explicit directory argument
+never triggers automatic elevation. Kepik stores only the preference. It
+does not save credentials, change UAC policy or install a background service.
+
 ## Connecting
 
 | Option | How to connect | Usage |

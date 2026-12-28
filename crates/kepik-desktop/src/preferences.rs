@@ -1,5 +1,6 @@
 //! Device preferences are separate from daemon and account settings.
 mod access;
+mod admin;
 mod controls;
 pub(crate) mod locale;
 mod palette;
@@ -224,6 +225,8 @@ pub(super) struct Preferences {
     pub machine_scope: bool,
     pub(super) access_level: Option<AccessLevel>,
     pub(super) permission_mode: crate::permissions::PermissionMode,
+    /// Ask Windows at launch. This preference never grants a chat more access.
+    pub(crate) request_admin_on_start: bool,
     pub(super) allow_network_in_auto: bool,
     pub(super) allow_read_outside_project: bool,
     /// `None` inherits the process environment (today's behavior);
@@ -262,6 +265,7 @@ impl Default for Preferences {
             machine_scope: false,
             access_level: None,
             permission_mode: crate::permissions::PermissionMode::Auto,
+            request_admin_on_start: false,
             allow_network_in_auto: false,
             allow_read_outside_project: false,
             exec_net_full: None,
@@ -374,9 +378,13 @@ impl Preferences {
     }
 
     fn write(&self, path: &std::path::Path) -> std::io::Result<()> {
+        Self::write_json(path, self)
+    }
+
+    fn write_json(path: &std::path::Path, value: &impl Serialize) -> std::io::Result<()> {
         std::fs::create_dir_all(path.parent().expect("preferences directory"))?;
         let temp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-        let bytes = serde_json::to_vec_pretty(self)?;
+        let bytes = serde_json::to_vec_pretty(value)?;
         let result = std::fs::write(&temp, bytes).and_then(|_| std::fs::rename(&temp, path));
         if result.is_err() {
             let _ = std::fs::remove_file(temp);
@@ -451,7 +459,22 @@ impl Desktop {
     }
 
     pub(super) fn persist_preferences(&mut self) -> bool {
-        if prefs_path().is_none_or(|p| self.prefs.write(&p).is_err()) {
+        self.store_preferences(None)
+    }
+
+    pub(crate) fn persist_admin_choice(&mut self, enabled: bool) -> bool {
+        cfg!(windows) && self.store_preferences(Some(enabled))
+    }
+
+    fn store_preferences(&mut self, admin_choice: Option<bool>) -> bool {
+        let saved = prefs_path().is_some_and(|path| {
+            if cfg!(windows) {
+                self.prefs.write_windows(&path, admin_choice).is_ok()
+            } else {
+                self.prefs.write(&path).is_ok()
+            }
+        });
+        if !saved {
             self.error = tr("Could not save your desktop preferences.").into();
             return false;
         }
@@ -696,6 +719,10 @@ impl Desktop {
         });
         ui.add_space(6.);
         self.access_preferences(ui);
+        if cfg!(windows) {
+            ui.add_space(6.);
+            self.admin_preferences(ui);
+        }
         if let Some(project) = self
             .project
             .clone()

@@ -2,6 +2,13 @@
 
 All notable changes to Kepik are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [Windows Preview 0.6.0.78](https://github.com/dy2is/kepik/releases/tag/preview-0.6.0.78)
+
+### Added
+
+- Open a separate administrator window from **Settings → Project and tools** or an expanded Windows access error. Kepik shows a warning before requesting Windows consent. A banner identifies elevated windows. No command is automatically repeated.
+- Optionally request administrator rights at each ordinary startup. The setting is off by default. Cancelling the Windows prompt opens a standard window. Launching with a folder skips the automatic request. [Read about administrator access](docs/SETTINGS.md#windows-administrator-windows).
+
 ## [Windows Preview 0.6.0.77](https://github.com/dy2is/kepik/releases/tag/preview-0.6.0.77)
 
 ### Added

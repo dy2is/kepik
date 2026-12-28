@@ -14,6 +14,7 @@ pub mod design;
 mod edit_recovery;
 mod editor;
 mod effort;
+mod elevation;
 mod emoji;
 mod follow_up;
 #[cfg(test)]
@@ -51,7 +52,15 @@ fn main() -> eframe::Result {
     use cadence::run as run_native;
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     use eframe::run_native;
-    let project = initial_project(std::env::args_os().nth(1));
+    let argument = std::env::args_os().nth(1);
+    let prefs: Preferences = prefs_path()
+        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let Some(elevation) = elevation::State::startup(argument.as_deref(), &prefs) else {
+        return Ok(());
+    };
+    let project = initial_project(argument.filter(|arg| arg != elevation::MARKER));
     let icon = IconData {
         rgba: include_bytes!(concat!(env!("OUT_DIR"), "/mark.rgba")).to_vec(),
         width: 128,
@@ -72,10 +81,10 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             #[cfg(windows)]
             window_corners::apply(cc);
-            Ok(Box::new(AppShell(Some(Desktop::open(
-                &cc.egui_ctx,
-                project,
-            )))))
+            let mut app = Desktop::open(&cc.egui_ctx, project, prefs);
+            app.elevation = elevation;
+            app.elevation.publish(&cc.egui_ctx);
+            Ok(Box::new(AppShell(Some(app))))
         }),
     )
 }
@@ -226,6 +235,7 @@ enum Entry {
 }
 
 struct Desktop {
+    elevation: elevation::State,
     updates: updates::Updates,
     project: Option<PathBuf>,
     scope: scope::Transition,
@@ -317,12 +327,8 @@ pub(crate) struct PendingOverride {
 }
 
 impl Desktop {
-    fn open(ctx: &Context, project: Option<PathBuf>) -> Self {
+    fn open(ctx: &Context, project: Option<PathBuf>, prefs: Preferences) -> Self {
         let project = project.or_else(|| spaces::create().ok());
-        let prefs: Preferences = prefs_path()
-            .and_then(|p| std::fs::read(p).ok())
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
         prefs.apply(ctx);
         let bridge = Bridge::open(project.clone(), ctx.clone(), Bridge::launch_prefs(&prefs));
         let mut app = Self::with_bridge(ctx, project, bridge, prefs);
@@ -392,6 +398,7 @@ impl Desktop {
         let theme = prefs.theme(seed, system_dark);
         theme.apply(ctx);
         Self {
+            elevation: Default::default(),
             updates: updates::Updates::for_installation(),
             project: project.into(),
             scope: Default::default(),
@@ -1400,7 +1407,11 @@ impl eframe::App for Desktop {
             .into_iter()
             .filter_map(|f| f.path)
             .collect();
-        if !dropped.is_empty() && self.panel.is_none() && self.preview_attachment.is_none() {
+        if !dropped.is_empty()
+            && self.panel.is_none()
+            && self.preview_attachment.is_none()
+            && !self.elevation.blocking()
+        {
             self.import_paths(ctx, dropped);
         }
         self.poll_library(ctx);
@@ -1424,7 +1435,7 @@ impl eframe::App for Desktop {
         {
             self.panel = None;
         }
-        if self.panel.is_none() && self.preview_attachment.is_none() {
+        if self.panel.is_none() && self.preview_attachment.is_none() && !self.elevation.blocking() {
             use keys::Action;
             if self.threads.inspecting()
                 && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
@@ -1476,6 +1487,7 @@ impl Desktop {
         let wide = ctx.screen_rect().width() >= 840. && !self.prefs.compact;
         let t = self.theme;
         self.title_strip(ctx, wide);
+        self.elevation.banner(ctx, t);
         if self.updates.take_open_request() {
             self.sheet = Default::default();
             self.panel = Some(Panel::Updates);
@@ -1500,7 +1512,9 @@ impl Desktop {
                     });
             });
         self.process_recovery();
-        self.modal(ctx);
+        if !self.elevation.blocking() {
+            self.modal(ctx);
+        }
         attachments::render_preview_modal(
             ctx,
             self.theme,
@@ -1508,5 +1522,6 @@ impl Desktop {
             &mut self.preview_remote,
             &self.thumbnails,
         );
+        self.elevation_dialog(ctx);
     }
 }
