@@ -127,9 +127,16 @@ pub(super) fn foreground(call: &ToolCallEnvelope, run: process::ProcessRun) -> T
     let mut prefix_bytes = 0;
     let silent = !run.supervision_failed
         && !run.output_truncated
+        && !run.excerpt_truncated
         && run.stdout.trim().is_empty()
         && run.stderr.trim().is_empty();
     let mut text = run.output_excerpt;
+    // PowerShell can emit only CRLF, and the combined excerpt may contain
+    // a synthetic stderr label. Neither should hide the process receipt.
+    // The retained streams remain byte-for-byte unchanged here.
+    if silent {
+        text.clear();
+    }
     let access_hint = if cfg!(windows)
         && !run.supervision_failed
         && !run.outcome.cancelled
@@ -195,7 +202,9 @@ pub(super) fn foreground(call: &ToolCallEnvelope, run: process::ProcessRun) -> T
         if let Some(hint) = access_hint {
             summary.push_str(hint.summary());
         }
-        if verdict == "failed" && silent {
+        if verdict == "succeeded" && silent {
+            summary.push_str(" No visible console output.");
+        } else if verdict == "failed" && silent {
             summary.push_str(
                 " No console output captured. The exit code alone does not identify the cause. \
                  Check captured variables, redirected logs and partial effects before retrying.",
@@ -514,6 +523,73 @@ mod tests {
     use super::*;
     use crate::provider::ToolCall;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn whitespace_only_console_still_reports_exit_without_hiding_real_output() {
+        let call = ToolCallEnvelope::from_provider(
+            &ToolCall {
+                id: "receipt".into(),
+                name: "exec".into(),
+                arguments: json!({"cmd":"fixture"}),
+                provider_index: 0,
+                args_repaired: false,
+                error: None,
+                provider_id: None,
+            },
+            "session",
+        );
+        let receipt = |code, stdout: &str, stderr: &str, excerpt: &str, truncated| {
+            foreground(
+                &call,
+                process::ProcessRun {
+                    outcome: process::ProcessOutcome {
+                        exit_code: Some(code),
+                        cancelled: false,
+                        timed_out: false,
+                        postcondition: process::Postcondition::Unknown,
+                        postcondition_reason: Some("No file checks requested.".into()),
+                        output_path: None,
+                        benign_exit: false,
+                        supervision_failed: false,
+                    },
+                    preflight: Default::default(),
+                    launch: Default::default(),
+                    supervision: Default::default(),
+                    timeout: Default::default(),
+                    output_excerpt: excerpt.into(),
+                    output_sha256: None,
+                    supervision_failed: false,
+                    stdout: stdout.into(),
+                    stderr: stderr.into(),
+                    output_path: PathBuf::new(),
+                    output_truncated: false,
+                    excerpt_truncated: truncated,
+                    benign_exit: false,
+                    path_evidence: Vec::new(),
+                },
+            )
+        };
+        for (out, err, text) in [
+            ("\r\n", "", "\r\n"),
+            ("", " \t", "[stderr]\n \t"),
+            ("", "", ""),
+        ] {
+            let ok = receipt(0, out, err, text, false);
+            assert_eq!(ok.status, ToolStatus::Succeeded);
+            assert_eq!(ok.meta["console_silent"], true);
+            assert!(ok.text.starts_with("[process exit code 0, succeeded]"));
+            assert!(ok.text.ends_with("No visible console output."));
+            let failed = receipt(37, out, err, text, false);
+            assert_eq!(failed.status, ToolStatus::Failed);
+            assert!(failed.text.contains("exit code 37, failed"));
+            assert!(failed.text.contains("exit code alone"));
+        }
+        let nonempty = receipt(0, "\r\n  real\n", "", "\r\n  real\n", false);
+        assert_eq!(nonempty.text, "\r\n  real\n");
+        let incomplete = receipt(0, " ", "", "[retained log]", true);
+        assert_eq!(incomplete.meta["console_silent"], false);
+        assert_eq!(incomplete.text, "[retained log]");
+    }
 
     #[test]
     fn windows_access_hints_require_a_failed_exit_and_corroborating_output() {

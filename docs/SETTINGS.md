@@ -34,6 +34,11 @@ local file tools. A read-only connection cannot run commands or edit files.
 Sharing a reference folder adds only read access. Provider connections and
 integrations have separate settings.
 
+On Windows, absolute paths in file tools such as `read` and `list_dir`
+require a verified local fixed drive. Optical drives, including mounted
+ISO images, are outside this grant. Admin uses the same file-tool limits.
+Windows commands have their own permissions.
+
 Full access does not make Kepik an administrator. For example, Windows
 requires administrator rights even to [list the boot configuration](https://learn.microsoft.com/en-us/windows-hardware/drivers/devtest/bcdedit--enum).
 When a command reports access denied, keep the results of completed checks
@@ -80,6 +85,16 @@ chat unchanged. If you launched Desktop itself as administrator, close it
 and reopen it normally to return to standard Windows permissions.
 
 ### Reading a Windows command failure
+
+When a command prints a table followed by text, Kepik finishes formatting
+the table so that the later lines remain visible. A receipt that says
+**No visible console output** still includes the exit code. This means
+the captured streams contained no visible text. Check the command's
+intended effects before deciding whether to run it again.
+
+Some programs send UTF-16LE through a PowerShell text pipeline. Kepik
+recognizes split line endings and preserves the replacement character
+`�` where the earlier conversion already lost a character.
 
 Check the reported line and exit code. An unhandled native failure can stop
 the script before later commands run. An assignment can capture diagnostics

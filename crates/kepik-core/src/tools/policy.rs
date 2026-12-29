@@ -268,6 +268,15 @@ impl PolicyEngine {
             let absolute_grant = context.active_lease.is_none()
                 && machine.is_some_and(|access| access.target(path).is_ok());
             if !is_rooted_relative_path(path) && !absolute_grant {
+                if cfg!(windows)
+                    && context.active_lease.is_none()
+                    && machine.is_some_and(|access| access.excludes_windows_drive(path))
+                {
+                    return reject(format!(
+                        "This drive is outside the session file grant. {}",
+                        super::machine::WINDOWS_ABSOLUTE_FILE_SCOPE
+                    ));
+                }
                 return reject(if mutation && context.active_lease.is_some() {
                     "territory lease requires a workspace-relative path without parent traversal"
                 } else {
@@ -1436,6 +1445,45 @@ mod tests {
             ),
             PolicyDecision::RequireApproval { .. }
         ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_machine_file_tools_explain_ungranted_drives_without_extending_access() {
+        let access = crate::tools::machine::MachineAccess {
+            roots: vec![PathBuf::from(r"C:\")],
+            denied: vec![PathBuf::from(r"C:\protected")],
+        };
+        let granted = PolicyContext {
+            workspace_write: true,
+            mutation_approval: MutationApproval::Granted,
+            ..PolicyContext::default()
+        };
+        let path = r"D:\samples\manual.txt";
+        for tool in ["read", "list_dir", "glob", "grep", "write", "edit"] {
+            let evaluate = |path: &str| {
+                PolicyEngine.evaluate_with_access(
+                    &call(tool, json!({"path": path})),
+                    granted.clone().into(),
+                    Some(&access),
+                )
+            };
+            assert_eq!(evaluate(r"C:\work\file"), PolicyDecision::Allow);
+            assert!(matches!(evaluate(path), PolicyDecision::Reject {
+                error_kind: ToolErrorKind::Permission, reason
+            } if reason.contains("local fixed drives") && reason.contains("mounted ISO")));
+            assert!(
+                matches!(evaluate(r"C:\protected\file"), PolicyDecision::Reject {
+                error_kind: ToolErrorKind::Permission, reason
+            } if !reason.contains("mounted ISO"))
+            );
+        }
+        let read = call("read", json!({"path": path}));
+        assert!(
+            matches!(PolicyEngine.evaluate(&read, granted), PolicyDecision::Reject {
+            error_kind: ToolErrorKind::Permission, reason
+        } if !reason.contains("mounted ISO"))
+        );
     }
 
     /// Installing an MCP server is a config write outside the workspace and

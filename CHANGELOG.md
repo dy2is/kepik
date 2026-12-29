@@ -2,6 +2,15 @@
 
 All notable changes to Kepik are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [Windows Preview 0.6.0.80](https://github.com/dy2is/kepik/releases/tag/preview-0.6.0.80)
+
+### Fixed
+
+- PowerShell commands that print a table and then text or another table now keep those results in the console and the model's receipt. Kepik does not repeat the command.
+- A successful command that prints only whitespace now reports exit code 0 and explains that no visible output was captured.
+- Redirected Windows output, including WSL diagnostics, handles extra line breaks in UTF-16LE text. Characters already lost during conversion remain marked as unknown.
+- Windows file tools now explain that absolute paths require a verified local fixed drive. A mounted ISO is outside that grant, including in Admin mode. The message and tool descriptions now agree with the existing access rules.
+
 ## [Windows Preview 0.6.0.79](https://github.com/dy2is/kepik/releases/tag/preview-0.6.0.79)
 
 ### Changed

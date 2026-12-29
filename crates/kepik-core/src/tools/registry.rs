@@ -527,6 +527,11 @@ pub fn builtin_descriptors_for_access(
         ));
     }
     if access != super::WorkspaceAccess::Project {
+        let absolute_scope = if cfg!(windows) {
+            super::machine::WINDOWS_ABSOLUTE_FILE_SCOPE
+        } else {
+            "Use a local absolute path outside it."
+        };
         for tool in &mut descriptors {
             match tool.name.as_str() {
                 "read" | "write" | "edit" | "list_dir" | "glob" | "grep" => {
@@ -547,7 +552,7 @@ pub fn builtin_descriptors_for_access(
                         ""
                     };
                     tool.input_schema["properties"]["path"]["description"] = json!(format!(
-                        "{location} Relative paths start in the project. Use a local absolute path outside it. Protected state, links and parent traversal are refused.{handle_note}"
+                        "{location} Relative paths start in the project. {absolute_scope} Protected state, links and parent traversal are refused.{handle_note}"
                     ));
                 }
                 "spawn" => {
@@ -987,6 +992,32 @@ mod tests {
                 .unwrap();
             assert!(path_desc.contains("kepik-scratch://"), "{path_desc}");
             assert!(path_desc.contains("kepik-output://"), "{path_desc}");
+        }
+    }
+
+    #[test]
+    fn only_windows_machine_file_tools_advertise_the_fixed_drive_limit() {
+        use crate::tools::WorkspaceAccess;
+        for access in [
+            WorkspaceAccess::Project,
+            WorkspaceAccess::MachineFiles,
+            WorkspaceAccess::MachineCommands,
+        ] {
+            let tools = builtin_descriptors_for_access(
+                EffectsScope::WriteEditExec,
+                ToolGates::default(),
+                crate::tools::sandbox::NetworkMode::Isolated,
+                access,
+            );
+            for name in ["read", "write", "edit", "list_dir", "glob", "grep"] {
+                let tool = tools.iter().find(|t| t.name == name).unwrap();
+                let path = tool.input_schema["properties"]["path"]["description"]
+                    .as_str()
+                    .unwrap();
+                let fixed = cfg!(windows) && access != WorkspaceAccess::Project;
+                assert_eq!(path.contains("local fixed drives"), fixed, "{name}: {path}");
+                assert_eq!(path.contains("mounted ISO"), fixed, "{name}: {path}");
+            }
         }
     }
 

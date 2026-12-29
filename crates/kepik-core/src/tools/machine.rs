@@ -52,6 +52,9 @@ pub(super) struct MachineAccess {
 
 pub(super) const LEGACY_DIR: &str = ".kern";
 
+pub(super) const WINDOWS_ABSOLUTE_FILE_SCOPE: &str =
+    "Windows file tools accept absolute paths only on verified local fixed drives. Optical drives, including mounted ISO images, are excluded.";
+
 impl MachineAccess {
     pub fn new(state: &Path) -> io::Result<Self> {
         let state = state.canonicalize()?;
@@ -132,6 +135,22 @@ impl MachineAccess {
                 [LEGACY_DIR, ".kepik", ".codex", ".agents"]
                     .iter()
                     .any(|name| part.as_os_str().eq_ignore_ascii_case(name))
+            })
+    }
+
+    /// Explain an already refused drive-letter path using only the captured
+    /// grant. Never probe a caller-selected drive or infer its current type.
+    pub(super) fn excludes_windows_drive(&self, path: &str) -> bool {
+        let [letter, b':', b'\\' | b'/', ..] = path.as_bytes() else {
+            return false;
+        };
+        letter.is_ascii_alphabetic()
+            && !path.chars().any(char::is_control)
+            && !self.roots.iter().any(|root| {
+                super::fs::windows_containment::is_contained_in_windows_root(
+                    &root.to_string_lossy(),
+                    &path[..3],
+                )
             })
     }
 
@@ -266,4 +285,27 @@ fn local_roots() -> io::Result<Vec<PathBuf>> {
 #[cfg(not(windows))]
 fn local_roots() -> io::Result<Vec<PathBuf>> {
     Ok(vec![PathBuf::from("/")])
+}
+
+#[test]
+fn excluded_windows_drive_diagnostic_uses_the_captured_roots_only() {
+    let access = MachineAccess {
+        roots: vec![PathBuf::from(r"C:\")],
+        denied: vec![PathBuf::from(r"C:\protected")],
+    };
+    for path in [r"D:\samples\manual.txt", "d:/", "Z:/folder"] {
+        assert!(access.excludes_windows_drive(path), "{path}");
+    }
+    for path in [
+        r"C:\protected",
+        "c:/folder",
+        r"C:\folder\..\file",
+        r"\\server\share",
+        r"\\?\D:\folder",
+        "D:relative",
+        "D:/bad\0path",
+        "relative",
+    ] {
+        assert!(!access.excludes_windows_drive(path), "{path}");
+    }
 }

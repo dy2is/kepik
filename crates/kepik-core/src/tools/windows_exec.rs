@@ -700,6 +700,78 @@ fn trusted_powershell_explains_hidden_output_without_disclosing_it() {
 }
 
 #[test]
+fn trusted_powershell_flushes_object_output_and_keeps_each_projection() {
+    for shell in trusted_test_shells() {
+        let single = run_trusted_fixture(&shell, "[pscustomobject]@{Name='single-object'}");
+        assert!(single.status.success(), "{shell:?} {single:?}");
+        assert!(
+            String::from_utf8_lossy(&single.stdout).contains("single-object"),
+            "{shell:?} {single:?}"
+        );
+        let result = run_trusted_fixture(
+            &shell,
+            r#"
+            $row = [pscustomobject]@{Name="first-value"; FullName="second-value"}
+            Write-Output ([pscustomobject]@{Label="intro-value"})
+            "heading-zero"
+            $row | Select-Object -First 1 Name
+            "heading-one"
+            $row | Select-Object -First 1 FullName
+            "heading-two"
+            "match-value" | Select-String "match" | Select-Object -First 1
+            "#,
+        );
+        assert!(result.status.success(), "{shell:?} {result:?}");
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        let mut remaining = stdout.as_ref();
+        for marker in [
+            "intro-value",
+            "heading-zero",
+            "first-value",
+            "heading-one",
+            "second-value",
+            "heading-two",
+            "match-value",
+        ] {
+            assert_eq!(stdout.matches(marker).count(), 1, "{shell:?} {result:?}");
+            remaining = remaining
+                .split_once(marker)
+                .unwrap_or_else(|| panic!("out of order: {shell:?} {result:?}"))
+                .1;
+        }
+    }
+}
+
+#[test]
+fn trusted_powershell_flushes_before_failure_without_exposing_captures() {
+    for shell in trusted_test_shells() {
+        let result = run_trusted_fixture(
+            &shell,
+            r#"
+            $rows = & { [pscustomobject]@{Name="hidden"}; 42 }
+            if ($rows.Count -ne 2 -or $rows[0].Name -ne "hidden") { exit 71 }
+            $counter = 970011
+            $counter++; ++$counter; --$counter; $counter--
+            if ($counter -ne 970011) { exit 72 }
+            $rows | Select-Object Name > $null
+            Get-Location
+            [pscustomobject]@{Name="visible"}
+            cmd.exe /d /c "<nul set /p =no-newline& exit /b 0"
+            "tail"
+            & { cmd.exe /d /c exit 31; "unexpected" }
+            "unexpected"
+            "#,
+        );
+        assert_eq!(result.status.code(), Some(31), "{shell:?} {result:?}");
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(stdout.contains("visible"), "{shell:?} {result:?}");
+        assert!(stdout.contains("no-newlinetail"), "{shell:?} {result:?}");
+        assert!(!stdout.contains("97001"), "{shell:?} {result:?}");
+        assert!(!stdout.contains("hidden") && !stdout.contains("unexpected"));
+    }
+}
+
+#[test]
 fn trusted_powershell_wrapper_preserves_exit_codes_and_ignores_exit_zero_native_stderr() {
     for shell in trusted_test_shells() {
         for (src, code) in [

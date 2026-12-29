@@ -1463,8 +1463,22 @@ fn console_text(mut bytes: &[u8], windows: bool) -> String {
         let (record, rest) = bytes.split_at(end);
         bytes = rest;
         if wide {
-            if let Some(line) = utf16le_line(record, after_wide) {
+            let redirected = record.strip_suffix(b"\r\n\0\r\n\0");
+            let line = match redirected {
+                Some(body) => redirected_utf16le_line(body, after_wide),
+                None => utf16le_line(record, after_wide && record.ends_with(b"\n\0")),
+            };
+            if let Some(line) = line {
                 text.push_str(&line);
+                if redirected.is_some() {
+                    // A native CR CR LF, for example, leaves a third separator.
+                    // Keep the emitted line count and realign the following text.
+                    text.push_str("\r\n\r\n");
+                    while let Some(tail) = bytes.strip_prefix(b"\r\n\0") {
+                        text.push_str("\r\n");
+                        bytes = tail;
+                    }
+                }
                 after_wide = true;
                 continue;
             }
@@ -1475,7 +1489,30 @@ fn console_text(mut bytes: &[u8], windows: bool) -> String {
     text
 }
 
-fn utf16le_line(bytes: &[u8], after_wide_line: bool) -> Option<String> {
+/// When PowerShell reads UTF-16LE as UTF-8 before redirecting it, each
+/// native CR and LF becomes a separate CRLF followed by the original NUL.
+/// Require both separators and valid UTF-8 before interpreting any U+FFFD.
+fn redirected_utf16le_line(body: &[u8], after_wide_line: bool) -> Option<String> {
+    let mut fragments = std::str::from_utf8(body).ok()?.split('\u{fffd}');
+    let first = fragments.next()?.as_bytes();
+    if first.len() == body.len() {
+        return utf16le_line(body, after_wide_line);
+    }
+    let mut wide = Vec::with_capacity(body.len());
+    wide.extend_from_slice(first);
+    for fragment in fragments {
+        // Only a replacement at a code unit boundary followed by NUL
+        // identifies a lost low byte. Preserve U+FFFD for that unit.
+        if !wide.len().is_multiple_of(2) {
+            return None;
+        }
+        wide.extend_from_slice(&0xfffdu16.to_le_bytes());
+        wide.extend_from_slice(fragment.strip_prefix('\0')?.as_bytes());
+    }
+    utf16le_line(&wide, after_wide_line)
+}
+
+fn utf16le_line(bytes: &[u8], allow_short: bool) -> Option<String> {
     let bom = bytes.strip_prefix(&[0xff, 0xfe]);
     let (pairs, trailing) = bom.unwrap_or(bytes).as_chunks::<2>();
     if pairs.is_empty() || !trailing.is_empty() {
@@ -1485,9 +1522,7 @@ fn utf16le_line(bytes: &[u8], after_wide_line: bool) -> Option<String> {
     // short continuation lines only with a UTF-16 newline and aligned NULs.
     if bom.is_none() {
         let zeros = pairs.iter().filter(|pair| pair[1] == 0).count();
-        if zeros * 4 < pairs.len() * 3
-            || (pairs.len() < 8 && !(after_wide_line && bytes.ends_with(b"\n\0")))
-        {
+        if zeros * 4 < pairs.len() * 3 || (pairs.len() < 8 && !allow_short) {
             return None;
         }
     }
@@ -1815,6 +1850,40 @@ mod tests {
         assert!(served.contains("n'est pas installé") && served.contains(stop));
         assert_eq!(console_text(&bytes, false), String::from_utf8_lossy(&bytes));
         assert_eq!(console_text(&wide("\u{feff}確定🔎"), true), "確定🔎");
+    }
+
+    #[test]
+    fn windows_console_handles_powershell_redirected_wide_lines_without_guessing_accents() {
+        let before = "Début\r\n";
+        let after = "Stopped after native failure on line 4 (exit 1).\r\n";
+        for breaks in ["\r\n", "\r\r\n"] {
+            // A UTF-8 reader has already lost the original accented bytes.
+            // PowerShell then emits a CRLF for each apparent line ending.
+            let native = wide(&format!(
+                "Système non installé.{breaks}Pour plus d’informations [secret]fixture[/secret]{breaks}Fin{breaks}"
+            ));
+            let redirected = String::from_utf8_lossy(&native).replace(['\r', '\n'], "\r\n");
+            let capture = format!("{before}{redirected}\r\n{after}");
+            let decoded = console_text(capture.as_bytes(), true);
+            let separators = "\r\n".repeat(breaks.len());
+            assert_eq!(
+                decoded,
+                format!("{before}Syst�me non install�.{separators}Pour plus d’informations [secret]fixture[/secret]{separators}Fin{separators}\r\n{after}")
+            );
+            let (served, _) = super::super::redact::redact_tool_text(&decoded);
+            assert!(!served.contains("fixture"));
+            assert_eq!(console_text(capture.as_bytes(), false), capture);
+        }
+        // The same four bytes can be literal UTF-16 code units. A genuine
+        // wide newline must never trigger the redirected-stream correction.
+        let literal = "Native wide output \u{bfef}\u{bd}\r\n";
+        assert_eq!(console_text(&wide(literal), true), literal);
+        for ambiguous in ["x�\0y".as_bytes(), "�x".as_bytes(), b"\xe9\0"] {
+            let mut bytes = wide("Uncertain alignment ");
+            bytes.extend_from_slice(ambiguous);
+            bytes.extend_from_slice(b"\r\n\0\r\n\0");
+            assert_eq!(console_text(&bytes, true), String::from_utf8_lossy(&bytes));
+        }
     }
 
     #[test]

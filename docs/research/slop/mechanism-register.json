@@ -46,9 +46,10 @@
     {
       "id": "tools.workspace_access",
       "owner": "kepik-core + kepik-daemon + kepik-desktop + kepik-cli",
-      "contract": "File access, Windows command reach and networking are separate operator decisions. Keep project identity, relative paths and evidence anchored to the launch directory. Enforce exclusions on discovery, direct tools and bounded sibling suggestions. Advertise the actual shell, isolated profile and grants independently. Never grant a machine command based on a model argument. Retire a paired daemon only while idle. Confirm the new scope before attaching. Children inherit the authorized file scope. Read-only delegates have no mutation tools. Neither mode inherits a shell. Initialize the tool profile inside isolation and keep machine configuration private to each command. Align native streams without importing host profiles.",
+      "contract": "File access, Windows command reach and networking are separate operator decisions. Keep project identity, relative paths and evidence anchored to the launch directory. Describe the Windows fixed-drive limit and explain missing drive grants from the captured roots without querying a target volume. Enforce exclusions on discovery, direct tools and bounded sibling suggestions. Advertise the actual shell, isolated profile and grants independently. Never grant a machine command based on a model argument. Retire a paired daemon only while idle. Confirm the new scope before attaching. Children inherit the authorized file scope. Read-only delegates have no mutation tools. Neither mode inherits a shell. Initialize the tool profile inside isolation and keep machine configuration private to each command. Align native streams without importing host profiles.",
       "paths": [
         "crates/kepik-core/src/tools/machine.rs",
+        "crates/kepik-core/src/tools/policy.rs",
         "crates/kepik-core/src/tools/fs.rs",
         "crates/kepik-core/src/tools/registry.rs",
         "crates/kepik-core/src/tools/runtime.rs",
@@ -72,6 +73,9 @@
         "bridge::tests::folderless::managed_project_honors_an_explicit_network_choice_only",
         "config::effects_config_tests::paired_bindings_reject_mismatched_and_private_directories",
         "tools::fs::tests::missing_file_suggestions_preserve_absolute_labels_and_machine_exclusions",
+        "tools::machine::excluded_windows_drive_diagnostic_uses_the_captured_roots_only",
+        "tools::registry::tests::only_windows_machine_file_tools_advertise_the_fixed_drive_limit",
+        "tools::policy::tests::windows_machine_file_tools_explain_ungranted_drives_without_extending_access",
         "tools::registry::tests::exec_contract_tracks_command_authority_independently_of_files_and_network",
         "machine_files_filter_protected_state_from_direct_and_recursive_access",
         "machine_commands_start_in_the_project_and_keep_state_private",
@@ -83,7 +87,7 @@
         "windows_exec::project_tools_share_home_but_not_scratch_or_host_paths",
         "project_exec::project_tool_home_survives_reopen_but_temp_does_not"
       ],
-      "negative_control": "Restore the managed-folder network override, accept mismatched daemon reports, skip a project binding check, reveal a protected path, omit the machine state link check or withhold the eligible local directories. The matching fixture must fail. Remove ProgramData or the UTF-8 pipe variable in a fresh sandbox. Replace AppData with a junction to a writable sibling.",
+      "negative_control": "Treat a mounted ISO as a fixed drive or mislabel a protected path as an excluded drive. Restore the managed-folder network override, accept mismatched daemon reports, skip a project binding check, reveal a protected path, omit the machine state link check or withhold the eligible local directories. The matching fixture must fail. Remove ProgramData or the UTF-8 pipe variable in a fresh sandbox. Replace AppData with a junction to a writable sibling.",
       "cost": "M",
       "removal_condition": "Retire only when a platform grant implementation provides the same explicit consent, command environment, protected file isolation, durable receipts and reconnect verification."
     },
@@ -414,7 +418,7 @@
     {
       "id": "core.exec_results",
       "owner": "kepik-core + kepik-types + kepik-desktop",
-      "contract": "Separate launch, exit, supervision loss, file observations and output retention in the live transcript, the next request and history. Identify invalid declared outputs before launch. Use receipt evidence for bounded recovery advice. Preserve shell error locations without embedding user code in the runner. Stop sequential project and trusted-host commands on unhandled errors before a later success can replace the failing exit code. Offer only foreground commands and bounded, redacted log windows from a matching visible session receipt. Reuse read for pagination without another tool schema. Use the same bounded timeout at validation, supervision and receipt creation. Report Windows access failures as advice without granting permissions. Decode recognizable UTF-16LE console lines before redaction. Separate a native stderr diagnostic from process status. Explain hidden output without printing captured data. Drain direct tar listings piped to Select-Object -First to preserve the producer's true exit. Attribute a source line only when it matches the submitted script.",
+      "contract": "Separate launch, exit, supervision loss, file observations and output retention in the live transcript, the next request and history. Identify invalid declared outputs before launch. Use receipt evidence for bounded recovery advice. Preserve shell error locations without embedding user code in the runner. Stop sequential project and trusted-host commands on unhandled errors before a later success can replace the failing exit code. Offer only foreground commands and bounded, redacted log windows from a matching visible session receipt. Reuse read for pagination without another tool schema. Use the same bounded timeout at validation, supervision and receipt creation. Report Windows access failures as advice without granting permissions. Finish PowerShell tables before a new top-level projection. Report the process status for whitespace-only output. Decode recognizable UTF-16LE console lines before redaction, preserving replacement characters when a redirect lost data. Separate a native stderr diagnostic from process status. Explain hidden output without printing captured data. Drain direct tar listings piped to Select-Object -First to preserve the producer's true exit. Attribute a source line only when it matches the submitted script.",
       "paths": [
         "crates/kepik-types/src/command.rs",
         "crates/kepik-core/src/engine.rs",
@@ -439,10 +443,14 @@
         "tools::windows_exec::trusted_powershell_stops_unhandled_failures_before_follow_up_commands",
         "tools::windows_exec::trusted_powershell_keeps_host_profile_optional_queries_and_explicit_handlers",
         "tools::windows_exec::trusted_powershell_defaults_wsl_to_utf8_and_preserves_explicit_settings",
+        "tools::windows_exec::trusted_powershell_flushes_object_output_and_keeps_each_projection",
+        "tools::windows_exec::trusted_powershell_flushes_before_failure_without_exposing_captures",
         "tools::windows_exec::trusted_powershell_drains_tar_listings_and_preserves_late_failures",
         "tools::windows_exec::trusted_powershell_preserves_select_short_circuit_and_real_negative_exit",
         "tools::windows_exec::trusted_powershell_explains_hidden_output_without_disclosing_it",
         "tools::process::tests::windows_console_decodes_mixed_native_and_shell_lines_before_redaction",
+        "tools::process::tests::windows_console_handles_powershell_redirected_wide_lines_without_guessing_accents",
+        "tools::runtime::command::tests::whitespace_only_console_still_reports_exit_without_hiding_real_output",
         "tools::process::tests::windows_console_preserves_utf8_and_ambiguous_binary_data",
         "tools::process::tests::invalid_citation_identifies_the_entry_without_granting_access",
         "tools::registry::tests::exec_contract_tracks_command_authority_independently_of_files_and_network",
@@ -458,7 +466,7 @@
         "windows_exec::redirected_native_stderr_preserves_the_exit_and_powershell_policy",
         "engine::tests::provider_presented_exec_descriptor_reflects_full_network_mode"
       ],
-      "negative_control": "A later successful command must not run after an unhandled failure. Preserve explicit exit handlers, stderr-only warnings, literal separators and true negative exits. Remove the scoped native preference or stop checking directly invoked blocks. Restore a module-relative line as a caller location. Remove the tar drain to lose a late archive error, or apply it to a shadowing function and observe unwanted processing. Reject leaked assignment text, misidentified binary data and access hints inferred from a missing archive entry. Also project_exec::log_windows_require_current_receipt_and_matching_bytes and engine::tests::uncertain_exec_needs_a_real_failure_to_abort_siblings.",
+      "negative_control": "Suppress a second table, drop the receipt for a CRLF-only success or ignore a redirected UTF-16 line boundary. A later successful command must not run after an unhandled failure. Preserve explicit exit handlers, stderr-only warnings, literal separators and true negative exits. Remove the scoped native preference or stop checking directly invoked blocks. Restore a module-relative line as a caller location. Remove the tar drain to lose a late archive error, or apply it to a shadowing function and observe unwanted processing. Reject leaked assignment text, misidentified binary data and access hints inferred from a missing archive entry. Also project_exec::log_windows_require_current_receipt_and_matching_bytes and engine::tests::uncertain_exec_needs_a_real_failure_to_abort_siblings.",
       "cost": "M",
       "removal_condition": "Remove when a shared process receipt supplies the same lifecycle distinctions, scoped output windows, and compact history with equivalent negative controls."
     },

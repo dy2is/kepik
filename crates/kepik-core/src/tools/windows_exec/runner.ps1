@@ -176,6 +176,23 @@ $private:program = & {
                     $failed = '(!$? -or ' + $native + ')'
                 }
             }
+            # A table can keep its first set of columns for the whole script,
+            # hiding a later projection. Finish common top-level object views
+            # before the next statement. Leave captures, nested pipelines,
+            # redirects and native byte streams to their original consumers.
+            if ($next -and $block.Parent -eq $ast -and
+                $step -is [System.Management.Automation.Language.PipelineAst] -and !$step.Background) {
+                $tail = $step.PipelineElements[-1]
+                if ($tail -is [System.Management.Automation.Language.CommandExpressionAst]) {
+                    # Piping a standalone ++ or -- would print a normally silent value.
+                    $view = $tail.Expression -isnot [System.Management.Automation.Language.UnaryExpressionAst]
+                } else {
+                    $view = $tail.GetCommandName() -match '^(Microsoft\.PowerShell\.\w+\\)?(Get-\w+|Select-Object|Select-String|Format-\w+|Write-Output|echo|write|select|pwd|gl|ls|dir|gci)$'
+                }
+                if ($view -and !$tail.Redirections.Count -and !$tail.Extent.Text.Contains('--%')) {
+                    $edits[$step.Extent.EndOffset] += ' | Microsoft.PowerShell.Core\Out-Default'
+                }
+            }
             if ($guard) {
                 $end = $step.Extent.EndOffset
                 $edits[$end] += ';if (' + $failed + ' -and $LASTEXITCODE) { [Console]::Error.WriteLine("Stopped after native failure on line ' + $step.Extent.StartLineNumber + ' (exit $LASTEXITCODE).' + $hint + '"); exit $LASTEXITCODE }'
@@ -199,7 +216,9 @@ try {
             if ($info.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'A tool profile directory is a reparse point' }
         }
     }
-    & $private:program
+    # Complete formatting here. The host's implicit formatter may still be
+    # buffering the first table when the explicit native exit below runs.
+    & $private:program | Microsoft.PowerShell.Core\Out-Default
 } catch {
     # Never format the full ErrorRecord or its source excerpt. The exception
     # message is ordinary untrusted stderr and goes through the normal redactor.
