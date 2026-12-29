@@ -1130,16 +1130,63 @@ impl From<std::io::Error> for AssemblyError {
     }
 }
 
+/// The daemon resolves a limit for the active model and route. An explicit
+/// operator override takes precedence, and a fallback is never a model claim.
+#[derive(Debug, Clone, Copy)]
+enum ContextWindow {
+    Environment(u64),
+    Model(u64),
+    Fallback,
+}
+
+impl ContextWindow {
+    fn tokens(self) -> u64 {
+        match self {
+            Self::Environment(n) | Self::Model(n) => n,
+            Self::Fallback => 32_768,
+        }
+    }
+
+    fn source(self) -> &'static str {
+        match self {
+            Self::Environment(_) => "environment",
+            Self::Model(_) => "model",
+            Self::Fallback => "fallback",
+        }
+    }
+}
+
 /// The result of one spine assembly pass over the durable journal view.
 /// Fully owned (no borrows): the engine holds it across `.await` points.
 #[derive(Debug, Clone)]
 pub struct PreparedContext {
+    window: ContextWindow,
     /// The mapped provider-neutral request (genuine system hoisted, IR roles).
     pub projection: ProjectedRequest,
     /// The assembly report the projection was mapped from (seat breakpoints).
     pub stats: ContextStats,
     #[cfg(test)]
     rehearsed_episode_sha256: Option<String>,
+}
+
+impl PreparedContext {
+    /// Journal only the pressure counters and fixed decision labels. The
+    /// full report can include episode text, scratch references and call IDs.
+    pub(super) fn budget_metrics(&self) -> Value {
+        let p = &self.stats.pressure;
+        serde_json::json!({
+            "window": self.window.tokens(),
+            "window_source": self.window.source(),
+            "available": p.available,
+            "effective_available": p.effective_available,
+            "before_tokens": p.before_tokens,
+            "rungs": p.rungs,
+            "micro_cleared": p.micro_compact.cleared,
+            "economic_cleared": p.micro_compact.economic_cleared,
+            "economic_target": p.economic_target,
+            "economic_decision": p.economic_decision,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1314,12 +1361,8 @@ struct PipelineState {
     #[allow(dead_code)]
     journal_path: String,
     sid: String,
-    /// Resolved context window (KEPIK_CONTEXT_WINDOW, min 2048, default 32768
-    /// — the Python resolution order `env > profile > 32768`, clamped).
-    window: u64,
-    /// True when `window` came from an explicit `KEPIK_CONTEXT_WINDOW`;
-    /// the daemon catalog window must never override the operator's env.
-    window_from_env: bool,
+    /// Active window and origin, frozen together for each prepared request.
+    window: ContextWindow,
     /// Economic working-input target resolved at open (like `window`):
     /// `None` disables the economic policy. Tests inject it through
     /// [`ContextPipeline::set_target_input_tokens`] instead of the env.
@@ -1350,7 +1393,8 @@ struct PipelineState {
 impl PipelineState {
     fn recompute_default_target(&mut self) {
         if !self.target_from_env && self.target_input_tokens.is_some() {
-            let mut target = default_target_for_window(self.window.min(usize::MAX as u64) as usize);
+            let mut target =
+                default_target_for_window(self.window.tokens().min(usize::MAX as u64) as usize);
             if self.local_endpoint {
                 target = target.min(DEFAULT_TARGET_INPUT_TOKENS);
             }
@@ -1444,14 +1488,14 @@ impl ContextPipeline {
             .ok()
             .and_then(|raw| raw.trim().parse::<u64>().ok())
             .map(|value| value.max(2048));
-        let window_from_env = env_window.is_some();
-        let window = env_window.unwrap_or(32768);
+        let window = env_window.map_or(ContextWindow::Fallback, ContextWindow::Environment);
         let (mut target_input_tokens, target_from_env) = resolve_target_input_tokens_with_origin(
             std::env::var("KEPIK_CONTEXT_TARGET_INPUT_TOKENS").ok(),
         );
         if !target_from_env && target_input_tokens.is_some() {
-            target_input_tokens =
-                Some(default_target_for_window(window.min(usize::MAX as u64) as usize) as u64);
+            target_input_tokens = Some(default_target_for_window(
+                window.tokens().min(usize::MAX as u64) as usize,
+            ) as u64);
         }
         Ok(Self {
             state: std::sync::Mutex::new(PipelineState {
@@ -1462,7 +1506,6 @@ impl ContextPipeline {
                 journal_path: String::new(),
                 sid: session_id.to_owned(),
                 window,
-                window_from_env,
                 target_input_tokens,
                 target_from_env,
                 local_endpoint: false,
@@ -1592,7 +1635,7 @@ impl ContextPipeline {
         };
         let chars_per_token = crate::context_budget::resolve_chars_per_token(None);
         let profile = ModelProfile {
-            window: guard.window,
+            window: guard.window.tokens(),
             default_max_output: crate::context_budget::default_max_output(8192, max_output_tokens),
             chars_per_token: Some(chars_per_token),
             model: intern_model_name(route.model),
@@ -1646,6 +1689,7 @@ impl ContextPipeline {
         }
         let projection = map_projection(&view.messages(), &stats)?;
         Ok(PreparedContext {
+            window: guard.window,
             projection,
             stats,
             #[cfg(test)]
@@ -1667,10 +1711,6 @@ impl ContextPipeline {
         }
     }
 
-    /// Feed the daemon-catalog context window into spine budgeting. The
-    /// catalog value (resolved by the daemon for the exact endpoint/model/
-    /// route) wins over the 32768 fallback; an explicit
-    /// `KEPIK_CONTEXT_WINDOW` env value always wins over the catalog.
     /// Inject the economic target (tests drive both arms through the
     /// real pipeline without mutating process environment mid-run).
     #[cfg(test)]
@@ -1686,18 +1726,20 @@ impl ContextPipeline {
     #[cfg(test)]
     pub(crate) fn set_window_override(&self, window: u64) {
         if let Ok(mut guard) = self.state.lock() {
-            guard.window = window;
-            guard.window_from_env = false;
+            guard.window = ContextWindow::Model(window);
         }
     }
 
+    /// Zero means unknown for this route, even after a known model. Preserve
+    /// an operator override independently of what the daemon resolves.
     pub(crate) fn set_catalog_window(&self, window: u64) {
-        if window == 0 {
-            return;
-        }
         if let Ok(mut guard) = self.state.lock() {
-            if !guard.window_from_env {
-                guard.window = window.max(2048);
+            if !matches!(guard.window, ContextWindow::Environment(_)) {
+                guard.window = if window == 0 {
+                    ContextWindow::Fallback
+                } else {
+                    ContextWindow::Model(window.max(2048))
+                };
             }
             guard.recompute_default_target();
         }
@@ -1747,7 +1789,7 @@ impl ContextPipeline {
     pub(super) fn configure_episode_rehearsal(&self, window: u64, write: bool) {
         let mut state = self.state.lock().unwrap();
         assert!(state.staged.is_none(), "rehearsal must not stage memory");
-        state.window = window;
+        state.window = ContextWindow::Model(window);
         state.rehearse_episode_write = write;
     }
 }
@@ -1832,6 +1874,12 @@ impl ScratchWriter for JournalScratch<'_> {
         let name = path.file_name()?.to_str()?;
         Some(format!("kepik-scratch://{name}"))
     }
+    fn verified_source(&self, handle: &str) -> bool {
+        self.journal.is_some_and(|journal| {
+            crate::tools::runtime::verified_scratch_source(&journal.scratch_dir(), handle)
+        })
+    }
+
     fn stored_bytes(&self, token: &str) -> Option<u64> {
         let journal = self.journal?;
         let name = token.strip_prefix("kepik-scratch://").unwrap_or(token);
@@ -2495,6 +2543,8 @@ mod scratch_writer_tests {
         let name = token.strip_prefix("kepik-scratch://").unwrap();
         let bytes = std::fs::read(journal.scratch_dir().join(name)).unwrap();
         assert_eq!(bytes, body.as_bytes());
+        assert!(writer.verified_source(name));
+        assert!(!writer.verified_source(&format!("../{name}")));
         // Content-addressed: identical content returns the identical token.
         assert_eq!(writer.offload("t7", body).as_deref(), Some(token.as_str()));
         // Same-length tampering is caught by read-back verification: the
@@ -2505,6 +2555,7 @@ mod scratch_writer_tests {
         )
         .unwrap();
         assert_eq!(writer.offload("t7", body), None);
+        assert!(!writer.verified_source(name));
         // Traversal tokens never resolve.
         assert_eq!(writer.stored_bytes("kepik-scratch://../events.jsonl"), None);
         // No journal handle: fail-open, nothing offloaded.
@@ -2618,6 +2669,73 @@ mod scratch_writer_tests {
     }
 
     #[test]
+    fn context_budget_distinguishes_environment_model_and_fallback_per_assembly() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let spine = ContextPipeline::open(
+            ContextSpineConfig { enabled: true },
+            home.path(),
+            workspace.path(),
+            "s-budget",
+        )
+        .unwrap();
+        let assemble = |model: &str| {
+            spine
+                .assemble(
+                    ContextJournalSnapshot::without_episodes(
+                        vec![serde_json::json!({"n":0,"kind":"user","text":"private prompt"})],
+                        "/tmp/journal/events.jsonl",
+                    ),
+                    "turn",
+                    &[],
+                    "private system",
+                    None,
+                    None,
+                    RouteIdentity {
+                        model,
+                        protocol: None,
+                        route: Some("private route"),
+                    },
+                )
+                .unwrap()
+        };
+        // Avoid process-wide environment changes in parallel tests.
+        {
+            let mut state = spine.state.lock().unwrap();
+            state.window = ContextWindow::Fallback;
+            state.target_input_tokens = Some(DEFAULT_TARGET_INPUT_TOKENS as u64);
+            state.target_from_env = false;
+        }
+        spine.set_catalog_window(1_000_000);
+        let wide = assemble("wide");
+        spine.set_catalog_window(0);
+        let next = assemble("unknown");
+        // The boundary must freeze both metrics together before a retry.
+        assert_eq!(wide.budget_metrics()["window"], 1_000_000);
+        assert_eq!(wide.budget_metrics()["window_source"], "model");
+        assert_eq!(wide.budget_metrics()["economic_target"], 262_144);
+        let budget = next.budget_metrics();
+        assert_eq!(budget["window_source"], "fallback");
+        assert_eq!(budget["window"], 32_768);
+        assert_eq!(budget["available"], 23_552);
+        assert_eq!(
+            budget["effective_available"],
+            next.stats.pressure.effective_available
+        );
+        assert_eq!(budget["economic_target"], 65_536);
+        assert_eq!(budget["before_tokens"], next.stats.pressure.before_tokens);
+        assert!(!budget.to_string().contains("private"));
+
+        spine.state.lock().unwrap().window = ContextWindow::Environment(32_768);
+        for catalog in [1_000_000, 0] {
+            spine.set_catalog_window(catalog);
+            let budget = assemble("pinned").budget_metrics();
+            assert_eq!(budget["window_source"], "environment");
+            assert_eq!(budget["window"], 32_768);
+        }
+    }
+
+    #[test]
     fn default_target_scales_with_large_catalog_window_unless_env_pinned() {
         assert_eq!(default_target_for_window(32_768), 65_536);
         assert_eq!(default_target_for_window(131_072), 65_536);
@@ -2666,8 +2784,7 @@ mod scratch_writer_tests {
         // the caller shell exports KEPIK_CONTEXT_* variables.
         {
             let mut guard = spine.state.lock().unwrap();
-            guard.window = 32_768;
-            guard.window_from_env = false;
+            guard.window = ContextWindow::Fallback;
             guard.target_input_tokens = Some(DEFAULT_TARGET_INPUT_TOKENS as u64);
             guard.target_from_env = false;
             guard.local_endpoint = false;

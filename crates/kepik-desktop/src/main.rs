@@ -31,6 +31,7 @@ mod report;
 mod review;
 mod scope;
 mod spaces;
+mod standard_settings;
 mod system_theme;
 mod updates;
 #[cfg(windows)]
@@ -232,6 +233,8 @@ enum Entry {
 
 struct Desktop {
     elevation: elevation::State,
+    ctx: Context,
+    standard_settings: standard_settings::Worker,
     updates: updates::Updates,
     project: Option<PathBuf>,
     scope: scope::Transition,
@@ -347,8 +350,7 @@ impl Desktop {
     }
 
     fn can_change_access(&self) -> bool {
-        !self.elevation.paired()
-            && !self.locked()
+        !self.locked()
             && self.can_carry_draft()
             && (self.offline || (self.online && self.accounts.request.is_none()))
     }
@@ -357,6 +359,7 @@ impl Desktop {
     /// request IDs immediately, keeping the visible conversation and editor.
     fn restart_bridge(&mut self, ctx: &Context) {
         self.elevation.detach();
+        self.standard_settings.retire();
         self.bridge
             .relaunch(self.project.clone(), ctx.clone(), self.launch_prefs());
         self.reset_connection();
@@ -397,6 +400,8 @@ impl Desktop {
         theme.apply(ctx);
         Self {
             elevation: Default::default(),
+            ctx: ctx.clone(),
+            standard_settings: Default::default(),
             updates: updates::Updates::for_installation(),
             project: project.into(),
             scope: Default::default(),
@@ -475,7 +480,13 @@ impl Desktop {
             .unwrap_or(tr("No folder attached"))
     }
     fn request(&mut self, method: &str, params: Value) -> Option<u64> {
-        match self.bridge.request(method, params) {
+        let result = if self.elevation.paired() && self.standard_settings.handles(method, &params) {
+            self.standard_settings
+                .request(&self.ctx, &self.bridge, method, params)
+        } else {
+            self.bridge.request(method, params)
+        };
+        match result {
             Ok(id) => Some(id),
             Err(e) => {
                 self.error = e;
@@ -622,6 +633,8 @@ impl Desktop {
                     text,
                 });
             }
+        } else if self.elevation.paired() {
+            self.branch_from_admin(&self.ctx.clone(), action.turn);
         } else {
             self.opening = self.request(
                 "fork_at_turn",
@@ -1244,6 +1257,7 @@ impl Desktop {
         }
     }
     fn receive(&mut self, ctx: &Context) {
+        self.receive_standard_settings();
         for _ in 0..256 {
             let Some(notice) = self.bridge.poll() else {
                 return;
@@ -1306,7 +1320,6 @@ impl Desktop {
                         self.clear_permission_failure();
                     }
                     let busy = self.conversation.busy();
-                    self.elevation.observe(&value, &self.session, busy);
                     self.conversation.frame(&value);
                     if value["event"] == "turn_start"
                         && !self.session.is_empty()
@@ -1339,6 +1352,7 @@ impl Desktop {
                 }
                 Notice::Offline(reason) => {
                     self.elevation.detach();
+                    self.standard_settings.retire();
                     self.threads = Default::default();
                     self.review = None;
                     self.conversation.offline();

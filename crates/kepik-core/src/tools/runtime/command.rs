@@ -114,6 +114,62 @@ fn windows_access_hint(
     Some(WindowsAccessHint::AccessDenied)
 }
 
+/// Match a simple literal invocation. In a script require an immediate
+/// native status report corroborated by the output and the process exit.
+/// This is only a hint, never a reason to clear a failing shell status.
+fn windows_robocopy_hint(
+    status: ToolStatus,
+    exit: Option<i32>,
+    command: &str,
+    output: &str,
+) -> Option<&'static str> {
+    if status != ToolStatus::Failed {
+        return None;
+    }
+    let code = exit?;
+    let hint = kepik_types::command::robocopy_summary(code)?;
+    let literal = |line: &str| {
+        let mut words = line.split_whitespace();
+        words.next().is_some_and(|word| {
+            word.eq_ignore_ascii_case("robocopy") || word.eq_ignore_ascii_case("robocopy.exe")
+        }) && words.nth(1).is_some()
+            && !line.contains(['\n', '\r', ';', '|', '&', '>', '<', '#', '$', '(', ')', '`'])
+    };
+    let command = command.trim();
+    if literal(command) {
+        return Some(hint);
+    }
+    let marker = format!("robocopy exit={code}");
+    if !output
+        .lines()
+        .any(|s| s.trim().eq_ignore_ascii_case(&marker))
+    {
+        return None;
+    }
+    let mut previous = "";
+    for line in command.lines().map(str::trim) {
+        if line.eq_ignore_ascii_case("\"robocopy exit=$LASTEXITCODE\"") {
+            let invocation = match previous.split_once('|') {
+                None => previous,
+                Some((cmd, pipe)) => {
+                    let mut args = pipe.split_whitespace();
+                    if !args.next()?.eq_ignore_ascii_case("Select-Object")
+                        || !args.next()?.eq_ignore_ascii_case("-Last")
+                        || args.next()?.parse::<u32>().is_err()
+                        || args.next().is_some()
+                    {
+                        return None;
+                    }
+                    cmd
+                }
+            };
+            return literal(invocation).then_some(hint);
+        }
+        previous = line;
+    }
+    None
+}
+
 pub(super) fn foreground(call: &ToolCallEnvelope, run: process::ProcessRun) -> ToolResult {
     let status = match run.outcome.classify_status() {
         "succeeded" => ToolStatus::Succeeded,
@@ -137,17 +193,23 @@ pub(super) fn foreground(call: &ToolCallEnvelope, run: process::ProcessRun) -> T
     if silent {
         text.clear();
     }
-    let access_hint = if cfg!(windows)
+    let windows_exit = cfg!(windows)
         && !run.supervision_failed
         && !run.outcome.cancelled
-        && !run.outcome.timed_out
+        && !run.outcome.timed_out;
+    let command = call.arguments["cmd"].as_str().unwrap_or_default();
+    let access_hint = if windows_exit {
+        windows_access_hint(status, run.outcome.exit_code, command, &text)
+    } else {
+        None
+    };
+    let robocopy_hint = if windows_exit
+        && access_hint.is_none()
+        && !run.output_truncated
+        && !run.excerpt_truncated
+        && run.stderr.trim().is_empty()
     {
-        windows_access_hint(
-            status,
-            run.outcome.exit_code,
-            call.arguments["cmd"].as_str().unwrap_or_default(),
-            &text,
-        )
+        windows_robocopy_hint(status, run.outcome.exit_code, command, &text)
     } else {
         None
     };
@@ -205,6 +267,9 @@ pub(super) fn foreground(call: &ToolCallEnvelope, run: process::ProcessRun) -> T
         if let Some(hint) = access_hint {
             summary.push_str(hint.summary());
         }
+        if let Some(hint) = robocopy_hint {
+            summary.push_str(hint);
+        }
         if verdict == "succeeded" && silent {
             summary.push_str(" No visible console output.");
         } else if verdict == "failed" && silent {
@@ -257,6 +322,9 @@ pub(super) fn foreground(call: &ToolCallEnvelope, run: process::ProcessRun) -> T
     });
     if let Some(hint) = access_hint {
         result.meta["windows_access_hint"] = json!(hint);
+    }
+    if robocopy_hint.is_some() {
+        result.meta["windows_robocopy_hint"] = json!(true);
     }
     if let Some(digest) = run.output_sha256 {
         result.meta["output_sha256"] = digest.into();
@@ -357,12 +425,7 @@ fn retained(journal: &Journal, handle: &str) -> Option<Retained> {
     })
 }
 
-fn log_window(
-    file: Retained,
-    offset: usize,
-    limit: usize,
-    unavailable: &'static str,
-) -> Result<(String, Option<usize>, bool), &'static str> {
+fn retained_bytes(file: Retained, unavailable: &'static str) -> Result<Vec<u8>, &'static str> {
     // At most two captured streams, allowing UTF-8 replacement of invalid bytes.
     const CAP: u64 = (6 * process::MAX_ARTIFACT_BYTES + 32) as u64;
     let metadata = file.path.symlink_metadata().map_err(|_| unavailable)?;
@@ -381,10 +444,29 @@ fn log_window(
     if bytes.len() as u64 > CAP || !digest.starts_with(&file.sha) {
         return Err(unavailable);
     }
+    Ok(bytes)
+}
+
+fn retained_text(
+    file: Retained,
+    unavailable: &'static str,
+) -> Result<(String, bool), &'static str> {
+    let bytes = retained_bytes(file, unavailable)?;
     // Redact the whole stream before slicing so neither page boundary can
     // cut a protected span in half. Only the bounded view leaves this worker.
     let raw = std::str::from_utf8(&bytes).map_err(|_| unavailable)?;
     let safe = crate::storage::redaction::redact_text_serving(raw);
+    let redacted = safe != raw;
+    Ok((safe, redacted))
+}
+
+fn log_window(
+    file: Retained,
+    offset: usize,
+    limit: usize,
+    unavailable: &'static str,
+) -> Result<(String, Option<usize>, bool), &'static str> {
+    let (safe, redacted) = retained_text(file, unavailable)?;
     let mut lines = process::log_lines(&safe).skip(offset - 1).peekable();
     let mut page = String::new();
     let mut count = 0;
@@ -399,7 +481,7 @@ fn log_window(
     if count == 0 {
         return Err("Offset past the end of the retained output. Use a smaller line number.");
     }
-    Ok((page, lines.next().map(|_| offset + count), safe != raw))
+    Ok((page, lines.next().map(|_| offset + count), redacted))
 }
 
 pub(super) async fn project_log(
@@ -448,11 +530,23 @@ pub(super) async fn project_log(
 
 /// Resolve a `kepik-scratch://{tag}-{sha256[:24]}.txt` handle against this
 /// session's journal scratch directory. The content address in the filename
-/// is the integrity proof (recomputed at read time in `log_window`); the
+/// is the integrity proof (recomputed at read time in `retained_text`); the
 /// handle is a bare filename by construction — separators, parents, and
 /// symlinks are refused, and nothing outside the session scratch dir is
 /// reachable.
 fn scratch_file(journal: &Journal, handle: &str) -> Option<Retained> {
+    scratch_at(&journal.session_dir().join("scratch"), handle)
+}
+
+/// The pager may reuse a receipt's original cursor only when read can
+/// still serve that content from this session.
+pub(crate) fn verified_scratch_source(dir: &std::path::Path, handle: &str) -> bool {
+    scratch_at(dir, handle)
+        .and_then(|file| retained_bytes(file, SCRATCH_UNAVAILABLE).ok())
+        .is_some_and(|bytes| std::str::from_utf8(&bytes).is_ok())
+}
+
+fn scratch_at(dir: &std::path::Path, handle: &str) -> Option<Retained> {
     if handle.contains('/')
         || handle.contains('\\')
         || handle.contains("..")
@@ -470,7 +564,7 @@ fn scratch_file(journal: &Journal, handle: &str) -> Option<Retained> {
     {
         return None;
     }
-    let path = journal.session_dir().join("scratch").join(handle);
+    let path = dir.join(handle);
     let metadata = path.symlink_metadata().ok()?;
     if !metadata.is_file() || metadata.file_type().is_symlink() {
         return None;
@@ -480,6 +574,43 @@ fn scratch_file(journal: &Journal, handle: &str) -> Option<Retained> {
         sha: sha24.to_owned(),
         incomplete: false,
     })
+}
+
+/// Old scratch offsets count bounded log rows. Keep those cursors stable,
+/// but do not insert line numbers or newlines into archived text, which
+/// may already be a numbered file page or a single long JSON record.
+fn scratch_window(
+    file: Retained,
+    offset: usize,
+    limit: usize,
+) -> Result<(String, Option<usize>, bool), &'static str> {
+    let (safe, redacted) = retained_text(file, SCRATCH_UNAVAILABLE)?;
+    let mut rows = safe
+        .split('\n')
+        .flat_map(|line| process::log_lines(line).enumerate())
+        .skip(offset - 1)
+        .peekable();
+    let mut page = String::new();
+    let mut count = 0;
+    while let Some(&(part, row)) = rows.peek() {
+        let newline = count > 0 && part == 0;
+        if count == limit || page.len() + row.len() + usize::from(newline) > MAX_WINDOW {
+            break;
+        }
+        if newline {
+            page.push('\n');
+        }
+        page.push_str(row);
+        count += 1;
+        rows.next();
+    }
+    if count == 0 {
+        return Err("Offset past the end of the retained output. Use a smaller offset.");
+    }
+    if rows.peek().is_some_and(|(part, _)| *part != 0) {
+        page.push_str("\n[Line continues at the next offset.]");
+    }
+    Ok((page, rows.next().map(|_| offset + count), redacted))
 }
 
 pub(super) async fn project_scratch(
@@ -496,9 +627,7 @@ pub(super) async fn project_scratch(
     let Some(file) = file else {
         return ToolResult::rejected(call, ToolErrorKind::Input, SCRATCH_UNAVAILABLE);
     };
-    let window =
-        tokio::task::spawn_blocking(move || log_window(file, offset, limit, SCRATCH_UNAVAILABLE))
-            .await;
+    let window = tokio::task::spawn_blocking(move || scratch_window(file, offset, limit)).await;
     let (page, next, redacted) = match window {
         Ok(Ok(view)) => view,
         Ok(Err(reason)) => return ToolResult::rejected(call, ToolErrorKind::Input, reason),
@@ -515,9 +644,98 @@ pub(super) async fn project_scratch(
         |n| format!("next offset {n}"),
     );
     let notice = if redacted { ", redacted" } else { "" };
-    let text = format!("[{handle} from line {offset}, {position}{notice}]\n{page}");
+    let text =
+        format!("[kepik-scratch://{handle} from offset {offset}, {position}{notice}]\n{page}");
     let mut result = ToolResult::new(call, ToolStatus::Succeeded, true, text);
     result.meta = json!({"handle":handle,"offset":offset,"next_offset":next,"scratch":true,"redacted_view":redacted});
+    result
+}
+
+/// Search the same verified, fully redacted bytes as read. Match physical
+/// lines, including across old wrap boundaries, then report a read cursor
+/// for the row containing each hit. Never search the on-disk journal.
+pub(super) async fn grep_scratch(
+    call: &ToolCallEnvelope,
+    journal: &Arc<Mutex<Journal>>,
+    handle: &str,
+    pattern: &str,
+    case_insensitive: bool,
+    max_matches: usize,
+) -> ToolResult {
+    let regex = match regex::RegexBuilder::new(pattern)
+        .case_insensitive(case_insensitive)
+        .build()
+    {
+        Ok(regex) => regex,
+        Err(e) => {
+            return ToolResult::rejected(
+                call,
+                ToolErrorKind::Arguments,
+                format!("Invalid grep pattern: {e}"),
+            )
+        }
+    };
+    let file = scratch_file(&journal.lock().expect("journal lock poisoned"), handle);
+    let Some(file) = file else {
+        return ToolResult::rejected(call, ToolErrorKind::Input, SCRATCH_UNAVAILABLE);
+    };
+    let search = tokio::task::spawn_blocking(move || {
+        let (safe, redacted) = retained_text(file, SCRATCH_UNAVAILABLE)?;
+        let mut offset = 1;
+        let mut page = String::new();
+        let mut matches = 0;
+        let mut truncated = false;
+        for (index, line) in safe.split('\n').enumerate() {
+            let rows = line.chars().count().max(1).div_ceil(process::LOG_ROW_CHARS);
+            if let Some(hit) = regex.find(line.strip_suffix('\r').unwrap_or(line)) {
+                let before = &line[..hit.start()];
+                let start = before.char_indices().rev().nth(95).map_or(0, |(at, _)| at);
+                let excerpt = &line[start..];
+                let end = excerpt
+                    .char_indices()
+                    .nth(512)
+                    .map_or(excerpt.len(), |(at, _)| at);
+                let left = if start > 0 { "…" } else { "" };
+                let right = if end < excerpt.len() { "…" } else { "" };
+                let cursor =
+                    offset + (before.chars().count() / process::LOG_ROW_CHARS).min(rows - 1);
+                let row = format!(
+                    "line {}, read offset {cursor}: {left}{}{right}\n",
+                    index + 1,
+                    &excerpt[..end]
+                );
+                if matches == max_matches || page.len() + row.len() > MAX_WINDOW {
+                    truncated = true;
+                    break;
+                }
+                page.push_str(&row);
+                matches += 1;
+            }
+            offset += rows;
+        }
+        Ok::<_, &'static str>((page, matches, truncated, redacted))
+    })
+    .await;
+    let (mut page, matches, truncated, redacted) = match search {
+        Ok(Ok(view)) => view,
+        Ok(Err(reason)) => return ToolResult::rejected(call, ToolErrorKind::Input, reason),
+        Err(_) => {
+            return ToolResult::failed(
+                call,
+                ToolErrorKind::Environment,
+                "The scratch search did not complete.",
+            )
+        }
+    };
+    if matches == 0 {
+        page.push_str("No matches in the retained text.");
+    } else if truncated {
+        page.push_str("[More matches omitted. Narrow the pattern.]");
+    }
+    let notice = if redacted { ", redacted" } else { "" };
+    let text = format!("[kepik-scratch://{handle}{notice}]\n{page}");
+    let mut result = ToolResult::new(call, ToolStatus::Succeeded, true, text);
+    result.meta = json!({"handle":handle,"scratch":true,"matches":matches,"files_scanned":1,"truncated":truncated,"redacted_view":redacted});
     result
 }
 
@@ -527,13 +745,19 @@ mod tests {
     use crate::provider::ToolCall;
     use std::sync::{Arc, Mutex};
 
-    #[test]
-    fn whitespace_only_console_still_reports_exit_without_hiding_real_output() {
+    fn simulate_receipt(
+        cmd: &str,
+        code: i32,
+        stdout: &str,
+        stderr: &str,
+        excerpt: &str,
+        truncated: bool,
+    ) -> ToolResult {
         let call = ToolCallEnvelope::from_provider(
             &ToolCall {
                 id: "receipt".into(),
                 name: "exec".into(),
-                arguments: json!({"cmd":"fixture"}),
+                arguments: json!({"cmd":cmd}),
                 provider_index: 0,
                 args_repaired: false,
                 error: None,
@@ -541,38 +765,43 @@ mod tests {
             },
             "session",
         );
-        let receipt = |code, stdout: &str, stderr: &str, excerpt: &str, truncated| {
-            foreground(
-                &call,
-                process::ProcessRun {
-                    outcome: process::ProcessOutcome {
-                        exit_code: Some(code),
-                        cancelled: false,
-                        timed_out: false,
-                        postcondition: process::Postcondition::Unknown,
-                        postcondition_reason: Some(
-                            kepik_types::command::COMPLETED_WITHOUT_PROBES.into(),
-                        ),
-                        output_path: None,
-                        benign_exit: false,
-                        supervision_failed: false,
-                    },
-                    preflight: Default::default(),
-                    launch: Default::default(),
-                    supervision: Default::default(),
-                    timeout: Default::default(),
-                    output_excerpt: excerpt.into(),
-                    output_sha256: None,
-                    supervision_failed: false,
-                    stdout: stdout.into(),
-                    stderr: stderr.into(),
-                    output_path: PathBuf::new(),
-                    output_truncated: false,
-                    excerpt_truncated: truncated,
+        foreground(
+            &call,
+            process::ProcessRun {
+                outcome: process::ProcessOutcome {
+                    exit_code: Some(code),
+                    cancelled: false,
+                    timed_out: false,
+                    postcondition: process::Postcondition::Unknown,
+                    postcondition_reason: Some(
+                        kepik_types::command::COMPLETED_WITHOUT_PROBES.into(),
+                    ),
+                    output_path: None,
                     benign_exit: false,
-                    path_evidence: Vec::new(),
+                    supervision_failed: false,
                 },
-            )
+                preflight: Default::default(),
+                launch: Default::default(),
+                supervision: Default::default(),
+                timeout: Default::default(),
+                output_excerpt: excerpt.into(),
+                output_sha256: None,
+                supervision_failed: false,
+                stdout: stdout.into(),
+                stderr: stderr.into(),
+                output_path: PathBuf::new(),
+                output_truncated: false,
+                excerpt_truncated: truncated,
+                benign_exit: false,
+                path_evidence: Vec::new(),
+            },
+        )
+    }
+
+    #[test]
+    fn whitespace_only_console_still_reports_exit_without_hiding_real_output() {
+        let receipt = |code, stdout: &str, stderr: &str, excerpt: &str, truncated| {
+            simulate_receipt("fixture", code, stdout, stderr, excerpt, truncated)
         };
         for (out, err, text) in [
             ("\r\n", "", "\r\n"),
@@ -609,6 +838,65 @@ mod tests {
         let incomplete = receipt(0, " ", "", "[retained log]", true);
         assert_eq!(incomplete.meta["console_silent"], false);
         assert_eq!(incomplete.text, "[retained log]");
+    }
+
+    #[test]
+    fn robocopy_hint_requires_literal_invocation_and_matching_script_evidence() {
+        let hint =
+            |code, cmd, output| windows_robocopy_hint(ToolStatus::Failed, Some(code), cmd, output);
+        let direct = "RoBoCoPy.exe src dst /E";
+        for code in 1..=7 {
+            assert!(hint(code, direct, "").is_some());
+        }
+        for code in [-1, 0, 8, 16] {
+            assert_eq!(hint(code, direct, ""), None);
+        }
+        assert_eq!(
+            windows_robocopy_hint(ToolStatus::Uncertain, Some(3), direct, ""),
+            None
+        );
+        let script = "Get-Date\r\nrobocopy src dst /E | Select-Object -Last 12\r\n\"robocopy exit=$LASTEXITCODE\"\r\nGet-Date";
+        let output = "summary\r\nrobocopy exit=3\r\nmore";
+        assert!(hint(3, script, output)
+            .unwrap()
+            .contains("extra destination entries"));
+        assert_eq!(hint(3, script, "robocopy exit=30"), None);
+        assert_eq!(hint(2, script, output), None);
+        for unrelated in [
+            "echo robocopy src dst",
+            "robocopy-wrapper src dst",
+            "robocopy src dst; exit 3",
+            "robocopy src dst | other\n\"robocopy exit=$LASTEXITCODE\"",
+            "robocopy src dst\nother\n\"robocopy exit=$LASTEXITCODE\"",
+            "robocopy src dst\n\"robocopy exit=3\"",
+        ] {
+            assert_eq!(hint(3, unrelated, output), None, "{unrelated}");
+        }
+    }
+
+    #[test]
+    fn robocopy_receipt_preserves_process_exit_and_unverified_files() {
+        let cmd = "robocopy src dst /E";
+        let output = "summary";
+        let result = simulate_receipt(cmd, 3, output, "", output, false);
+        assert_eq!(result.status, ToolStatus::Failed);
+        assert_eq!(result.meta["exit_code"], 3);
+        assert_eq!(result.meta["postcondition"], "unknown");
+        assert_eq!(result.meta["windows_robocopy_hint"] == true, cfg!(windows));
+        assert_eq!(
+            result.text.contains("If Robocopy returned 3"),
+            cfg!(windows)
+        );
+        let prefix = result.meta["console_prefix_bytes"].as_u64().unwrap() as usize;
+        assert_eq!(&result.text[prefix..], output);
+        for result in [
+            simulate_receipt(cmd, 8, output, "", output, false),
+            simulate_receipt(cmd, 3, output, "", output, true),
+            simulate_receipt(cmd, 3, "", "error", "error", false),
+            simulate_receipt(cmd, 3, "Access denied", "", "Access denied", false),
+        ] {
+            assert!(result.meta.get("windows_robocopy_hint").is_none());
+        }
     }
 
     #[test]

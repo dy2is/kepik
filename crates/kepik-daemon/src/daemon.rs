@@ -3141,7 +3141,7 @@ impl Daemon {
                                 continue;
                             }
                             if self.admin_session.as_deref().is_some_and(|sid| !admin_session::allows(sid, &request, || self.mutation_target_session(&request).and_then(Result::ok))) {
-                                let response = RpcResponse::failure(&request, "admin_scope", "Leave administrator mode before changing conversation or permissions.");
+                                let response = RpcResponse::failure(&request, "admin_scope", "This request does not belong to the active administrator chat.");
                                 let frame = serde_json::to_string(&ServerFrame::response(response))
                                     .map_err(|error| io::Error::other(error.to_string()))?;
                                 enqueue_socket_message(&outgoing_tx, Message::Text(frame.into())).await?;
@@ -3154,7 +3154,8 @@ impl Daemon {
                             // and gate requests on this socket keep flowing;
                             // req_id correlation makes out-of-order replies
                             // safe. This path never touches attach state.
-                            if request_method == "providers" && request.params["op"] == "switch_model"
+                            if (request_method == "providers" || (self.admin_session.is_some() && request_method == "settings"))
+                                && request.params["op"] == "switch_model"
                                 && !session_id_from(&request.params, "switch_model").is_ok_and(|sid| Some(sid) == attached_session.as_deref())
                             {
                                 let reply = RpcResponse::failure(&request, NOT_ATTACHED_CODE, "Attach to this conversation before switching providers.");

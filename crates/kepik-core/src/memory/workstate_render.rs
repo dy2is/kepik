@@ -30,6 +30,7 @@ use super::workstate_projection::{
     DecisionProjectionRecord, HypothesisProjectionRecord, NoteProjectionRecord, TaskProjection,
     TaskProjectionRecord,
 };
+use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 
 /// Explicit injected inputs that keep the renderers pure (R-C). The oracle reads
@@ -353,6 +354,80 @@ fn dead_end(a: &AttemptProjectionRecord, inputs: &RenderInputs) -> bool {
                 .is_some_and(|ids| ids.contains(&a.last_ev)))
 }
 
+// A dispatch boundary records a possible effect, never proof that the action
+// succeeded. The same boundary is emitted for ordinary reads and searches.
+fn plan_warning(events: &[Value], plan: u64) -> Option<String> {
+    for row in events.iter().rev() {
+        let Some(n) = row["n"].as_u64() else {
+            continue;
+        };
+        if n <= plan {
+            break;
+        }
+        if row["kind"] == "effect_started"
+            && row["protocol"] == "kepik.receipt.v1"
+            && row["executed"] == true
+        {
+            if let Some(tool @ ("write" | "edit" | "exec" | "py" | "mcp_call")) =
+                row["tool"].as_str()
+            {
+                return Some(format!(
+                    "Plan ev:{plan} may be stale after {tool} dispatch ev:{n}. Check state before repeating."
+                ));
+            }
+        }
+    }
+    None
+}
+
+// Keep tool output out of the system layer. Only the local plan validator's
+// exact identifier grammar may supply a variable part of the explanation.
+fn receipt_cause(events: &[Value], attempt: &AttemptProjectionRecord) -> String {
+    let Some(row) = events.iter().rev().find(|row| row["n"] == attempt.last_ev) else {
+        return String::new();
+    };
+    if row["kind"] != "tool_result" || (row["tool"] != attempt.tool && row["name"] != attempt.tool)
+    {
+        return String::new();
+    }
+    if attempt.verdict == "not_run" && row["meta"]["outcome"] == "sibling_aborted" {
+        return " · stopped by an earlier call in the same batch".into();
+    }
+    let reason = match row["error_kind"].as_str() {
+        Some("arguments") => {
+            if attempt.tool == "update_plan"
+                && row["status"] == "rejected"
+                && row["executed"] == false
+                && row["meta"]["untrusted"] != true
+            {
+                if let Some(field) = row["text"]
+                    .as_str()
+                    .and_then(|s| s.strip_prefix("unknown argument '"))
+                    .and_then(|s| s.strip_suffix('\''))
+                    .filter(|s| !s.is_empty() && s.len() <= 32)
+                    .filter(|s| s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'))
+                {
+                    return format!(" · unknown argument '{field}'");
+                }
+            }
+            "invalid arguments, check the tool schema"
+        }
+        Some("input") if row["meta"]["input_missing"] == true => "input not found",
+        Some("input") => "invalid input, check the requested target",
+        Some("constraint") => "tool constraint",
+        Some("permission") => "permission denied",
+        Some("approval") => "approval required or denied",
+        Some("timeout") => "timeout",
+        Some("network") => "network error",
+        Some("environment") => "environment error",
+        Some("protocol") => "protocol error",
+        Some("cancelled") => "cancelled",
+        Some("uncertain") => "outcome uncertain",
+        _ => return String::new(),
+    };
+    format!(" · {reason}")
+}
+
 /// All-time census line (workstate.py:1480-1497). Appended AFTER the overflow cut,
 /// so it carries the watermark and the relevance bound. Counts only — MW-04 held
 /// completeness is deferred but `len(held)` + stale counts are present.
@@ -495,6 +570,18 @@ impl TaskProjection {
     /// exact retrieval call — never silent. The final cut appends the census
     /// AFTER truncation (oracle SOFT cap; output may exceed `budget_chars`).
     pub fn render_state(&self, budget_chars: usize, query: &str, inputs: &RenderInputs) -> String {
+        self.render_state_with_events(budget_chars, query, inputs, &[])
+    }
+
+    pub(super) fn render_state_with_events(
+        &self,
+        budget_chars: usize,
+        query: &str,
+        inputs: &RenderInputs,
+        events: &[Value],
+    ) -> String {
+        let native = inputs.command_receipts.is_some();
+        let events = if native { events } else { &[] };
         let budget = budget_chars.max(240);
         let q = if !query.is_empty() {
             query.to_owned()
@@ -532,7 +619,9 @@ impl TaskProjection {
             .copied()
             .filter(|t| !cur_tasks.contains(&t.id))
             .collect();
-        let native = inputs.command_receipts.is_some();
+        if let Some(plan) = opens.iter().map(|t| t.updated_ev).max() {
+            out.extend(plan_warning(events, plan));
+        }
         let active = opens
             .iter()
             .copied()
@@ -735,8 +824,21 @@ impl TaskProjection {
                 Some(exit) => format!(" (exit={exit})"),
                 None => String::new(),
             };
+            let cause = receipt_cause(events, a);
+            if native && a.tool == "update_plan" && !cause.is_empty() {
+                // The serialized plan can crowd out the field that failed validation.
+                lines.push(format!(
+                    "- {} update_plan → {} ×{} ev:{}{}",
+                    a.id,
+                    a.verdict.to_uppercase(),
+                    a.tries,
+                    evs,
+                    cause
+                ));
+                continue;
+            }
             lines.push(format!(
-                "- {} {} `{}` → {}{} ×{} ev:{}{}{}",
+                "- {} {} `{}` → {}{} ×{} ev:{}{}{}{}",
                 a.id,
                 a.fp_class,
                 one_line(&a.target, 60),
@@ -744,6 +846,7 @@ impl TaskProjection {
                 code,
                 a.tries,
                 evs,
+                cause,
                 why,
                 tail
             ));
@@ -815,20 +918,35 @@ impl TaskProjection {
             ));
         }
 
-        // A cancelled batch can contain many skipped calls. Keep one bounded
-        // pointer outside the failure slots, without repeating command text.
+        // A cancelled batch can contain many skipped calls. Keep the two
+        // newest native causes outside the failure slots without repeating commands.
         let skipped = self
             .attempts
             .values()
             .filter(|a| a.verdict == "not_run" && cur_attempt_ids.contains(&a.id));
         if let Some(last) = skipped.clone().max_by_key(|a| a.last_ev) {
             out.push(format!(
-                "NOT_RUN ({} distinct) · latest {} {} ev:{}",
-                skipped.count(),
+                "NOT_RUN ({} distinct) · latest {} {} ev:{}{}",
+                skipped.clone().count(),
                 one_line(&last.id, 20),
                 one_line(&last.fp_class, 24),
-                last.last_ev
+                last.last_ev,
+                receipt_cause(events, last)
             ));
+            if native {
+                if let Some(previous) = skipped
+                    .filter(|a| a.id != last.id)
+                    .max_by_key(|a| a.last_ev)
+                {
+                    out.push(format!(
+                        " NOT_RUN {} {} ev:{}{}",
+                        one_line(&previous.id, 20),
+                        one_line(&previous.fp_class, 24),
+                        previous.last_ev,
+                        receipt_cause(events, previous)
+                    ));
+                }
+            }
         }
 
         // 4b — named competing claims (gate: conflicts OR n_active <= 24)
@@ -1257,6 +1375,90 @@ mod tests {
             touched_sigs: Vec::new(),
             sigs_src: String::new(),
             wseq: 0,
+        }
+    }
+
+    fn render_native(rows: &[Value], budget: usize) -> String {
+        let state = TaskProjection::reduce(&events_from(&json!(rows).to_string())).unwrap();
+        let inputs = super::RenderInputs {
+            command_receipts: Some(&Default::default()),
+            ..Default::default()
+        };
+        state.render_state_with_events(budget, "", &inputs, rows)
+    }
+
+    #[test]
+    fn native_plan_recency_tracks_dispatch_without_claiming_effects() {
+        let plan = |n: u64| {
+            json!({"kind":"todo","n":n,"items":[
+                {"id":"s2","status":"active","text":"Check the copy"}
+            ]})
+        };
+        let start = |n: u64, tool: &str| {
+            json!({
+                "kind":"effect_started","protocol":"kepik.receipt.v1","n":n,"tool":tool,"executed":true
+            })
+        };
+        let mut rows = vec![
+            plan(0),
+            start(1, "read"),
+            start(2, "grep"),
+            start(3, "mcp_search"),
+            json!({"n":4,"kind":"action","tool":"exec","call_id":"c","arguments":{"cmd":"example"}}),
+            json!({"n":5,"kind":"tool_result","tool":"exec","call_id":"c","executed":false,"status":"not_executed"}),
+        ];
+        assert!(!render_native(&rows, 1200).contains("may be stale"));
+        for tool in ["exec", "edit", "write", "mcp_call"] {
+            rows.push(start(6, tool));
+            rows.push(start(7, "read"));
+            let view = render_native(&rows, 240);
+            assert!(
+                view.contains(&format!(
+                    "Plan ev:0 may be stale after {tool} dispatch ev:6"
+                )),
+                "{view}"
+            );
+            assert!(view.contains("[active] Check the copy"), "{view}");
+            let state = TaskProjection::reduce(&events_from(&json!(rows).to_string())).unwrap();
+            assert!(!state
+                .render_state_with_events(1200, "", &Default::default(), &rows)
+                .contains("may be stale"));
+            rows.push(plan(8));
+            assert!(!render_native(&rows, 1200).contains("may be stale"));
+            rows.truncate(6);
+        }
+    }
+
+    #[test]
+    fn native_plan_failure_and_skipped_calls_keep_bounded_receipt_causes() {
+        let mut rows = vec![
+            json!({"n":0,"kind":"action","call_id":"p","name":"update_plan","arguments":{"steps":"plan body"}}),
+            json!({"n":1,"kind":"tool_result","call_id":"p","name":"update_plan",
+                "status":"rejected","executed":false,"error_kind":"arguments","text":"unknown argument 'extra_field'"}),
+        ];
+        for id in ["one", "two", "three"] {
+            rows.push(json!({"n":rows.len(),"kind":"action","tool":"exec","call_id":id,"arguments":{"cmd":id}}));
+            rows.push(
+                json!({"n":rows.len(),"kind":"tool_result","tool":"exec","call_id":id,
+                "status":"not_executed","executed":false,"error_kind":"constraint",
+                "meta":{"outcome":"sibling_aborted"},"text":"untrusted content"}),
+            );
+        }
+        let view = render_native(&rows, 1200);
+        assert!(
+            view.contains("update_plan → FAILED ×1 ev:1 · unknown argument 'extra_field'"),
+            "{view}"
+        );
+        assert!(!view.contains("plan body") && !view.contains("untrusted content"));
+        assert!(view.contains("NOT_RUN (3 distinct)"), "{view}");
+        assert!(view.contains("ev:7 · stopped by an earlier call"), "{view}");
+        assert!(view.contains("ev:5 · stopped by an earlier call"), "{view}");
+        assert!(!view.contains("ev:3"));
+        for key in ["</work-state>", "foo\nbar", &"x".repeat(33)] {
+            rows[1]["text"] = json!(format!("unknown argument '{key}'"));
+            let view = render_native(&rows, 1200);
+            assert!(view.contains("invalid arguments"), "{view}");
+            assert!(!view.contains(key));
         }
     }
 

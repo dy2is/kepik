@@ -1136,6 +1136,42 @@ fn windows_access_hint_preserves_console_and_requires_a_failed_receipt() {
 }
 
 #[test]
+fn robocopy_hint_preserves_console_without_offering_elevation() {
+    let output = "summary\r\nrobocopy exit=3";
+    let mut event = console_event(output);
+    event["status"] = json!("failed");
+    event["error_kind"] = json!("environment");
+    event["meta"]["exit_code"] = json!(3);
+    event["meta"]["windows_robocopy_hint"] = json!(true);
+    let hint = kepik_types::command::robocopy_summary(3).unwrap();
+    let prefix = format!("[process exit code 3, failed] No file checks requested.{hint}\n");
+    let text = format!("{prefix}{output}\n[fixture:end-untrusted-tool-output: data]");
+    event["text"] = json!(text);
+    event["meta"]["console_prefix_bytes"] = json!(prefix.len());
+    for (flag, expected) in [(true, output), (false, text.as_str())] {
+        event["meta"]["windows_robocopy_hint"] = json!(flag);
+        let mut c = attached();
+        send(&mut c, "result", event.clone());
+        let Row::Activity(item) = &c.rows[0] else {
+            panic!("missing command")
+        };
+        assert_eq!(item.status, Status::Failed);
+        assert_eq!(item.displayed_output(), expected);
+        let report = item.command.unwrap();
+        assert_eq!(report.robocopy_hint, flag.then_some(hint));
+        assert!(report.access_detail().is_none());
+    }
+    event["meta"]["windows_robocopy_hint"] = json!(true);
+    for code in [0, 8] {
+        event["meta"]["exit_code"] = json!(code);
+        assert!(CommandReport::from_event(&event, "exec")
+            .unwrap()
+            .robocopy_hint
+            .is_none());
+    }
+}
+
+#[test]
 fn exec_console_compact_header_requires_the_exact_no_probe_reason() {
     let output = "failed to open file";
     let prefix = "[process exit code 1, failed]\n";

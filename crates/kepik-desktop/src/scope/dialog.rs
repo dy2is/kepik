@@ -188,6 +188,8 @@ impl Desktop {
             return;
         };
         let (detail, action) = match &plan.destination {
+            // A branch always uses the existing project and skips the grant dialog.
+            Destination::Branch { .. } => return,
             Destination::Resume(_) => (
                 tr("Your saved conversation will open here."),
                 tr("Reopen folder"),

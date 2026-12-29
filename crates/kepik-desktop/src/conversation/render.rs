@@ -1578,6 +1578,10 @@ fn activity(
                         crate::elevation::request_admin(ui.ctx());
                     }
                 }
+                if let Some(hint) = item.command.and_then(|report| report.robocopy_hint) {
+                    ui.add_space(4.);
+                    plain(ui, tr(hint.trim_start()), ty::body_medium(), 20., t.text);
+                }
                 if !item.displayed_output().is_empty() {
                     ui.add_space(6.);
                     if item.label == "exec" {

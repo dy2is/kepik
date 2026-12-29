@@ -680,7 +680,10 @@ impl Desktop {
                         self.prefs.apply(ctx);
                         self.refresh_theme(ctx);
                     }
+                    // Launch defaults apply on the next standard connection.
+                    // Keep the user's current administrator chat attached.
                     let restart = self.project.is_some()
+                        && !self.elevation.paired()
                         && (!self.online || before.needs_relaunch(&self.prefs));
                     self.apply_saved_access(before, restart);
                     if restart {

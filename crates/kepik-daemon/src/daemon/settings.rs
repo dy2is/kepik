@@ -799,7 +799,11 @@ impl Daemon {
             Some("connect") if id == "logout" => {
                 self.settings.account_action(p, "chatgpt", "logout").await
             }
-            Some("connect") => self.connect_provider_models(p, id, true).await,
+            // Browser sign-in belongs to the standard Desktop account worker.
+            Some("connect") => {
+                self.connect_provider_models(p, id, self.admin_session.is_none())
+                    .await
+            }
             Some("repeat") => {
                 if self.config.deepthink_controller_enabled() {
                     return Err(invalid("Provider sessions require the standard chat loop."));
@@ -947,13 +951,11 @@ impl Daemon {
         allow_browser_login: bool,
     ) -> io::Result<Value> {
         if id == "chatgpt" {
-            let pool = self.provider_pool(id)?;
-            if !allow_browser_login && pool.accounts.is_empty() {
-                return Err(invalid(
-                    "Connect ChatGPT on Kepik Desktop first, then reopen this provider.",
-                ));
-            }
-            self.settings.accounts.prepare_chatgpt_catalog().await?;
+            self.provider_pool(id)?;
+            self.settings
+                .accounts
+                .prepare_chatgpt_catalog(allow_browser_login)
+                .await?;
         } else if id == "openrouter"
             && allow_browser_login
             && self.provider_pool(id)?.accounts.is_empty()

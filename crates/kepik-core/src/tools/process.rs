@@ -1554,6 +1554,8 @@ struct SpillPointer<'a> {
     artifact_capped: bool,
 }
 
+pub(crate) const LOG_ROW_CHARS: usize = 2_000;
+
 /// Numbered log rows stay bounded even for a single minified line. Use the
 /// same rows to calculate the continuation and to serve read windows.
 pub(crate) fn log_lines(text: &str) -> impl Iterator<Item = &str> {
@@ -1563,7 +1565,7 @@ pub(crate) fn log_lines(text: &str) -> impl Iterator<Item = &str> {
             if done {
                 return None;
             }
-            if let Some((cut, _)) = line.char_indices().nth(2_000) {
+            if let Some((cut, _)) = line.char_indices().nth(LOG_ROW_CHARS) {
                 let (head, rest) = line.split_at(cut);
                 line = rest;
                 Some(head)

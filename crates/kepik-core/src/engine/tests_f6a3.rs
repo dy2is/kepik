@@ -238,6 +238,15 @@ async fn deterministic_pressure_episode_survives_journal_reopen() {
     assert_eq!(episode.get("start"), Some(&json!(0)));
     assert_eq!(episode.get("end"), Some(&json!(4)));
     assert_eq!(rows[append_n + 1].kind(), Some("provider_request"));
+    let budget = rows[append_n + 1].get("context_budget").unwrap();
+    assert_eq!(budget["window"], 6144);
+    assert_eq!(budget["window_source"], "model");
+    assert!(budget["rungs"].as_array().unwrap().iter().any(|rung| {
+        rung.as_str()
+            .is_some_and(|s| s.starts_with("deterministic-episode:"))
+    }));
+    assert!(budget["before_tokens"].as_u64().unwrap() > budget["available"].as_u64().unwrap());
+    assert!(!budget.to_string().contains(CLAIM));
     let source = episode.get("source").and_then(Value::as_str).unwrap();
     let source_path = scratch_dir.join(source);
     assert_eq!(source_path.parent(), Some(scratch_dir.as_path()));
@@ -1204,6 +1213,7 @@ async fn off_journal_kind_sequence_identical() {
         "turn_end",
     ];
     assert_eq!(kinds, expected, "OFF journal sequence drifted: {kinds:?}");
+    assert!(harness.events()[2].get("context_budget").is_none());
 }
 
 // ---------------------------------------------------------------------------
@@ -1223,6 +1233,7 @@ async fn on_seam_assembles_once_per_iteration_not_per_retry() {
     let workspace = TempDir::new().unwrap();
     let journal = Journal::new(home.path(), "spine-retry").unwrap();
     let spine = spine_for(workspace.path(), "spine-retry");
+    spine.set_window_override(1_000_000);
     let mut engine = Engine::with_parts_spine(
         journal,
         FsTool::new(workspace.path()).unwrap(),
@@ -1230,7 +1241,8 @@ async fn on_seam_assembles_once_per_iteration_not_per_retry() {
         Box::new(RejectingToolHost),
         "test-model",
         Some(spine.clone()),
-    );
+    )
+    .with_context_window(None);
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(5),
         engine.chat_events("inspect", |_| {}),
@@ -1240,6 +1252,19 @@ async fn on_seam_assembles_once_per_iteration_not_per_retry() {
     assert!(result.is_ok(), "retry must recover: {result:?}");
     assert_eq!(spine.assemble_calls(), 1, "one assembly per iteration");
     assert_eq!(provider.finish().await.len(), 2, "two provider attempts");
+    let rows = Journal::open_existing(home.path(), "spine-retry")
+        .unwrap()
+        .read_all()
+        .unwrap();
+    let budgets: Vec<_> = rows
+        .iter()
+        .filter(|row| row.kind() == Some("provider_request"))
+        .map(|row| row.get("context_budget").unwrap())
+        .collect();
+    assert_eq!(budgets.len(), 2);
+    assert_eq!(budgets[0], budgets[1]);
+    assert_eq!(budgets[0]["window_source"], "fallback");
+    assert_eq!(budgets[0]["window"], 32_768);
 }
 
 // ---------------------------------------------------------------------------

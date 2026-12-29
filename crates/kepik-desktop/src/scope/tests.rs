@@ -337,6 +337,123 @@ fn admin_handoff_requires_verified_idle_session_and_preserves_a_working_bridge()
 }
 
 #[test]
+fn admin_branch_switches_only_after_the_normal_worker_attaches_the_child() {
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path();
+    let (ctx, mut app, mut original) = desktop();
+    let mut peer = stage_branch(&ctx, &mut app, folder);
+    let (id, method, params) = peer.next().unwrap();
+    assert_eq!(method, "attach");
+    assert_eq!(params, json!({"session_id":"source"}));
+    peer.reply(id, &method, Ok(admin_snapshot("source", folder, false)));
+    app.poll_scope(&ctx);
+    let (id, method, params) = peer.next().unwrap();
+    assert_eq!(method, "fork_at_turn");
+    assert_eq!(
+        params,
+        json!({"session_id":"source","turn_id":"t1","boundary":"after"})
+    );
+    peer.reply(
+        id,
+        &method,
+        Ok(json!({"source_session_id":"source","session_id":"child"})),
+    );
+    app.poll_scope(&ctx);
+    assert!(app.admin_active() && app.locked());
+    assert_eq!(app.session, "source");
+    assert_eq!(app.draft, "keep this");
+    let (id, method, params) = peer.next().unwrap();
+    assert_eq!(method, "attach");
+    assert_eq!(params, json!({"session_id":"child"}));
+    peer.reply(id, &method, Ok(admin_snapshot("child", folder, false)));
+    app.poll_scope(&ctx);
+    assert_eq!(app.session, "child");
+    assert_eq!(app.project.as_deref(), Some(folder));
+    assert!(app.draft.is_empty() && !app.elevation.paired());
+    assert_eq!(app.drafts["source"], "keep this");
+    assert!(original.next().is_none());
+    assert!(std::iter::from_fn(|| peer.next())
+        .all(|(_, method, _)| matches!(method.as_str(), "settings" | "capabilities" | "library")));
+}
+
+fn stage_branch(ctx: &Context, app: &mut Desktop, root: &Path) -> Peer {
+    app.accept_snapshot(
+        &admin_snapshot("source", root, true),
+        Some(root.to_owned()),
+        false,
+    );
+    app.elevation.bind("source");
+    app.draft = "keep this".into();
+    let (bridge, peer) = pair();
+    app.scope.pending = Some(Pending {
+        plan: app.branch_plan("t1".into()).unwrap(),
+        bridge,
+        stage: Stage::Starting,
+        admin: None,
+    });
+    peer.push(Notice::Ready);
+    app.poll_scope(ctx);
+    peer
+}
+
+#[test]
+fn failed_admin_branch_keeps_the_source_draft_and_connection_without_retrying() {
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path();
+    for case in [
+        "busy", "elevated", "project", "lost", "source", "child", "changed",
+    ] {
+        let (ctx, mut app, mut original) = desktop();
+        let mut peer = stage_branch(&ctx, &mut app, folder);
+        let (id, method, _) = peer.next().unwrap();
+        let mut source = admin_snapshot("source", folder, case == "elevated");
+        if case == "busy" {
+            source["running"] = json!(true);
+        } else if case == "project" {
+            source["session"]["cwd"] = json!("elsewhere");
+        }
+        peer.reply(id, &method, Ok(source));
+        app.poll_scope(&ctx);
+        if !matches!(case, "busy" | "elevated" | "project") {
+            let (id, method, _) = peer.next().unwrap();
+            assert_eq!(method, "fork_at_turn");
+            if case == "lost" {
+                peer.push(Notice::Offline("lost reply".into()));
+            } else {
+                let source = if case == "source" { "wrong" } else { "source" };
+                peer.reply(
+                    id,
+                    &method,
+                    Ok(json!({"source_session_id":source,"session_id":"child"})),
+                );
+            }
+            app.poll_scope(&ctx);
+        }
+        if matches!(case, "child" | "changed") {
+            let (id, method, _) = peer.next().unwrap();
+            if case == "changed" {
+                app.conversation
+                    .frame(&json!({"event":"turn_start","session":"source","turn_id":"t2"}));
+            }
+            peer.reply(
+                id,
+                &method,
+                Ok(admin_snapshot("child", folder, case == "child")),
+            );
+            app.poll_scope(&ctx);
+        }
+        assert!(peer.next().is_none(), "{case}");
+        assert!(app.admin_active() && app.scope.pending.is_none(), "{case}");
+        assert_eq!(app.session, "source");
+        assert_eq!(app.draft, "keep this");
+        assert!(!app.error.is_empty(), "{case}");
+        let probe = app.request("ping", json!({})).unwrap();
+        assert!(std::iter::from_fn(|| original.next())
+            .any(|(id, method, _)| id == probe && method == "ping"));
+    }
+}
+
+#[test]
 fn admin_authorized_first_send_requires_the_same_draft_and_empty_history() {
     for (changed, existing) in [(true, false), (false, true), (false, false)] {
         let (ctx, mut app, _original) = desktop();

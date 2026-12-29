@@ -30,6 +30,16 @@ impl WindowsAccessHint {
     }
 }
 
+/// Conditional advice only. A shell exit cannot establish which program
+/// returned the code, or whether the requested files are present.
+pub fn robocopy_summary(code: i32) -> Option<&'static str> {
+    match code {
+        3 => Some(" If Robocopy returned 3, it reports copies and extra destination entries. Check the destination before retrying."),
+        1 | 2 | 4..=7 => Some(" If this code came from Robocopy, it is below its failure threshold of 8. Check the destination before retrying."),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileChecks {
     NoneRequested,

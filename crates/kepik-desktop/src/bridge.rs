@@ -224,7 +224,18 @@ impl Bridge {
     /// Enqueuing a request never means that the daemon accepted it. Wait for
     /// the matching Response and use turn events for actual completion.
     pub fn request(&self, method: &str, params: Value) -> Result<u64, String> {
-        if self.offline.get() {
+        self.request_via(self, method, params)
+    }
+
+    /// The window owns a single request sequence, even when a settings
+    /// operation uses its own non-elevated connection.
+    pub(super) fn request_via(
+        &self,
+        target: &Bridge,
+        method: &str,
+        params: Value,
+    ) -> Result<u64, String> {
+        if self.offline.get() || target.offline.get() {
             return Err(DISCONNECTED.into());
         }
         if !params.is_object() {
@@ -234,7 +245,8 @@ impl Bridge {
         let next = id
             .checked_add(1)
             .ok_or("Request ID limit reached. Reopen the conversation.")?;
-        self.requests
+        target
+            .requests
             .try_send(Request {
                 id,
                 method: method.to_owned(),

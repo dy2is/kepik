@@ -56,6 +56,8 @@ enum Destination {
     Resume(String),
     /// Copy the completed prefix of a folderless conversation once.
     Continue(String),
+    /// Fork the selected reply on a normal daemon in the same project.
+    Branch { source: String, turn: String },
 }
 
 pub(super) struct Pending {
@@ -71,8 +73,7 @@ pub(super) enum AdminChange {
 }
 
 impl AdminChange {
-    fn accepts(&self, snapshot: &Value, sid: &str) -> bool {
-        let p = &snapshot["permissions"];
+    fn idle(snapshot: &Value, sid: &str) -> bool {
         snapshot["running"] == false
             && snapshot["recovery_required"] == false
             && snapshot["view_only"] != true
@@ -89,7 +90,12 @@ impl AdminChange {
                     )
                 })
             })
-            && p["session_id"] == sid
+            && snapshot["permissions"]["session_id"] == sid
+    }
+
+    fn accepts(&self, snapshot: &Value, sid: &str) -> bool {
+        let p = &snapshot["permissions"];
+        Self::idle(snapshot, sid)
             && match self {
                 Self::Enter(draft) => {
                     p["administrator"] == true
@@ -178,15 +184,18 @@ impl Pending {
                         );
                         Ok(Progress::Waiting)
                     }
+                    Destination::Branch { source, .. } => self.attach(source.clone()),
                     Destination::Resume(sid) if !sid.starts_with('@') => self.attach(sid.clone()),
                     _ => Ok(Progress::Activate(None)),
                 }
             }
             (Stage::Forking(expected), Notice::Response { id, method, result })
-                if id == *expected && method == "continue_in_project" =>
+                if id == *expected =>
             {
-                let Destination::Continue(source) = &self.plan.destination else {
-                    return Err(incomplete());
+                let source = match &self.plan.destination {
+                    Destination::Continue(source) if method == "continue_in_project" => source,
+                    Destination::Branch { source, .. } if method == "fork_at_turn" => source,
+                    _ => return Err(incomplete()),
                 };
                 let reply = result?;
                 let child = reply["session_id"]
@@ -211,6 +220,22 @@ impl Pending {
                         .is_some_and(|change| !change.accepts(&snapshot, sid))
                 {
                     return Err(incomplete());
+                }
+                if let Destination::Branch { source, turn } = &self.plan.destination {
+                    if !AdminChange::idle(&snapshot, sid)
+                        || snapshot["permissions"]["administrator"] != false
+                    {
+                        return Err(incomplete());
+                    }
+                    if sid == source {
+                        // The daemon validates the selected completed turn. Only
+                        // the normal connection can create or open the branch.
+                        self.stage = Stage::Forking(self.bridge.request(
+                            "fork_at_turn",
+                            json!({"session_id":source,"turn_id":turn,"boundary":"after"}),
+                        )?);
+                        return Ok(Progress::Waiting);
+                    }
                 }
                 Ok(Progress::Activate(Some(snapshot)))
             }
@@ -596,6 +621,39 @@ impl Desktop {
         ctx.request_repaint();
     }
 
+    fn branch_source_active(&self, source: &str, root: Option<&Path>) -> bool {
+        self.elevation.paired()
+            && self.admin_active()
+            && self.project.is_some()
+            && self.project.as_deref() == root
+            && self.session == source
+            && self.conversation.session_id() == source
+            && !self.conversation.busy()
+            && !self.conversation.blocked()
+    }
+
+    fn branch_plan(&self, turn: String) -> Option<Proposal> {
+        if turn.is_empty() || !self.branch_source_active(&self.session, self.project.as_deref()) {
+            return None;
+        }
+        Some(Proposal {
+            root: self.project.clone(),
+            destination: Destination::Branch {
+                source: self.session.clone(),
+                turn,
+            },
+            back: None,
+        })
+    }
+
+    pub(super) fn branch_from_admin(&mut self, ctx: &Context, turn: String) {
+        let Some(plan) = self.branch_plan(turn) else {
+            self.error = tr("Could not open this branch.").into();
+            return;
+        };
+        self.begin_scope(ctx, plan);
+    }
+
     pub(super) fn begin_admin_change(&mut self, ctx: &Context, change: AdminChange) {
         if !self.can_navigate()
             || self.library.has_running()
@@ -659,6 +717,7 @@ impl Desktop {
             root, destination, ..
         } = pending.plan;
         std::mem::replace(&mut self.bridge, pending.bridge).retire();
+        self.standard_settings.retire();
         // Request IDs belong to one worker. Do not associate a late reply with
         // a request made to the previous daemon, even when both use ID 1.
         self.scope = Transition::default();
@@ -687,7 +746,9 @@ impl Desktop {
             match destination {
                 Destination::Blank { carry } => self.activate_blank("", root, carry),
                 Destination::Resume(id) => self.activate_blank(&id, root, false),
-                Destination::Continue(_) => unreachable!("a continuation always needs a snapshot"),
+                Destination::Continue(_) | Destination::Branch { .. } => {
+                    unreachable!("a copy always needs a snapshot")
+                }
             }
         }
         self.settings(json!({"op":"status"}));
@@ -719,6 +780,13 @@ impl Desktop {
         let Some(mut pending) = self.scope.pending.take() else {
             return;
         };
+        if let Destination::Branch { source, .. } = &pending.plan.destination {
+            if !self.branch_source_active(source, pending.plan.root.as_deref()) {
+                pending.bridge.retire();
+                self.error = tr("Could not open this branch.").into();
+                return;
+            }
+        }
         for _ in 0..64 {
             let Some(notice) = pending.bridge.poll() else {
                 self.scope.pending = Some(pending);

@@ -550,11 +550,18 @@ impl Accounts {
         .map_err(|_| invalid("ChatGPT is renewing access. Try again shortly."))?
     }
 
-    pub async fn prepare_chatgpt_catalog(&self) -> io::Result<()> {
+    pub async fn prepare_chatgpt_catalog(&self, allow_browser_login: bool) -> io::Result<()> {
         let pool = self.pool("chatgpt")?;
         match pool.current() {
             Some(p) if p.account().is_some_and(Account::valid) => {}
             Some(_) => self.await_renewal().await?,
+            // Check the same snapshot used for the login decision. The last
+            // profile can have been removed while the picker was open.
+            None if pool.accounts.is_empty() && !allow_browser_login => {
+                return Err(invalid(
+                    "Connect ChatGPT on Kepik Desktop first, then reopen this provider.",
+                ));
+            }
             None if pool.accounts.is_empty() => self.add_account("chatgpt", None, true).await?,
             None => return Err(invalid("Choose a ChatGPT account first.")),
         }

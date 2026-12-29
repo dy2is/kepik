@@ -5,13 +5,20 @@
     {
       "id": "desktop.windows_elevation",
       "owner": "kepik-desktop + kepik-daemon",
-      "contract": "Offer Admin for one idle conversation. A saved preference preselects it on first send. A failed command can offer a warning but cannot authorize a launch or replay the command. After confirmation, request Windows consent for a dedicated daemon. Verify the two processes and the same Windows account over a private pipe, then check the project, chat and effective Full access before switching. Send only an unchanged, explicitly authorized first draft. End the grant on chat switch or return to standard access. Persist neither credentials nor elevation.",
+      "contract": "Offer Admin for one idle conversation. A saved preference preselects it on first send. Remember the warning in this window. A failed command can offer a button but cannot authorize a launch or replay the command. Windows controls consent for a dedicated daemon. Verify the two processes and the same Windows account over a private pipe, then check the project, chat and effective Full access before switching. Send only an unchanged, explicitly authorized first draft. Keep model catalogs and switching on the attached chat. Route account edits and default permissions to a standard worker with no workspace. End the grant on chat switch, successful branch or return to standard access. Persist neither Windows credentials nor elevation.",
       "paths": [
         "crates/kepik-desktop/src/elevation.rs",
         "crates/kepik-desktop/src/elevation/native.rs",
         "crates/kepik-desktop/src/main.rs",
         "crates/kepik-desktop/src/bridge.rs",
         "crates/kepik-desktop/src/bridge/admin.rs",
+        "crates/kepik-desktop/src/standard_settings.rs",
+        "crates/kepik-desktop/src/models.rs",
+        "crates/kepik-desktop/src/permissions.rs",
+        "crates/kepik-desktop/src/preferences/access.rs",
+        "crates/kepik-desktop/src/panels.rs",
+        "crates/kepik-daemon/src/daemon/settings.rs",
+        "crates/kepik-daemon/src/daemon/settings/profiles.rs",
         "crates/kepik-desktop/src/scope.rs",
         "crates/kepik-desktop/src/permissions/selector.rs",
         "crates/kepik-desktop/src/preferences/admin.rs",
@@ -37,9 +44,19 @@
         "preferences::admin::tests::admin_default_merges_across_standard_and_elevated_windows",
         "daemon::admin_session::tests::admin_channel_binds_attachments_and_effects_to_one_existing_session",
         "daemon::admin_session::tests::admin_socket_attaches_one_chat_without_changing_its_saved_mode",
-        "elevation::tests::admin_default_waits_for_first_send_and_never_follows_a_chat_switch"
+        "elevation::tests::admin_default_waits_for_first_send_and_never_follows_a_chat_switch",
+        "elevation::tests::admin_warning_confirmation_is_per_window_and_never_sets_the_default",
+        "models::tests::admin_model_picker_retries_refreshes_and_switches_in_the_current_chat",
+        "standard_settings::tests::admin_account_requests_keep_their_own_cancellation_and_ignore_stale_replies",
+        "standard_settings::tests::admin_default_change_keeps_current_chat_elevated",
+        "standard_settings::tests::admin_chat_does_not_lose_access_when_saving_defaults_fails",
+        "standard_settings::tests::account_changes_preserve_the_admin_reference_folder_and_step_limit",
+        "standard_settings::tests::account_worker_failure_does_not_disconnect_the_admin_chat",
+        "scope::tests::admin_branch_switches_only_after_the_normal_worker_attaches_the_child",
+        "scope::tests::failed_admin_branch_keeps_the_source_draft_and_connection_without_retrying",
+        "daemon::admin_session::tests::admin_socket_opens_refreshes_and_switches_models_only_in_the_attached_chat"
       ],
-      "negative_control": "A cancelled warning must leave the draft intact. Reject a mismatched or absent session ID, a second conversation, a pending turn, a global permission change, and an administrator handshake with only file access. A changed draft or nonempty history must prevent first send. A stale preference save cannot grant access, and an offline or different chat cannot display the confirmed grant.",
+      "negative_control": "A cancelled warning must leave the draft intact. Reject a mismatched or absent session ID, a second conversation, a pending turn, a global permission change on the elevated pipe, and an administrator handshake with only file access. A changed draft or nonempty history must prevent first send. A stale preference save cannot grant access. A detached chat cannot switch models. A stale account reply cannot satisfy a new picker request. A failed branch must keep the original connection.",
       "cost": "M",
       "removal_condition": "Replace when a platform mechanism provides equivalent revocable, visible, same-account elevation for a single conversation without a reusable endpoint."
     },
@@ -1182,6 +1199,29 @@
       "negative_control": "Omitting the history filter yields DroppedSeat on a reasoning-only stop. Retaining a late result as the receipt of a prior exchange fails the pairing test. independent_or_distinct_failures_are_never_collapsed rejects grouping across a provider request, including requests without IDs.",
       "cost": "S",
       "removal_condition": "Retire the filter when history construction guarantees a transmissible payload for every cache candidate and still respects receipt boundaries. Retire presentation grouping when a common incident view preserves per-turn identities and distinct failures."
+    },
+    {
+      "id": "context.receipt_recovery",
+      "owner": "kepik-core",
+      "contract": "Track the active model budget on each assembled request. Under pressure keep typed outcomes distinct from quoted output, flag plans older than later tool activity, reuse only verified session cursors and search the same redacted bytes that read serves.",
+      "paths": [
+        "crates/kepik-core/src/engine/context_pipeline.rs",
+        "crates/kepik-core/src/memory/context_assembly.rs",
+        "crates/kepik-core/src/memory/pager.rs",
+        "crates/kepik-core/src/memory/workstate_render.rs",
+        "crates/kepik-core/src/tools/runtime/command.rs"
+      ],
+      "tests": [
+        "engine::context_pipeline::scratch_writer_tests::context_budget_distinguishes_environment_model_and_fallback_per_assembly",
+        "memory::context_assembly::tests::native_episode_preserves_diagnostics_and_subsequent_observations_in_the_inline_budget",
+        "memory::context_assembly::tests::shrink_preserves_catalog_json_and_original_archive_cursor_across_floors",
+        "memory::workstate_render::tests::native_plan_recency_tracks_dispatch_without_claiming_effects",
+        "memory::pager::tests::scratch_pages_reopen_original_cursor_without_wrapping_a_read_in_another_spill",
+        "tools::runtime::tests::scratch_grep_checks_scope_digest_redaction_and_match_limit"
+      ],
+      "negative_control": "Remove the digest comparison to expose same-size replacement or skip the executed check to treat a rejected tool call as a later dispatch.",
+      "cost": "M",
+      "removal_condition": "Remove when a single journal projection provides the same bounded recovery, typed provenance and verified read cursors."
     },
     {
       "id": "context.spine_default",

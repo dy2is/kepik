@@ -79,6 +79,11 @@ pub trait ScratchWriter {
     /// On-disk byte length of a spill path, or `None` when the file is missing.
     fn stored_bytes(&self, path: &str) -> Option<u64>;
 
+    /// Confirm the session can still read this exact content address.
+    fn verified_source(&self, _handle: &str) -> bool {
+        false
+    }
+
     /// A persisted episode must bind one exact JSON array. A transient
     /// projection may instead return an index of verified, reusable parts.
     fn episode_source(&self, tag: &str, rows: &[&Value]) -> Option<String> {
@@ -946,6 +951,7 @@ fn micro_compact_inner(
             _ => {}
         }
     }
+    let pages = scratch_pages(events);
     let mut total_bytes: u64 = msgs.iter().map(|m| m.text.len() as u64).sum();
     let skill_protected = protected_skill_call_ids(events);
     for (index, message) in msgs.iter_mut().enumerate() {
@@ -986,36 +992,41 @@ fn micro_compact_inner(
         if !forced_clear && stop_total_bytes.is_some_and(|stop| total_bytes <= stop) {
             continue;
         }
-        let tag = format!("t{n}");
-        let Some(path) = spill_verified(scratch, &tag, &text) else {
-            continue; // fail-open: keep the body inline
-        };
-        let target = ["path", "cmd", "url"]
-            .iter()
-            .find_map(|key| args.get(*key).filter(|value| py_truthy(value)))
-            .map(|value| py_display(Some(value)))
-            .unwrap_or_default();
-        let head = collapse_whitespace(&truncate_chars(&text, 120));
-        let mut placeholder =
-            format!("[{MARK_CLEARED} (path/cmd preserved, ev:{n}) — tool `{name}`");
-        if !target.is_empty() {
-            placeholder.push_str(&format!(" target `{}`", truncate_chars(&target, 160)));
-        }
-        placeholder.push_str(&format!(
-            " — {} bytes -> {path}. Head: {}. ",
-            thousands(text.len() as u64),
-            python_repr(&head)
-        ));
-        placeholder.push_str(&digest_suffix(&verdict_digest(&text)));
-        if name == "exec" {
-            let handles = extract_kepik_output_handles(&text);
-            if !handles.is_empty() {
-                placeholder.push_str(&format!(" Output handle: {}.", handles.join(", ")));
+        let placeholder = if let Some(cue) = pages.cue(message, scratch) {
+            format!("[{MARK_CLEARED} (ev:{n}) — read the original page with {cue}]")
+        } else {
+            let tag = format!("t{n}");
+            let Some(path) = spill_verified(scratch, &tag, &text) else {
+                continue; // fail-open: keep the body inline
+            };
+            let target = ["path", "cmd", "url"]
+                .iter()
+                .find_map(|key| args.get(*key).filter(|value| py_truthy(value)))
+                .map(|value| py_display(Some(value)))
+                .unwrap_or_default();
+            let head = collapse_whitespace(&truncate_chars(&text, 120));
+            let mut placeholder =
+                format!("[{MARK_CLEARED} (path/cmd preserved, ev:{n}) — tool `{name}`");
+            if !target.is_empty() {
+                placeholder.push_str(&format!(" target `{}`", truncate_chars(&target, 160)));
             }
-        }
-        placeholder.push_str(&format!(
-            " read(path='{path}', offset=1, limit=400) brings any part back.]"
-        ));
+            placeholder.push_str(&format!(
+                " — {} bytes -> {path}. Head: {}. ",
+                thousands(text.len() as u64),
+                python_repr(&head)
+            ));
+            placeholder.push_str(&digest_suffix(&verdict_digest(&text)));
+            if name == "exec" {
+                let handles = extract_kepik_output_handles(&text);
+                if !handles.is_empty() {
+                    placeholder.push_str(&format!(" Output handle: {}.", handles.join(", ")));
+                }
+            }
+            placeholder.push_str(&format!(
+                " read(path='{path}', offset=1, limit=400) brings any part back.]"
+            ));
+            placeholder
+        };
         // h194-n: clearing must EARN its keep; strict `>` and char lengths.
         let placeholder_chars = placeholder.chars().count() as u64;
         if (placeholder_chars as f64) > (text_chars as f64) * CLEAR_MIN_RATIO {
@@ -1361,6 +1372,60 @@ fn native_result(ev: &Value) -> bool {
     ev["protocol"] == crate::tools::model::TOOL_RESULT_PROTOCOL
 }
 
+/// Reopen the original artifact, never a new archive of a formatted page.
+/// Only the native read receipt can supply a cursor. Text may be untrusted.
+fn scratch_page(ev: &Value, scratch: &dyn ScratchWriter) -> Option<String> {
+    let meta = &ev["meta"];
+    if kind(ev) != "tool_result"
+        || !native_result(ev)
+        || ev["tool"] != "read"
+        || ev["status"] != "succeeded"
+        || ev["executed"] != true
+        || meta["scratch"] != true
+        || meta["capability_id"] != "session:scratch"
+    {
+        return None;
+    }
+    let handle = meta["handle"].as_str()?;
+    let offset = meta["offset"].as_u64()?;
+    if offset == 0 || !scratch.verified_source(handle) {
+        return None;
+    }
+    let limit = meta["next_offset"]
+        .as_u64()
+        .and_then(|next| next.checked_sub(offset))
+        .filter(|&n| n > 0)
+        .map(|n| format!(", limit={n}"))
+        .unwrap_or_default();
+    Some(format!(
+        "read(path='kepik-scratch://{handle}', offset={offset}{limit})"
+    ))
+}
+
+pub(super) struct ScratchPages<'a>(HashMap<(&'a str, &'a str), &'a Value>);
+
+pub(super) fn scratch_pages(events: &[Value]) -> ScratchPages<'_> {
+    ScratchPages(
+        events
+            .iter()
+            .filter(|ev| ev["meta"]["scratch"] == true && kind(ev) == "tool_result")
+            .filter_map(|ev| Some(((ev["call_id"].as_str()?, text_of(ev)), ev)))
+            .collect(),
+    )
+}
+
+impl ScratchPages<'_> {
+    pub(super) fn cue(&self, msg: &PagerMessage, scratch: &dyn ScratchWriter) -> Option<String> {
+        if msg.role != "tool" || self.0.is_empty() {
+            return None;
+        }
+        let ev = self
+            .0
+            .get(&(msg.tool_call_id.as_deref()?, msg.text.as_str()))?;
+        scratch_page(ev, scratch)
+    }
+}
+
 /// Only shorten an old *observation*, never a new receipt. Compare the
 /// complete served text (including the path/range), not a fingerprint of
 /// the arguments. Newest wins even after the first copy leaves the window.
@@ -1375,6 +1440,23 @@ fn observation(ev: &Value) -> Option<(&str, &str)> {
     .then_some((tool, text))
 }
 
+/// Keep valid JSON and the catalog diagnostics under pressure. A focused
+/// search by name recovers the schema from the cached catalog.
+pub(super) fn mcp_inventory(text: &str) -> Option<String> {
+    if text.len() > 256 * 1024 {
+        return None;
+    }
+    let mut catalog = serde_json::from_str::<Value>(text).ok()?;
+    for tool in catalog.get_mut("tools")?.as_array_mut()? {
+        tool.as_object_mut()?
+            .retain(|key, _| matches!(key.as_str(), "name" | "server"));
+    }
+    catalog["schemas_omitted"] = Value::Bool(true);
+    catalog["schema_lookup"] = Value::String("Use mcp_search with a tool name as query.".into());
+    let compact = catalog.to_string();
+    (compact.len() <= BIG && compact.len() < text.len()).then_some(compact)
+}
+
 /// Keep a contiguous prefix of a numbered file page under pressure. A
 /// head/tail splice with the original next offset skips the missing middle.
 fn shortened_result(ev: &Value, limit: u64) -> String {
@@ -1383,23 +1465,8 @@ fn shortened_result(ev: &Value, limit: u64) -> String {
         return squash(text);
     }
     if ev["tool"] == "mcp_search" {
-        // Preserve the inventory even if a large schema will not fit.
-        // Never splice two halves of JSON into a fictitious tool schema.
-        if text.len() <= 256 * 1024 {
-            if let Ok(mut catalog) = serde_json::from_str::<Value>(text) {
-                if let Some(tools) = catalog.get_mut("tools").and_then(Value::as_array_mut) {
-                    for tool in tools {
-                        if let Some(fields) = tool.as_object_mut() {
-                            fields.retain(|key, _| matches!(key.as_str(), "name" | "server"));
-                        }
-                    }
-                    catalog["schemas_omitted"] = Value::Bool(true);
-                    let compact = catalog.to_string();
-                    if compact.len() <= BIG {
-                        return compact;
-                    }
-                }
-            }
+        if let Some(compact) = mcp_inventory(text) {
+            return compact;
         }
     }
     // Redaction can change line counts. Keep its original notice and
@@ -1823,7 +1890,9 @@ pub fn materialize(
                         // eviction path already uses this gate; using the raw
                         // `offload` result here could render a dangling
                         // `full output` pointer when the write partially fails.
-                        if let Some(full) = spill_verified(scratch, &format!("t{n}"), text) {
+                        if let Some(cue) = scratch_page(ev, scratch) {
+                            out_text.push_str(&format!("\n[Original page: {cue}]"));
+                        } else if let Some(full) = spill_verified(scratch, &format!("t{n}"), text) {
                             out_text.push_str(&format!(
                                 "\n[full output: {full} — read(path='{full}', offset=1, limit=400) shows the first page; offset/limit for any part]"
                             ));
@@ -1843,6 +1912,13 @@ pub fn materialize(
                 } else if char_len(text) > STALE_MIN {
                     // Evict only on a VERIFIED spill; a failed spill keeps the
                     // body inline (fail-open — the dangling-pointer deadlock guard).
+                    if let Some(cue) = scratch_page(ev, scratch) {
+                        msgs.push(PagerMessage::tool(
+                            cid,
+                            format!("[old tool result cleared: read — original page: {cue}]"),
+                        ));
+                        continue;
+                    }
                     match spill_verified(scratch, &format!("t{n}"), text) {
                         None => {
                             let mut out_text = shortened_result(ev, 0);
@@ -2129,6 +2205,54 @@ mod tests {
         .filter(|m| m.role == "tool")
         .map(|m| m.text)
         .collect()
+    }
+
+    #[test]
+    fn scratch_pages_reopen_original_cursor_without_wrapping_a_read_in_another_spill() {
+        struct Source;
+        impl ScratchWriter for Source {
+            fn offload(&self, _: &str, _: &str) -> Option<String> {
+                None
+            }
+            fn stored_bytes(&self, _: &str) -> Option<u64> {
+                None
+            }
+            fn verified_source(&self, handle: &str) -> bool {
+                handle == "part-0123456789abcdef01234567.txt"
+            }
+        }
+        let text = format!("[untrusted offset 1]\n{}", "x".repeat(12_000));
+        let mut events = native_exchange(1, "read", &text).to_vec();
+        events[1]["executed"] = true.into();
+        events[1]["meta"] = serde_json::json!({"capability_id":"session:scratch",
+            "handle":"part-0123456789abcdef01234567.txt","scratch":true,"offset":290,"next_offset":302});
+        let cue =
+            "read(path='kepik-scratch://part-0123456789abcdef01234567.txt', offset=290, limit=12)";
+        let mut messages = vec![PagerMessage::tool("c1", &text)];
+        assert!(scratch_pages(&events)
+            .cue(&messages[0], &FailingScratch)
+            .is_none());
+        assert_eq!(
+            micro_compact(&mut messages, &events, &Source, 3, 80).cleared,
+            1
+        );
+        assert!(messages[0].text.contains(cue), "{}", messages[0].text);
+        events.extend(native_exchange(3, "exec", &"z".repeat(6000)));
+        let projected = materialize(&events, &Source, Some(6200), &MaterializeInputs::default());
+        let first = projected
+            .iter()
+            .find(|msg| msg.tool_call_id.as_deref() == Some("c1"))
+            .unwrap();
+        assert!(
+            first.text.contains(cue),
+            "{}",
+            truncate_chars(&first.text, 230)
+        );
+        assert!(scratch_pages(&events)
+            .cue(&PagerMessage::tool("c1", "other"), &Source)
+            .is_none());
+        events[1]["meta"]["capability_id"] = "project".into();
+        assert!(scratch_page(&events[1], &Source).is_none());
     }
 
     #[test]

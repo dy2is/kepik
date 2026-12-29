@@ -264,6 +264,17 @@ impl Desktop {
             self.settings(json!({"op":"connect","provider":id}));
         }
     }
+    fn reload_models(&mut self, source: &str) {
+        // A refresh retains a visible catalog on failure. With no catalog
+        // yet, retry the initial load so its error stays visible and retryable.
+        if !self.accounts.models.is_empty() && !source.is_empty() && self.accounts.is_custom() {
+            self.settings(
+                json!({"op":"connect","provider":source,"refresh":true,"manual_reload":true}),
+            );
+        } else {
+            self.fetch_models(source);
+        }
+    }
     fn select_model(&mut self, model: &str) {
         let Some(source) = self.picker.source.as_deref() else {
             return;
@@ -574,7 +585,13 @@ impl Desktop {
                 let search_w = (ui.available_width() - 38.).max(80.);
                 let search = ui
                     .allocate_ui(vec2(search_w, 34.), |ui| {
-                        compact_search(ui, t, search_w, &mut self.accounts.query, tr("Search models"))
+                        compact_search(
+                            ui,
+                            t,
+                            search_w,
+                            &mut self.accounts.query,
+                            tr("Search models"),
+                        )
                     })
                     .inner;
                 if std::mem::take(&mut self.picker.focus) {
@@ -590,14 +607,15 @@ impl Desktop {
                 )
                 .clicked()
                 {
-                    if self.accounts.is_custom() && !source.is_empty() {
-                        self.settings(json!({"op":"connect","provider":source,"refresh":true,"manual_reload":true}));
-                    } else {
-                        self.fetch_models(&source);
-                    }
+                    self.reload_models(&source);
                 }
             });
         });
+        // A failed lookup says nothing about how many models exist. Keep
+        // Back and Reload above, without a second, contradictory empty state.
+        if self.accounts.models.is_empty() && !self.accounts.message.is_empty() {
+            return;
+        }
         ui.add_space(4.);
         let q = self.accounts.query.trim().to_lowercase();
         ui.spacing_mut().scroll.dormant_handle_opacity = 0.42;
@@ -1169,6 +1187,97 @@ mod tests {
             assert!(app.draft.is_empty());
             assert_eq!(app.drafts[&scratch], "unpublished");
         }
+    }
+
+    #[test]
+    fn admin_model_picker_retries_refreshes_and_switches_in_the_current_chat() {
+        let (bridge, mut peer) = bridge::fixture::pair();
+        let ctx = Context::default();
+        design::fonts(&ctx);
+        let project = Some(PathBuf::from("Project"));
+        let mut app = Desktop::with_bridge(&ctx, project.clone(), bridge, Preferences::default());
+        app.online = true;
+        app.accept_snapshot(
+            &json!({
+                "session":{"session_id":"here","cwd":"Project","folderless":false,"model":"old"},
+                "permissions":{"mode":"full_access","administrator":true},
+                "attached":true,"running":false,"live_tail":[],"replay":[],"queue":[],"pending_gates":[]
+            }),
+            project,
+            false,
+        );
+        app.elevation.bind("here");
+        app.draft = "unsent".into();
+        app.accounts.info = json!({"presets":[{
+            "id":"custom-lab","label":"Lab","origin":"fixture","custom":true,"anonymous":true
+        }]});
+        app.start_picker();
+        let (id, method, catalog) = peer.next().unwrap();
+        assert_eq!(method, "settings");
+        assert_eq!(catalog, json!({"op":"connect","provider":"custom-lab"}));
+        app.back();
+        let (cancel, method, request) = peer.next().unwrap();
+        assert_eq!(method, "settings");
+        assert_eq!(request, json!({"op":"cancel_pending","request_id":id}));
+        app.start_picker();
+        let (next, method, request) = peer.next().unwrap();
+        assert_eq!(request, catalog);
+        peer.reply(id, &method, Ok(json!({"models":[{"id":"stale"}]})));
+        peer.reply(cancel, &method, Ok(json!({})));
+        peer.reply(next, &method, Err("Catalog failed.".into()));
+        app.receive(&ctx);
+        assert!(app.accounts.models.is_empty());
+        let output = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(344.);
+                app.model_picker(ui, 360.);
+            });
+        });
+        let visible = |label: &str| {
+            output
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, Shape::Text(txt) if txt.galley.job.text == label))
+        };
+        assert!(visible("Catalog failed.") && visible(ic::ARROW_CLOCKWISE));
+        assert!(!visible(tr("No models available.")));
+
+        app.reload_models("custom-lab");
+        let (retry, method, request) = peer.next().unwrap();
+        assert_eq!(request, catalog);
+        peer.reply(retry, &method, Ok(json!({"models":[{"id":"old"}]})));
+        app.receive(&ctx);
+        assert!(app.accounts.message.is_empty());
+        app.reload_models("custom-lab");
+        let (refresh, method, request) = peer.next().unwrap();
+        assert_eq!(request["provider"], "custom-lab");
+        assert_eq!(request["op"], "connect");
+        assert_eq!(request["refresh"], true);
+        assert_eq!(request["manual_reload"], true);
+        peer.reply(refresh, &method, Ok(json!({"models":[{"id":"new"}]})));
+        app.receive(&ctx);
+        app.select_model("new");
+        let (choice, method, request) = peer.next().unwrap();
+        assert_eq!(method, "settings");
+        assert_eq!(
+            request,
+            json!({"op":"switch_model","provider":"custom-lab","session_id":"here","model":"new"})
+        );
+        peer.reply(
+            choice,
+            &method,
+            Ok(json!({"accepted":true,"session_id":"here","model":"new",
+                      "connection_name":"Custom · Lab","custom_provider_id":"custom-lab"})),
+        );
+        app.receive(&ctx);
+        assert!(app.admin_active());
+        assert_eq!(app.session, "here");
+        assert_eq!(app.draft, "unsent");
+        assert_eq!(app.model, "new");
+        assert_eq!(app.panel, None);
+        let (_, method, request) = peer.next().unwrap();
+        assert_eq!(method, "reasoning");
+        assert_eq!(request["session_id"], "here");
     }
 
     #[test]

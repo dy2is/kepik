@@ -57,22 +57,27 @@ Commands can change protected files and security settings for everyone on
 the PC. Use this only with trusted content. High-risk actions still require
 separate approval.
 
-- **Existing chat.** Wait for work to finish, choose **Admin** under the
-  composer, review the warning and choose **Continue to Windows**. A failed
-  command can also offer **Request administrator access** in its details.
-  The change keeps your conversation open and leaves the draft unsent.
-  Check which steps already ran before asking for the blocked step again.
-  Kepik never replays the failed command automatically.
-- **New chat.** Choose **Admin** before sending. **Admin on send** means
-  the request is pending. On the first send, review the warning and choose
-  **Authorize and send**. Kepik sends the unchanged draft only after it
-  verifies administrator access for that chat. Cancellation keeps your
-  draft and previous permissions.
+- **Existing chat.** Choose **Admin** under the composer once the current
+  reply finishes. Confirm the warning the first time in this window. A
+  command that reports a Windows permission error can offer **Request
+  administrator access** in its details. The error alone never opens a
+  dialog. The draft stays unsent and failed commands are never replayed.
+- **New chat.** Select **Admin** before sending. **Admin on send** means
+  the request is pending. Kepik sends the unchanged draft only after
+  Windows grants access and Kepik verifies the chat and its empty history.
+  Cancelling keeps your draft and previous permissions.
 - **Default for new chats.** Under **Settings → Project and tools → Windows
   administrator**, enable **Offer Admin for new chats** and confirm
-  **Use for new chats**. This option starts off. It preselects **Admin on
-  send** for new chats with a workspace and tool access. You can still
-  choose a standard mode. Opening Desktop never triggers this request.
+  **Use for new chats**. The first send in each new chat with workspace
+  tools goes straight to Windows consent. Select a standard mode before
+  sending to skip the prompt. Desktop starts normally.
+
+Changing models, reloading the catalog, editing a message, setting the step
+limit and choosing a reference folder keep Admin active. If catalog loading
+fails, use **Reload** in the picker. Account changes and global defaults use
+an on-demand standard worker without a project, tools or an attached chat.
+Launch settings take effect on the next standard connection. A branch opens
+in standard mode. A failed handoff keeps the original chat and draft.
 
 Windows controls the [User Account Control (UAC) prompt](https://learn.microsoft.com/en-us/windows/security/application-security/application-control/user-account-control/how-it-works)
 each time Kepik starts an administrator daemon. The daemon must run under

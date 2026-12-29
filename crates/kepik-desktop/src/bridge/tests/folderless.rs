@@ -397,6 +397,38 @@ fn completed(bridge: &Bridge, sid: &Value, prompt: &str) -> Value {
 
 #[test]
 #[ignore = "requires KEPIK_DESKTOP_TEST_DAEMON pointing at a built sibling daemon"]
+fn owned_daemon_standard_settings_without_a_project_or_chat() {
+    let home = tempfile::tempdir().unwrap();
+    let worker = Bridge::launch(
+        None,
+        egui::Context::default(),
+        Ok(test_command(home.path())),
+    );
+    assert!(matches!(receive(&worker), Notice::Ready));
+    let report = rpc(&worker, "capabilities", json!({})).unwrap();
+    assert_eq!(report["effects_posture"], "off");
+    assert_eq!(report["folderless"], true);
+    let status = rpc(&worker, "settings", json!({"op":"status"})).unwrap();
+    assert!(status["presets"].is_array());
+    let saved = rpc(
+        &worker,
+        "permissions",
+        json!({
+            "scope":"global","mode":"ask","allow_network_in_auto":false
+        }),
+    )
+    .unwrap();
+    assert_eq!(saved["mode"], "ask");
+    let report = rpc(&worker, "capabilities", json!({})).unwrap();
+    assert_eq!(report["effects_posture"], "off");
+    assert!(rpc(&worker, "sessions", json!({})).unwrap()["sessions"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+#[ignore = "requires KEPIK_DESKTOP_TEST_DAEMON pointing at a built sibling daemon"]
 fn owned_daemon_folderless_recovery_after_a_dropped_turn() {
     let home = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

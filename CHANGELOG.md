@@ -2,6 +2,18 @@
 
 All notable changes to Kepik are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [Windows Preview 0.6.0.82](https://github.com/dy2is/kepik/releases/tag/preview-0.6.0.82)
+
+### Fixed
+
+- Open, search, refresh and switch models in an Admin chat without closing the chat or giving up its Windows access. A failed catalog request now offers a retry without claiming that the catalog is empty.
+- Manage accounts and change default permissions from the same window. Kepik runs these changes as the regular Desktop user. The active chat keeps Admin access, its draft and its local settings.
+- A failed command offers an inline action instead of opening a dialog. Kepik remembers its warning acknowledgement for the window. Choosing Admin by default for new chats skips that extra warning on first send. Windows still handles consent for each new administrator daemon.
+- Edit a message in place, adjust the step limit or choose a reference folder while using Admin. Creating a branch opens it on a standard connection and leaves the original chat intact if the switch fails.
+- When a model switch leaves less room, the compact history retains recent errors and outcomes. Kepik flags plans that predate newer operations and explains why a tool call was skipped. Each prepared request records its context window, source and input budget.
+- Search archived results with `grep` and return to the original page. Kepik checks the saved content, keeps the read cursor and stops trimming older results once the request fits. Large MCP inventories can retain tool names under pressure.
+- A Robocopy hint explains codes 1–7 when the command and receipt match. The original process exit and file verification status stay visible.
+
 ## [Windows Preview 0.6.0.81](https://github.com/dy2is/kepik/releases/tag/preview-0.6.0.81)
 
 ### Fixed

@@ -2099,8 +2099,9 @@ impl Engine {
         // pressure), not just telemetry: budgeting a 1M-token model against
         // the 32768 fallback evicted tool bodies within a few iterations and
         // taught the model to re-observe forever.
-        if let (Some(window), Some(spine)) = (self.context_window, &self.context_spine) {
-            spine.set_catalog_window(window);
+        if let Some(spine) = &self.context_spine {
+            // An unknown model limit also clears a previous model's budget.
+            spine.set_catalog_window(self.context_window.unwrap_or_default());
         }
         self
     }
@@ -3486,6 +3487,7 @@ impl Engine {
                 });
                 if let Some(view) = &prepared {
                     request_fields["projection"] = view.projection.projection_metrics();
+                    request_fields["context_budget"] = view.budget_metrics();
                     request_fields["estimated_input_tokens"] =
                         view.stats.pressure.final_tokens.into();
                 }

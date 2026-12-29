@@ -605,6 +605,10 @@ impl Activity {
                 Some(hint) => suffix.strip_suffix(hint.summary())?,
                 None => suffix,
             };
+            let suffix = match report.robocopy_hint {
+                Some(hint) => suffix.strip_suffix(hint)?,
+                None => suffix,
+            };
             // Older receipts have no citation summary. A new success prefix
             // only exists when the daemon actually checked cited files.
             if !suffix.is_empty() || verdict == "succeeded" {
@@ -699,6 +703,7 @@ enum Status {
 struct CommandReport {
     code: Option<i32>,
     windows_access_hint: Option<WindowsAccessHint>,
+    robocopy_hint: Option<&'static str>,
     files: FileChecks,
     outcome: Option<CommandOutcome>,
     timings_ms: Option<[u32; 3]>,
@@ -738,9 +743,18 @@ impl CommandReport {
         } else {
             None
         };
+        let robocopy_hint = match outcome {
+            Some(CommandOutcome::Failed(code))
+                if meta["windows_robocopy_hint"] == true && windows_access_hint.is_none() =>
+            {
+                kepik_types::command::robocopy_summary(code)
+            }
+            _ => None,
+        };
         Some(Self {
             code,
             windows_access_hint,
+            robocopy_hint,
             files: FileChecks::from_meta(meta),
             outcome,
             timings_ms: Self::timings(meta),

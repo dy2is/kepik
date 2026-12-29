@@ -182,6 +182,18 @@ impl Desktop {
         }
     }
 
+    fn global_permission_failure(&mut self, reason: String) {
+        if self.elevation.paired() {
+            // The chat grant is still verified. Reconcile the saved defaults
+            // with the next standard connection, leaving this draft usable.
+            self.sync_permissions_on_ready = true;
+            self.error =
+                tr("Could not confirm the new defaults. This chat still has Admin access.").into();
+        } else {
+            self.permission_failure(reason);
+        }
+    }
+
     pub(crate) fn sync_global_permissions(&mut self) {
         if !self.online || self.global_permissions_pending.is_some() {
             return;
@@ -196,7 +208,7 @@ impl Desktop {
             }),
         );
         if self.global_permissions_pending.is_none() {
-            self.permission_failure(self.error.clone());
+            self.global_permission_failure(self.error.clone());
         }
     }
 
@@ -275,17 +287,20 @@ impl Desktop {
                     if v["scope"] == "global"
                         && v["mode"] == self.prefs.permission_mode.wire_name() =>
                 {
+                    self.sync_permissions_on_ready = false;
                     if self.permissions.pending.is_none() {
                         self.clear_permission_failure();
-                        if !self.permissions.is_override {
+                        if !self.permissions.is_override && !self.elevation.paired() {
                             self.permissions.mode = self.prefs.permission_mode;
                         }
                     }
                     self.capabilities_report = None;
                     self.request("capabilities", json!({}));
                 }
-                Ok(_) => self.permission_failure(tr("Command access is unconfirmed.").into()),
-                Err(msg) => self.permission_failure(msg),
+                Ok(_) => {
+                    self.global_permission_failure(tr("Command access is unconfirmed.").into())
+                }
+                Err(msg) => self.global_permission_failure(msg),
             }
         }
     }

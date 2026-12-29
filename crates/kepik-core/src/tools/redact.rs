@@ -101,12 +101,21 @@ fn is_untrusted_tool(name: &str) -> bool {
 /// payload is never silently rewritten. The footer keeps leading payload bytes
 /// stable for view/replay equality while still identifying the data boundary.
 fn serve_untrusted_output(result: &mut ToolResult) {
+    let scratch = matches!(result.name.as_str(), "read" | "grep") && result.meta["scratch"] == true;
     let page = matches!(result.name.as_str(), "edit" | "write")
         && result.meta["published_lines"].is_array();
-    if !(page || is_untrusted_tool(&result.name)) || result.text.is_empty() {
+    if !(scratch || page || is_untrusted_tool(&result.name)) || result.text.is_empty() {
         return;
     }
-    if (page || UNTRUSTED_TEXT_TOOLS.contains(&result.name.as_str()))
+    // Archive payloads may include old tool footers, even inside JSON.
+    // Quote those copies before adding this result's actual boundary.
+    // A literal footer in the input must never skip injection marking.
+    if scratch && result.meta["untrusted"] != true {
+        result.text = result
+            .text
+            .replace(UNTRUSTED_FOOTER.trim_start(), "[quoted tool footer]");
+    }
+    if (scratch || page || UNTRUSTED_TEXT_TOOLS.contains(&result.name.as_str()))
         && !result.text.ends_with(UNTRUSTED_FOOTER)
     {
         let (marked, flagged) = mark_injection_lines(&result.text);

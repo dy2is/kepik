@@ -387,12 +387,12 @@ pub fn builtin_descriptors_for_access(
         ),
         descriptor(
             "grep",
-            "Search text files by regular expression.",
+            "Search text files or a single kepik-scratch:// handle by regular expression. Scratch matches include the offset for read.",
             object_schema(
                 &["pattern"],
                 json!({
                     "pattern": bounded_string(1, 1024, "Regular expression matched against each line."),
-                    "path": bounded_string(1, 4096, "Rooted-relative search directory; the workspace root when omitted."),
+                    "path": bounded_string(1, 4096, "Rooted-relative directory or file, or a retained kepik-scratch:// handle. Defaults to the workspace root."),
                     "glob": bounded_string(1, 1024, "Optional include filter using glob syntax; matched against the path relative to the search directory, and a filter without / also matches the basename at any depth. Absolute and .. filters are refused; at most 64 components."),
                     "case_insensitive": {"type": "boolean"},
                     "max_matches": {
@@ -546,10 +546,10 @@ pub fn builtin_descriptors_for_access(
                         }
                         _ => "File.",
                     };
-                    let handle_note = if tool.name == "read" {
-                        " Retained kepik-scratch://... and kepik-output://... handles are also accepted."
-                    } else {
-                        ""
+                    let handle_note = match tool.name.as_str() {
+                        "read" => " Retained kepik-scratch://... and kepik-output://... handles are also accepted.",
+                        "grep" => " A single retained kepik-scratch:// handle is also accepted without glob.",
+                        _ => "",
                     };
                     tool.input_schema["properties"]["path"]["description"] = json!(format!(
                         "{location} Relative paths start in the project. {absolute_scope} Protected state, links and parent traversal are refused.{handle_note}"
@@ -576,7 +576,8 @@ fn exec_descriptor(
     let ps_tip = "For 5.1 compatibility, chain with ';' instead of '&&'. Pipe a single-quoted here-string (@' ... '@ | ssh host bash -s) for multiline remote or Python commands. \
                   Run optional probes and checks that may require administrator rights separately. A Kepik approval does not elevate Windows privileges. \
                   An unhandled native failure can stop the script. An immediate $LASTEXITCODE check allows continuation but does not clear the code. Keep native diagnostics separate; 2>&1 can corrupt text. \
-                  For finite native output, Select-Object -First 10 -Wait lets the program finish.";
+                  For finite native output, Select-Object -First 10 -Wait lets the program finish. \
+                  Robocopy codes 1-7 are below its failure threshold of 8. Check the destination before retrying.";
     let (shell, profile) = if machine {
         (
             "PowerShell (direct host, pwsh preferred, Windows PowerShell 5.1 fallback)",
@@ -992,6 +993,11 @@ mod tests {
                 .unwrap();
             assert!(path_desc.contains("kepik-scratch://"), "{path_desc}");
             assert!(path_desc.contains("kepik-output://"), "{path_desc}");
+            let grep = tools.iter().find(|d| d.name == "grep").unwrap();
+            let path = grep.input_schema["properties"]["path"]["description"]
+                .as_str()
+                .unwrap();
+            assert!(path.contains("kepik-scratch://") && !path.contains("kepik-output://"));
         }
     }
 
@@ -1211,6 +1217,7 @@ mod tests {
                 "does not clear the code",
                 "2>&1 can corrupt text",
                 "Select-Object -First 10 -Wait",
+                "Robocopy codes 1-7",
             ] {
                 assert!(machine.description.contains(detail));
                 assert_eq!(project.description.contains(detail), cfg!(windows));

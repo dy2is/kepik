@@ -21,7 +21,9 @@ pub(super) struct State {
     notice: Option<&'static str>,
     bound: Option<String>,
     pub(super) on_send: Option<bool>,
-    offer: Option<String>,
+    // Acknowledging the explanation lasts for this window. It never grants
+    // access or replaces Windows consent for a new administrator daemon.
+    warning_confirmed: bool,
 }
 
 fn offer_id() -> Id {
@@ -61,7 +63,6 @@ impl State {
 
     pub(super) fn detach(&mut self) {
         self.bound = None;
-        self.offer = None;
         self.pending = None;
         self.on_send = None;
     }
@@ -91,41 +92,12 @@ impl State {
         if self.blocking() || (request != Request::DefaultForNewChats && self.is_elevated()) {
             return;
         }
-        if request == Request::ElevateChat {
-            self.offer = None;
-        }
         self.pending = Some(request);
     }
 
     #[cfg(test)]
     pub(crate) fn pending(&self) -> Option<Request> {
         self.pending
-    }
-
-    pub(super) fn observe(&mut self, frame: &Value, sid: &str, busy: bool) {
-        if sid.is_empty()
-            || frame["session"] != sid
-            || self.elevated != Some(false)
-            || self.paired()
-        {
-            return;
-        }
-        if frame["event"] == "turn_start" {
-            self.offer = None;
-        }
-        if busy
-            && frame["event"] == "result"
-            && frame["status"] == "failed"
-            && frame["meta"]["exit_code"]
-                .as_i64()
-                .is_some_and(|code| code != 0)
-            && matches!(
-                frame["meta"]["windows_access_hint"].as_str(),
-                Some("boot_store_denied" | "elevation_required")
-            )
-        {
-            self.offer = Some(sid.to_owned());
-        }
     }
 }
 
@@ -194,23 +166,38 @@ impl Desktop {
     }
 
     pub(super) fn elevation_dialog(&mut self, ctx: &Context) {
+        match self.confirmed_admin_request(ctx) {
+            Some(Request::ElevateChat) => self.confirm_admin(ctx, false),
+            Some(Request::Send) => self.confirm_admin(ctx, true),
+            Some(Request::DefaultForNewChats) if !self.persist_admin_choice(true) => {
+                self.elevation.notice = Some("Could not save your desktop preferences.");
+            }
+            Some(Request::DefaultForNewChats) | None => {}
+        }
+    }
+
+    fn confirmed_admin_request(&mut self, ctx: &Context) -> Option<Request> {
+        // A failed command only offers an inline button. Never turn a
+        // receipt into an elevation request, even after an earlier opt-in.
         if take_admin_request(ctx) && self.elevation.elevated == Some(false) {
             self.elevation.request(Request::ElevateChat);
         }
-        if !self.locked()
-            && self.panel.is_none()
-            && !self.elevation.blocking()
-            && self.elevation.offer.take().as_deref() == Some(&self.session)
-            && self.admin_available()
-        {
-            self.elevation.request(Request::ElevateChat);
-        }
         if !self.elevation.blocking() {
-            return;
+            return None;
         }
         let t = self.theme;
         let request = self.elevation.pending;
-
+        let confirmed = match request {
+            Some(Request::Send) => {
+                self.elevation.warning_confirmed || self.prefs.admin_for_new_chats
+            }
+            Some(Request::ElevateChat) => self.elevation.warning_confirmed,
+            // Enabling a persistent preference always requires its own opt-in.
+            Some(Request::DefaultForNewChats) | None => false,
+        };
+        if confirmed {
+            return self.elevation.pending.take();
+        }
         let choose_default = request == Some(Request::DefaultForNewChats);
         let width = (ctx.screen_rect().width() - 64.).clamp(200., 408.);
         let mut confirm = false;
@@ -228,7 +215,7 @@ impl Desktop {
                 let detail = if let Some(message) = self.elevation.notice {
                     message
                 } else if choose_default {
-                    "New chats will offer Admin on the first send. Windows asks for consent when starting the administrator daemon, never at Desktop startup. You can choose a standard mode instead."
+                    "Windows will ask for consent on the first send in each new chat. Kepik will skip this warning. Choose a standard mode before sending to skip the Windows prompt."
                 } else {
                     "Only the daemon for this chat will change. Switching chats ends administrator access. No failed command will be replayed."
                 };
@@ -255,19 +242,13 @@ impl Desktop {
         if cancel || modal.should_close() {
             self.elevation.pending = None;
             self.elevation.notice = None;
-        } else if confirm {
-            match self.elevation.pending.take() {
-                Some(Request::ElevateChat) => self.confirm_admin(ctx, false),
-                Some(Request::Send) => self.confirm_admin(ctx, true),
-                Some(Request::DefaultForNewChats) if !self.persist_admin_choice(true) => {
-                    self.elevation.notice = Some("Could not save your desktop preferences.");
-                }
-                Some(Request::DefaultForNewChats) | None => {}
-            }
-        }
-        if cancel || confirm || !self.elevation.blocking() {
             ctx.request_repaint();
+        } else if confirm {
+            self.elevation.warning_confirmed = true;
+            ctx.request_repaint();
+            return self.elevation.pending.take();
         }
+        None
     }
 }
 
@@ -307,6 +288,10 @@ mod tests {
         })));
         app.receive(&ctx);
         assert_eq!(app.elevation.pending(), Some(Request::Send));
+        // Inspect the exact handoff consumed by elevation_dialog without
+        // launching a process or asking Windows for consent in a test.
+        assert_eq!(app.confirmed_admin_request(&ctx), Some(Request::Send));
+        assert!(!app.elevation.blocking());
         assert!(app.admin_selected() && !app.admin_active());
         assert_eq!(app.draft, "first question");
         assert!(std::iter::from_fn(|| peer.next()).all(|(_, name, _)| name != "chat"));
@@ -319,26 +304,100 @@ mod tests {
 
     #[test]
     fn admin_scope_uses_only_confirmed_receipts_and_never_grants_on_observation() {
-        let mut state = State {
-            elevated: Some(false),
-            ..Default::default()
+        let ctx = Context::default();
+        let (bridge, mut peer) = bridge::fixture::pair();
+        let root = Some(PathBuf::from("Project"));
+        let mut app = Desktop::with_bridge(&ctx, root.clone(), bridge, Default::default());
+        app.elevation.elevated = Some(false);
+        app.elevation.warning_confirmed = true;
+        app.online = true;
+        app.accept_snapshot(
+            &json!({
+                "session":{"session_id":"a","folderless":false,"cwd":"Project","model":"chosen"},
+                "attached":true,"running":false,"recovery_required":false,"live_tail":[],"replay":[]
+            }),
+            root,
+            false,
+        );
+        peer.push(Notice::Frame(
+            json!({"session":"a","event":"turn_start","turn_id":"t"}),
+        ));
+        app.receive(&ctx);
+        assert!(app.conversation.busy());
+        peer.push(Notice::Frame(json!({
+            "session":"a","turn_id":"t","event":"result","name":"exec","status":"failed",
+            "meta":{"exit_code":1,"windows_access_hint":"boot_store_denied"}
+        })));
+        peer.push(Notice::Frame(
+            json!({"session":"a","event":"turn_end","turn_id":"t","reason":"error"}),
+        ));
+        app.receive(&ctx);
+        assert!(!app.conversation.busy());
+        assert_eq!(app.confirmed_admin_request(&ctx), None);
+        assert!(!app.admin_active() && !app.elevation.blocking());
+        assert!(std::iter::from_fn(|| peer.next()).all(|(_, name, _)| name != "chat"));
+        app.elevation.publish(&ctx);
+        request_admin(&ctx);
+        assert_eq!(
+            app.confirmed_admin_request(&ctx),
+            Some(Request::ElevateChat)
+        );
+        assert_eq!(app.confirmed_admin_request(&ctx), None);
+        app.elevation.bind("a");
+        app.elevation.request(Request::ElevateChat);
+        assert!(app.admin_active() && !app.elevation.blocking());
+        app.elevation.detach();
+        assert!(!app.admin_active());
+    }
+
+    #[test]
+    fn admin_warning_confirmation_is_per_window_and_never_sets_the_default() {
+        use egui::accesskit::{Action, ActionRequest};
+        let (bridge, _peer) = bridge::fixture::pair();
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        design::fonts(&ctx);
+        let mut app = Desktop::with_bridge(&ctx, None, bridge, Default::default());
+        app.elevation.elevated = Some(false);
+        app.elevation.request(Request::Send);
+        let frame = |app: &mut Desktop, input| {
+            let mut action = None;
+            let out = ctx.run(input, |ctx| {
+                if let Some(request) = app.confirmed_admin_request(ctx) {
+                    assert!(action.replace(request).is_none());
+                }
+            });
+            (action, out)
         };
-        let mut event = json!({"session":"a","event":"result","status":"failed","meta":{"exit_code":1,"windows_access_hint":"boot_store_denied"}});
-        state.observe(&event, "b", true);
-        state.observe(&event, "a", false);
-        assert!(state.offer.is_none());
-        event["meta"]["exit_code"] = json!(0);
-        state.observe(&event, "a", true);
-        assert!(state.offer.is_none());
-        event["meta"]["exit_code"] = json!(1);
-        state.observe(&event, "a", true);
-        assert_eq!(state.offer.as_deref(), Some("a"));
-        assert!(!state.paired() && state.pending().is_none());
-        state.bind("a");
-        state.request(Request::ElevateChat);
-        assert!(state.is_elevated() && !state.blocking());
-        state.detach();
-        assert!(!state.is_elevated() && state.offer.is_none());
+        assert_eq!(frame(&mut app, RawInput::default()).0, None);
+        let (request, out) = frame(&mut app, RawInput::default());
+        assert_eq!(request, None);
+        let tree = out.platform_output.accesskit_update.unwrap();
+        let (target, _) = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some(tr("Authorize and send")))
+            .expect("first send warning");
+        let mut click = RawInput::default();
+        click
+            .events
+            .push(Event::AccessKitActionRequest(ActionRequest {
+                action: Action::Click,
+                target: *target,
+                data: None,
+            }));
+        assert_eq!(frame(&mut app, click).0, Some(Request::Send));
+        app.elevation.bind("a");
+        app.elevation.detach();
+        for request in [Request::ElevateChat, Request::Send] {
+            app.elevation.request(request);
+            assert_eq!(app.confirmed_admin_request(&ctx), Some(request));
+            assert!(!app.elevation.blocking() && !app.elevation.paired());
+        }
+        app.elevation.request(Request::DefaultForNewChats);
+        assert_eq!(frame(&mut app, RawInput::default()).0, None);
+        assert_eq!(app.elevation.pending(), Some(Request::DefaultForNewChats));
+        assert!(!app.prefs.admin_for_new_chats);
     }
     #[test]
     fn uac_warning_is_dismissible_and_cannot_submit_the_draft() {
@@ -390,6 +449,7 @@ mod tests {
             };
             let _ = ctx.run(input(vec![escape]), |ctx| app.elevation_dialog(ctx));
             assert!(!app.elevation.blocking());
+            assert!(!app.elevation.warning_confirmed);
             assert!(!app.prefs.admin_for_new_chats);
             assert_eq!(app.draft, "untouched");
         }

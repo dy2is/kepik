@@ -91,7 +91,7 @@ impl Desktop {
             let report = self
                 .capabilities_report
                 .as_ref()
-                .filter(|_| self.online)
+                .filter(|_| self.online && !self.elevation.paired())
                 .cloned();
 
             ui.add_enabled_ui(editable, |ui| {
@@ -277,6 +277,12 @@ impl Desktop {
                 subtitle(ui, t, tr("Checking access with Kepik…"));
             } else if !self.permissions.error.is_empty() {
                 subtitle(ui, t, tr("Kepik could not confirm this access mode. Check permissions before sending."));
+            } else if self.elevation.paired() {
+                subtitle(
+                    ui,
+                    t,
+                    tr("These defaults apply outside Admin. This chat keeps its current access."),
+                );
             } else if let Some(report) = report.as_ref() {
                 subtitle(
                     ui,
