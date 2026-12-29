@@ -418,7 +418,7 @@
     {
       "id": "core.exec_results",
       "owner": "kepik-core + kepik-types + kepik-desktop",
-      "contract": "Separate launch, exit, supervision loss, file observations and output retention in the live transcript, the next request and history. Identify invalid declared outputs before launch. Use receipt evidence for bounded recovery advice. Preserve shell error locations without embedding user code in the runner. Stop sequential project and trusted-host commands on unhandled errors before a later success can replace the failing exit code. Offer only foreground commands and bounded, redacted log windows from a matching visible session receipt. Reuse read for pagination without another tool schema. Use the same bounded timeout at validation, supervision and receipt creation. Report Windows access failures as advice without granting permissions. Finish PowerShell tables before a new top-level projection. Report the process status for whitespace-only output. Decode recognizable UTF-16LE console lines before redaction, preserving replacement characters when a redirect lost data. Separate a native stderr diagnostic from process status. Explain hidden output without printing captured data. Drain direct tar listings piped to Select-Object -First to preserve the producer's true exit. Attribute a source line only when it matches the submitted script.",
+      "contract": "Separate launch, exit, supervision loss, file observations and output retention in the live transcript, the next request and history. Identify invalid declared outputs before launch. Use receipt evidence for bounded recovery advice. Preserve shell error locations without embedding user code in the runner. Stop sequential project and trusted-host commands on unhandled errors before a later success can replace the failing exit code. Offer only foreground commands and bounded, redacted log windows from a matching visible session receipt. Reuse read for pagination without another tool schema. Use the same bounded timeout at validation, supervision and receipt creation. Report Windows access failures as advice without granting permissions. Finish PowerShell tables before a new top-level projection. Report the process status for whitespace-only output. Decode recognizable UTF-16LE console lines before redaction, preserving replacement characters when a redirect lost data. Separate a native stderr diagnostic from process status. Explain hidden output without printing captured data. Drain direct tar listings piped to Select-Object -First to preserve the producer's true exit. Attribute a source line only when it matches the submitted script. The supervisor alone classifies search misses. Compact headers omit only the standard no-probe detail.",
       "paths": [
         "crates/kepik-types/src/command.rs",
         "crates/kepik-core/src/engine.rs",
@@ -435,6 +435,9 @@
         "crates/kepik-core/src/tools/windows_exec/runner.ps1"
       ],
       "tests": [
+        "tools::windows_exec::trusted_powershell_missing_path_ext_preserves_native_exit_and_output",
+        "engine::tests::search_name_cannot_override_a_supervised_failure_or_release_a_writer",
+        "engine::effects_scope_advertisement_tests::benign_search_exit_one_does_not_abort_sibling_read_calls_in_batch",
         "command::tests::current_and_legacy_exits_require_all_requested_checks_to_retire_a_failure",
         "project_exec::foreground_observations_distinguish_exit_streams_and_cited_files",
         "engine::tests::incomplete_supervision_and_preflight_refusal_never_dispatch_a_dependent_change",
@@ -466,7 +469,7 @@
         "windows_exec::redirected_native_stderr_preserves_the_exit_and_powershell_policy",
         "engine::tests::provider_presented_exec_descriptor_reflects_full_network_mode"
       ],
-      "negative_control": "Suppress a second table, drop the receipt for a CRLF-only success or ignore a redirected UTF-16 line boundary. A later successful command must not run after an unhandled failure. Preserve explicit exit handlers, stderr-only warnings, literal separators and true negative exits. Remove the scoped native preference or stop checking directly invoked blocks. Restore a module-relative line as a caller location. Remove the tar drain to lose a late archive error, or apply it to a shadowing function and observe unwanted processing. Reject leaked assignment text, misidentified binary data and access hints inferred from a missing archive entry. Also project_exec::log_windows_require_current_receipt_and_matching_bytes and engine::tests::uncertain_exec_needs_a_real_failure_to_abort_siblings.",
+      "negative_control": "Reclassify a failed search by its command name and observe an unauthorized dependent dispatch. Suppress a second table, drop the receipt for a CRLF-only success or ignore a redirected UTF-16 line boundary. A later successful command must not run after an unhandled failure. Preserve explicit exit handlers, stderr-only warnings, literal separators and true negative exits. Remove the scoped native preference or stop checking directly invoked blocks. Restore a module-relative line as a caller location. Remove the tar drain to lose a late archive error, or apply it to a shadowing function and observe unwanted processing. Reject leaked assignment text, misidentified binary data and access hints inferred from a missing archive entry. Also project_exec::log_windows_require_current_receipt_and_matching_bytes and engine::tests::uncertain_exec_needs_a_real_failure_to_abort_siblings.",
       "cost": "M",
       "removal_condition": "Remove when a shared process receipt supplies the same lifecycle distinctions, scoped output windows, and compact history with equivalent negative controls."
     },
@@ -492,8 +495,10 @@
     {
       "id": "core.command_follow_up",
       "owner": "kepik-core",
-      "contract": "Distinguish command failure from missing file evidence in the active turn. Group exact retries by full command, keep unrelated failures visible and retire a process warning only after a reliable matching exit. Never promote a process exit to completed work.",
+      "contract": "Distinguish command failure from missing file evidence in the active turn. Group exact retries by full command, keep unrelated failures visible and retire a process warning only after a reliable matching exit. Never promote a process exit to completed work. Retain failures across explicitly linked Play turns. Do not instruct the model to repeat stale diagnoses. Keep never-started calls out of failure and verification counts, including after cache rehydration.",
       "paths": [
+        "crates/kepik-core/src/memory/workstate_projection.rs",
+        "crates/kepik-core/src/memory/workstate_rollback.rs",
         "crates/kepik-types/src/command.rs",
         "crates/kepik-core/src/memory/tool_observations.rs",
         "crates/kepik-core/src/memory/context_assembly.rs",
@@ -503,6 +508,10 @@
         "crates/kepik-desktop/src/conversation/render.rs"
       ],
       "tests": [
+        "memory::tool_observations::tests::linked_play_keeps_distinct_failures_without_repeating_an_instruction",
+        "memory::workstate_projection::tests::not_run_is_neutral_across_cache_replay_rollback_and_retries",
+        "memory::workstate_projection::tests::not_run_needs_explicit_non_execution_without_contradictory_evidence",
+        "memory::workstate_projection::tests::not_run_cannot_hide_a_started_retry_behind_an_older_success",
         "command::tests::only_a_matching_exit_retires_a_failure",
         "command::tests::deadline_cancellation_is_not_an_exit_or_a_user_stop",
         "memory::tool_observations::tests::failed_command_survives_unrelated_checks",
@@ -510,14 +519,14 @@
         "conversation::tests::interaction::review_failure_opens_the_original_console_after_scrolling",
         "conversation::tests::failed_command_navigation_matches_live_and_replay"
       ],
-      "negative_control": "command::tests::incomplete_evidence_cannot_clear_a_failure",
+      "negative_control": "Remove the non-dispatch check or carry verification into a started retry. Break the Play link or continue past a new user instruction. command::tests::incomplete_evidence_cannot_clear_a_failure",
       "cost": "S",
       "removal_condition": "Remove when all providers and clients expose a shared bounded history of command outcomes, with independent file checks and exact retry identity."
     },
     {
       "id": "core.tool_observations",
       "owner": "kepik-core",
-      "contract": "Index only surviving, linked, unredacted observations of reads, searches and directory listings. Preserve recovered reads and previously verified clearances across retention pressure. Omit an older identical discovery body only when a complete copy survives. Every call retains its own receipt.",
+      "contract": "Index only surviving, linked, unredacted observations of reads, searches and directory listings. Preserve recovered reads and previously verified clearances across retention pressure. Omit an older identical discovery body only when a complete copy survives. Every call retains its own receipt. Recover whole successful results within existing byte and character budgets using shorter verified retrieval links. Keep warnings, coverage and file observations intact.",
       "paths": [
         "crates/kepik-core/src/memory/tool_observations.rs",
         "crates/kepik-core/src/memory/pager.rs",
@@ -525,6 +534,7 @@
         "crates/kepik-core/src/tools/mcp_http.rs"
       ],
       "tests": [
+        "memory::pager::tests::native_pager_restores_small_results_only_within_both_budgets",
         "memory::pager::tests::native_tool_memory_keeps_one_complete_recent_copy",
         "memory::context_assembly::tests::provider_indexes_only_intact_read_pages",
         "memory::tool_observations::tests::read_hint_requires_the_actual_tool_body",
@@ -535,7 +545,7 @@
         "memory::context_assembly::tests::persisted_read_placeholder_is_stable_across_repeats_and_retention_eviction",
         "memory::tool_observations::tests::discovery_reuse_needs_matching_query_and_complete_visible_output"
       ],
-      "negative_control": "memory::tool_observations::tests::memory_rejects_mismatched_results",
+      "negative_control": "Ignore the byte limit on a Unicode body or the character limit on a short table. memory::tool_observations::tests::memory_rejects_mismatched_results",
       "cost": "S",
       "removal_condition": "Remove when provider projections preserve bounded, deduplicated observations and report coverage and partial discovery directly."
     },
@@ -579,7 +589,7 @@
     {
       "id": "desktop.command_outcomes",
       "owner": "kepik-desktop",
-      "contract": "Use the same structured exit and file evidence for live and replayed commands. A completed process is not proof of a file change. Never derive execution status from console output. Use the configured timeout when available and suppress cleanup codes on terminated commands. Present a fully verified interruption summary once in the selected language. Preserve untrusted program output and keep the original receipt available for copying.",
+      "contract": "Use the same structured exit and file evidence for live and replayed commands. A completed process is not proof of a file change. Never derive execution status from console output. Use the configured timeout when available and suppress cleanup codes on terminated commands. Present a fully verified interruption summary once in the selected language. Preserve untrusted program output and keep the original receipt available for copying. Accept both compact and historical command headers only when corroborated by the file-check metadata.",
       "paths": [
         "crates/kepik-desktop/src/conversation.rs",
         "crates/kepik-desktop/src/conversation/render.rs",
@@ -588,6 +598,7 @@
         "crates/kepik-daemon/src/daemon/subagent_thread.rs"
       ],
       "tests": [
+        "conversation::tests::exec_console_compact_header_requires_the_exact_no_probe_reason",
         "conversation::tests::command_status_separates_exit_and_file_checks_in_live_and_replay",
         "windows_exec::process_exit_and_redirected_file_changes_are_independent",
         "conversation::tests::command_timeout_shows_the_requested_limit_and_hides_cleanup_exit_codes",
@@ -595,7 +606,7 @@
         "conversation::tests::interaction::compact_timeout_shows_one_explanation_and_copies_the_original_receipt",
         "conversation::tests::interaction::compact_console_fits_short_logs_and_bounds_long_logs"
       ],
-      "negative_control": "conversation::tests::uncertain_process_is_not_cleared_by_missing_or_conflicting_evidence Supply a timeout with exit code -1 or a missing duration. Alter the time budget, cancellation evidence, truncation flag or summary text. Short consoles must not shrink to a partial fourth line.",
+      "negative_control": "Accept a mismatched no-probe reason and hide part of a diagnostic. conversation::tests::uncertain_process_is_not_cleared_by_missing_or_conflicting_evidence Supply a timeout with exit code -1 or a missing duration. Alter the time budget, cancellation evidence, truncation flag or summary text. Short consoles must not shrink to a partial fourth line.",
       "cost": "S",
       "removal_condition": "Remove when shared wire projections carry both outcomes and reject conflicting receipts across clients."
     },
@@ -1250,7 +1261,7 @@
     {
       "id": "context.active_instruction",
       "owner": "kepik-core",
-      "contract": "Objective continuity across folds: the resolved instruction of the active turn (mission first, substantive corrections in order, bare continuations resolved to the substantive mission they continue, carried across consecutive continuation turns) is derived from the journal on every assembly. Preserve the original user role. Once answered, do not append it again if the actual user rows still carry the whole mission in order. Exclude visible user rows from ledger recall. Reserve space during degradation and restore the instruction if a fold removes it. Quote whole earlier messages from the same objective in order using at most 2048 spare bytes after the current request. Exclude bare relaunches. The deterministic digest reserves places for the latest user instructions in the projected episode prose; the structured-ledger goal is the latest resolved instruction. The work-state and the active-instruction seats are protected at any index; a ladder-dropped anchor is replaced in the rebuilt projection by a compact active instruction when none was seated, and the sent projection is re-measured (never silently re-seated).",
+      "contract": "Objective continuity across folds: the resolved instruction of the active turn (mission first, substantive corrections in order, bare continuations resolved to the substantive mission they continue, carried across consecutive continuation turns) is derived from the journal on every assembly. Preserve the original user role. Once answered, do not append it again if the actual user rows still carry the whole mission in order. Exclude visible user rows from ledger recall. Reserve space during degradation and restore the instruction if a fold removes it. Quote whole earlier messages from the same objective in order using at most 2048 spare bytes after the current request. Exclude bare relaunches. The deterministic digest reserves places for the latest user instructions in the projected episode prose; the structured-ledger goal is the latest resolved instruction. The work-state and the active-instruction seats are protected at any index; a ladder-dropped anchor is replaced in the rebuilt projection by a compact active instruction when none was seated, and the sent projection is re-measured (never silently re-seated). Keep tool output out of automatic system recall. At the provider boundary omit only an exact single-purpose anchor duplicated by a surviving user message.",
       "paths": [
         "crates/kepik-core/src/memory/context_assembly.rs",
         "crates/kepik-core/src/memory/context_engine.rs",
@@ -1259,6 +1270,8 @@
         "crates/kepik-core/src/provider/stateless.rs"
       ],
       "tests": [
+        "memory::context_assembly::tests::tool_output_is_never_recast_as_system_recall_after_a_fold",
+        "engine::context_pipeline::tests::visible_objective_replaces_only_an_exact_single_purpose_anchor",
         "memory::context_assembly::tests::followup_context_keeps_prior_corrections_without_turning_them_into_new_orders",
         "memory::context_assembly::tests::answered_user_message_is_not_replayed_as_new_input_or_system_recall",
         "memory::context_assembly::tests::active_instruction_supersedes_anchor_and_survives_folds",
@@ -1266,7 +1279,7 @@
         "memory::context_assembly::tests::digest_keeps_latest_instruction_behind_transport_flood",
         "provider::stateless::tests::trailing_user_instruction_keeps_user_role_on_responses"
       ],
-      "negative_control": "memory::context_assembly::tests::vertical_fold_preserves_workstate_and_active_instruction_at_user_role (removing the seat, its origin protection, or the work-state origin protection fails the final-message, role, or integrity assertions). Disabling history matching or visible-ledger filtering fails answered_user_message_is_not_replayed_as_new_input_or_system_recall.",
+      "negative_control": "Allow printed tool decisions into system recall or omit an anchor with constraints. memory::context_assembly::tests::vertical_fold_preserves_workstate_and_active_instruction_at_user_role (removing the seat, its origin protection, or the work-state origin protection fails the final-message, role, or integrity assertions). Disabling history matching or visible-ledger filtering fails answered_user_message_is_not_replayed_as_new_input_or_system_recall.",
       "cost": "M",
       "removal_condition": "Remove only if captured provider bodies across folds prove the latest user instruction survives in every route without the dedicated seat."
     },

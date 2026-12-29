@@ -2,6 +2,17 @@
 
 All notable changes to Kepik are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [Windows Preview 0.6.0.81](https://github.com/dy2is/kepik/releases/tag/preview-0.6.0.81)
+
+### Fixed
+
+- A Windows host with a missing or empty `PATHEXT` now gets the standard executable extensions for the child shell. This keeps native output and exit codes observable without changing the parent environment.
+- A failed search stays failed when the process supervisor reports an error. The engine no longer guesses from the command name. Independent read tools can still run after an ordinary failed process, up to the next command or change.
+- A skipped call is marked `NOT_RUN` in the model's work state. A skipped retry keeps the last actual result. A new execution cannot inherit an old success.
+- Kepik no longer asks the model to explain the same error on every request. Explicitly resuming a turn keeps distinct failure references. A new instruction starts a fresh failure summary.
+- Tool output stays out of automatic system recall. An exact copy of the user's objective is omitted while the original is visible. Results can stay in full when shorter, verified retrieval links cover their cost.
+- Command receipts omit routine file-check boilerplate when no files were cited. File evidence, timeouts and interruption warnings remain available.
+
 ## [Windows Preview 0.6.0.80](https://github.com/dy2is/kepik/releases/tag/preview-0.6.0.80)
 
 ### Fixed

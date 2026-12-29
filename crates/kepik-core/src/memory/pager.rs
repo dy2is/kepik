@@ -39,6 +39,8 @@
 //!   `tool_budget` value and reproduces the fixed-budget parity floor exactly.
 //! * Native tool receipts retain the full budgeted body. Identical read
 //!   and discovery observations share the newest copy within the cutoff.
+//!   Verified previews may trade repeated handle text for whole receipts
+//!   within the same byte envelope and the unused inline allowance.
 
 use std::collections::{HashMap, HashSet};
 
@@ -1446,6 +1448,64 @@ fn shortened_result(ev: &Value, limit: u64) -> String {
     squash(text)
 }
 
+struct SpillPreview<'a> {
+    slot: usize,
+    body: &'a str,
+    compact: String,
+}
+
+/// A short pointer cannot replace file evidence or the directions for
+/// retrieving a retained output. Check both receipt metadata and served text.
+fn plain_success(event: &Value, text: &str) -> bool {
+    let meta = &event["meta"];
+    native_result(event)
+        && event["status"] == "succeeded"
+        && !truthy(meta.get("path_evidence"))
+        && meta["output_handle"].is_null()
+        && !truthy(meta.get("output_truncated"))
+        && !truthy(meta.get("excerpt_truncated"))
+        && !text.contains("kepik-output://")
+        && !text.contains("kepik-scratch://")
+}
+
+/// A large result can end the newest-first walk with unused capacity.
+/// Spend only that slack, and only when shorter verified pointers pay for
+/// the complete UTF-8 body. Never trade away an inline result or failure.
+fn restore_small_results(
+    messages: &mut [PagerMessage],
+    mut previews: Vec<SpillPreview<'_>>,
+    mut remaining_chars: u64,
+) {
+    let mut savings: usize = previews
+        .iter()
+        .map(|p| messages[p.slot].text.len() - p.compact.len())
+        .sum();
+    // Lowest extra byte cost first. Prefer newer receipts on ties.
+    let cost = |p: &SpillPreview<'_>| p.body.len().saturating_sub(p.compact.len());
+    previews.sort_unstable_by_key(|p| (cost(p), std::cmp::Reverse(p.slot)));
+    let mut needed = 0usize;
+    previews.retain(|p| {
+        if cost(p) > savings || char_len(p.body) > remaining_chars {
+            return true;
+        }
+        savings -= cost(p);
+        remaining_chars -= char_len(p.body);
+        let text = &mut messages[p.slot].text;
+        needed += p.body.len().saturating_sub(text.len());
+        p.body.clone_into(text);
+        false
+    });
+    // Keep the richer previews unless a whole receipt actually fits.
+    for p in previews.into_iter().rev() {
+        if needed == 0 {
+            break;
+        }
+        let text = &mut messages[p.slot].text;
+        needed = needed.saturating_sub(text.len() - p.compact.len());
+        *text = p.compact;
+    }
+}
+
 /// Pure port of `pager.materialize` (`pager.py:1028-1328`). Render-only: the
 /// journal events are never mutated; offloaded bodies get verified content-
 /// addressed scratch pointers before replacement; a failed spill keeps the body
@@ -1610,6 +1670,8 @@ pub fn materialize(
 
     // ---- per-event rendering (1177-1319) ----
     let mut seen_result_hashes: HashMap<String, u64> = HashMap::new();
+    let mut previews = Vec::new();
+    let remaining_chars = tb - plan.budget_used_chars;
     for (i, ev) in events.iter().enumerate() {
         let n = ev_n(ev, i);
         if n < cutoff_n {
@@ -1815,6 +1877,20 @@ pub fn materialize(
                             ));
                             if let Some(cov) = ev.get("coverage").filter(|v| py_truthy(v)) {
                                 cleared.push_str(&format!("\n[{}]", py_display(Some(cov))));
+                            } else if !plan.newest_guard_applied
+                                && remaining_chars > STALE_MIN
+                                && plain_success(ev, text)
+                            {
+                                let compact = format!(
+                                    "[old tool result cleared: success. read(path='{path}')]"
+                                );
+                                if compact.len() < cleared.len() {
+                                    previews.push(SpillPreview {
+                                        slot: msgs.len(),
+                                        body: text,
+                                        compact,
+                                    });
+                                }
                             }
                             msgs.push(PagerMessage::tool(cid, cleared));
                             // Deliberately NOT registered: the body is gone.
@@ -1863,6 +1939,8 @@ pub fn materialize(
             _ => {}
         }
     }
+
+    restore_small_results(&mut msgs, previews, remaining_chars);
 
     // ---- volatile tail (1320-1327): evidence lives in the assembler's
     // `Projection.evidence` (immediately before the tail), slate LAST ----
@@ -2051,6 +2129,70 @@ mod tests {
         .filter(|m| m.role == "tool")
         .map(|m| m.text)
         .collect()
+    }
+
+    #[test]
+    fn native_pager_restores_small_results_only_within_both_budgets() {
+        // A narrower route retains the same recent suffix. Two large results
+        // in front of it strand enough unused capacity for a small table.
+        let mut events = Vec::new();
+        for (n, size) in [(1, 1120), (3, 914), (5, 7885), (7, 8504), (9, 2048)] {
+            events.extend(native_exchange(n, "exec", &"x".repeat(size)));
+        }
+        let footer = crate::tools::redact::UNTRUSTED_FOOTER;
+        let table = format!("{}{footer}", "x".repeat(914 - footer.len()));
+        events[3]["text"] = Value::String(table.clone());
+        events[3]["meta"] = serde_json::json!({"untrusted":true, "path_evidence":[],
+            "output_truncated":false, "excerpt_truncated":false});
+        let scratch = MemoryScratch::new();
+        let render = |events: &[Value], slack: u64| {
+            tool_texts(&materialize(
+                events,
+                &scratch,
+                Some(2048 + slack),
+                &MaterializeInputs::default(),
+            ))
+        };
+        let baseline = render(&events, 0);
+        assert_eq!(render(&events, 913), baseline);
+        let restored = render(&events, 914);
+        assert_eq!(restored[1], table);
+        assert_eq!(restored[4], "x".repeat(2048));
+        for i in [0, 2, 3] {
+            let handle = restored[i].split("read(path='").nth(1).unwrap();
+            let handle = handle.split('\'').next().unwrap();
+            assert_eq!(scratch.files.borrow()[handle], text_of(&events[2 * i + 1]));
+        }
+        let bytes = |texts: &[String]| texts.iter().map(String::len).sum::<usize>();
+        assert!(bytes(&restored) <= bytes(&baseline));
+        assert_eq!(render(&events, 914), restored);
+
+        // Never trade away an existing warning or retrieval cue, even if its
+        // preview would fund the restoration of another result.
+        for meta in [
+            serde_json::json!({"path_evidence":[{"changed":true}]}),
+            serde_json::json!({"output_handle":"process-42"}),
+            serde_json::json!({"output_truncated":true}),
+            serde_json::json!({"excerpt_truncated":true}),
+        ] {
+            let mut rows = events.clone();
+            rows[7]["meta"] = meta;
+            assert_eq!(render(&rows, 914)[3], baseline[3]);
+        }
+        for link in [
+            "kepik-output://process-42",
+            "kepik-scratch://t1-fixture.txt",
+        ] {
+            let mut rows = events.clone();
+            rows[7]["text"] = Value::String(format!("{link} {}", "x".repeat(8504)));
+            let results = render(&rows, 914);
+            assert!(results[3].contains(link));
+            assert_eq!(results[3], render(&rows, 0)[3]);
+        }
+
+        // Equal character cost, but too many bytes for the same previews.
+        events[3]["text"] = Value::String("é".repeat(914));
+        assert_eq!(render(&events, 914), render(&events, 0));
     }
 
     #[test]

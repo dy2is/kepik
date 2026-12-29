@@ -81,7 +81,7 @@
 //!   a receipt folded as the tail of a cached prefix stamps "live" while the
 //!   same receipt mid-journal in a full replay stays "rehydrated". Pinned by
 //!   `attempt_sigs_src_follows_the_tail_live_window` and
-//!   `cache_v5_roundtrip_carries_the_ledger_and_tail_continues_numbering`.
+//!   `cache_roundtrip_carries_the_ledger_and_tail_continues_numbering`.
 //!
 //! SYN-07 S1 review fixes (REVIEW-SYN-07-S1 F1/F2) — coercion parity:
 //! - F2: task `verified`/`blocked_by` now use the oracle's RAW `str(v)[:80]`
@@ -146,18 +146,16 @@ const TASK_STATUSES: &[&str] = &[
     "rolled_back",
 ];
 // This is the Rust cache envelope version, distinct from the projected
-// `kepik.workstate/2` data schema. Version 5 adds the MW-05/06 attempt ledger
-// (per-attempt wseq/touched/touched_sigs/sigs_src columns, the fingerprint
-// index, the next_attempt counter and goalless_streak) on top of version 4's
-// per-record wseq and next_hypothesis counter. Older envelopes are rebuilt
-// from journal truth rather than being interpreted as an equivalent prefix.
-const CACHE_OWNER: &str = "kepik.rust.partial-workstate-cache/5";
+// `kepik.workstate/2` data schema. Replay v5 prefixes from the journal because
+// their inconclusive attempts may include calls that were never dispatched.
+const CACHE_OWNER: &str = "kepik.rust.partial-workstate-cache/6";
 const LEGACY_CACHE_OWNER: &str = "kepik.rust.partial-workstate-cache/1";
 const PREVIOUS_CACHE_OWNERS: &[&str] = &[
     LEGACY_CACHE_OWNER,
     "kepik.rust.partial-workstate-cache/2",
     "kepik.rust.partial-workstate-cache/3",
     "kepik.rust.partial-workstate-cache/4",
+    "kepik.rust.partial-workstate-cache/5",
 ];
 const CACHE_TABLES: &[&str] = &[
     "meta",
@@ -1145,6 +1143,26 @@ impl TaskProjection {
                     }
                 }
                 "action" => self.fold_action(&event.payload, event.seq, live),
+                "effect_started" => {
+                    // This fence survives a cache split before the receipt.
+                    // A contradictory cancellation must stay inconclusive.
+                    if let Some(att) = event
+                        .payload
+                        .get("call_id")
+                        .and_then(Value::as_str)
+                        .and_then(|cid| self.call_index.get(cid))
+                        .and_then(|id| self.attempts.get_mut(id))
+                        .filter(|att| att.verdict != "rolled_back")
+                    {
+                        // A retry shares its fingerprint with the previous
+                        // receipt, but that exit code belongs to the old run.
+                        att.verdict = "open".into();
+                        att.exit_code = None;
+                        att.verified = false;
+                        att.evidence.clear();
+                        att.requests = 1;
+                    }
+                }
                 "tool_result" => self.fold_result(&event.payload, event.seq, live),
                 "attempt" => self.fold_attempt(&event.payload, event.seq, live),
                 _ => {}
@@ -1748,6 +1766,24 @@ impl TaskProjection {
         let Some(id) = att_id else {
             return;
         };
+        if receipt_not_run(event) {
+            let att = self.attempts.get_mut(&id).expect("resolved attempt row");
+            if let Some(&last) = att.evs.last().filter(|_| att.verdict != "open") {
+                // A skipped repeat must not overwrite an actual result for
+                // this fingerprint or shift its provenance to the new intent.
+                att.last_ev = last;
+                return;
+            }
+            if att.requests == 0 && matches!(att.verdict.as_str(), "open" | "not_run") {
+                // Keep the receipt pointer, but exclude it from the execution
+                // count, held files, verification and the goal-less streak.
+                att.verdict = "not_run".into();
+                att.last_ev = ev;
+                att.evidence = format!("ev:{ev}");
+                att.tries = att.blocks;
+                return;
+            }
+        }
         let verdict = receipt_verdict(event);
         let (att_tool, att_target, att_goal_id, att_verified_before) = {
             let att = self.attempts.get_mut(&id).expect("resolved attempt row");
@@ -2079,6 +2115,10 @@ impl TaskProjection {
         if let Some(aid) = self.fp_index.get(&fp).cloned() {
             if let Some(att) = self.attempts.get_mut(&aid) {
                 if att.verdict != "rolled_back" {
+                    if att.verdict == "not_run" {
+                        att.verdict = "open".into();
+                        att.evidence.clear();
+                    }
                     att.last_ev = ev;
                     if !cid.is_empty() && att.call_id.is_empty() {
                         att.call_id = cid.into();
@@ -2848,6 +2888,20 @@ fn attempt_fingerprint(
     (fingerprint, class, target)
 }
 
+/// Only explicit non-execution is neutral. An aborted process may already
+/// have run. Never infer dispatch from the tool's free-form output.
+pub(super) fn receipt_not_run(event: &Map<String, Value>) -> bool {
+    let meta = event.get("meta").unwrap_or(&Value::Null);
+    matches!(
+        event.get("status").and_then(Value::as_str),
+        Some("not_executed" | "not_started" | "aborted")
+    ) && event.get("executed") == Some(&Value::Bool(false))
+        && event.get("exit_code").is_none_or(Value::is_null)
+        && meta["exit_code"].is_null()
+        && meta["cancelled_after_action"].is_null()
+        && event.get("error_kind").and_then(Value::as_str) != Some("uncertain")
+}
+
 fn receipt_verdict(event: &Map<String, Value>) -> &'static str {
     let status = event
         .get("status")
@@ -3352,6 +3406,163 @@ mod tests {
         assert_eq!(state.attempts.len(), 1);
         assert_eq!(state.attempts["a1"].verdict, "open");
         assert!(state.held.is_empty());
+    }
+
+    #[test]
+    fn not_run_is_neutral_across_cache_replay_rollback_and_retries() {
+        use serde_json::json;
+        let root = tempdir().unwrap();
+        let mut journal = mw_journal(root.path());
+        let action = |call| json!({"tool":"exec","call_id":call,"arguments":{"cmd":"pytest"}});
+        let skip = |call| {
+            json!({"tool":"exec","call_id":call,"status":"not_executed","executed":false,
+                "exit_code":null,"error_kind":"constraint","text":"3 passed"})
+        };
+        append_obj(&mut journal, "action", action("a"));
+        append_obj(&mut journal, "tool_result", skip("a"));
+        let prefix = journal.events();
+        let state = TaskProjection::reduce(prefix).unwrap();
+        let row = &state.attempts["a1"];
+        assert_eq!(row.verdict, "not_run");
+        assert_eq!((row.tries, row.requests, state.goalless_streak), (0, 0, 0));
+        assert!(!row.verified);
+        assert_eq!(row.evidence, "ev:2");
+        let view = state.render_state(1200, "", &Default::default());
+        assert!(
+            view.contains("NOT_RUN (1 distinct) · latest a1 exec ev:2"),
+            "{view}"
+        );
+        assert!(!view.contains("INCONCLUSIVE") && !view.contains("dead-end"));
+        let rolled = crate::memory::workstate_rollback::rollback_from_event(
+            &state.to_workstate_snapshot(),
+            2,
+        )
+        .unwrap();
+        assert_eq!(rolled.snapshot["attempts"]["a1"]["verdict"], "rolled_back");
+
+        let cache = root.path().join("work.sqlite3");
+        let identity = WorkStateCacheIdentity {
+            source_journal_sha256: native_event_prefix_sha256(prefix).unwrap(),
+            event_count: prefix.len() as u64,
+            branch_token: "branch".into(),
+        };
+        rebuild_workstate_cache(&cache, &state, &identity).unwrap();
+        append_obj(&mut journal, "action", action("b"));
+        assert_eq!(
+            TaskProjection::reduce(journal.events()).unwrap().attempts["a1"].verdict,
+            "open"
+        );
+        append_obj(
+            &mut journal,
+            "tool_result",
+            json!({
+                "tool":"exec","call_id":"b","status":"failed","executed":true,"exit_code":1
+            }),
+        );
+        append_obj(&mut journal, "action", action("c"));
+        append_obj(&mut journal, "tool_result", skip("c"));
+        let replay = TaskProjection::reduce(journal.events()).unwrap();
+        let recovered =
+            rehydrate_workstate_projection(&cache, &identity, journal.events()).unwrap();
+        assert_eq!(
+            recovered.source,
+            WorkStateProjectionSource::CacheTail { from_event: 3 }
+        );
+        for projection in [recovered.projection, replay] {
+            let row = &projection.attempts["a1"];
+            assert_eq!(row.verdict, "failed");
+            assert_eq!(
+                (row.tries, row.requests, projection.goalless_streak),
+                (1, 1, 1)
+            );
+            assert_eq!(row.evs, [4]);
+            assert_eq!(row.last_ev, 4);
+            assert_eq!(row.evidence, "ev:4");
+        }
+    }
+
+    #[test]
+    fn not_run_needs_explicit_non_execution_without_contradictory_evidence() {
+        use serde_json::json;
+        for (fields, skipped) in [
+            (json!({"status":"not_executed"}), false),
+            (json!({"status":"not_started","executed":false}), true),
+            (json!({"status":"aborted","executed":false}), true),
+            (json!({"status":"aborted","executed":true}), false),
+            (json!({"status":"uncertain","executed":false}), false),
+            (
+                json!({"status":"not_executed","executed":false,"exit_code":0}),
+                false,
+            ),
+            (
+                json!({"status":"not_executed","executed":false,"meta":{"exit_code":1}}),
+                false,
+            ),
+        ] {
+            assert_eq!(
+                receipt_not_run(fields.as_object().unwrap()),
+                skipped,
+                "{fields}"
+            );
+        }
+        let root = tempdir().unwrap();
+        let mut journal = mw_journal(root.path());
+        append_obj(
+            &mut journal,
+            "action",
+            json!({"tool":"exec","call_id":"c","arguments":{"cmd":"inspect"}}),
+        );
+        append_obj(
+            &mut journal,
+            "effect_started",
+            json!({"tool":"exec","call_id":"c","executed":true}),
+        );
+        let mut state = TaskProjection::reduce(journal.events()).unwrap();
+        append_obj(
+            &mut journal,
+            "tool_result",
+            json!({"tool":"exec","call_id":"c","status":"not_executed","executed":false}),
+        );
+        state.reduce_tail(&journal.events()[3..]).unwrap();
+        assert_eq!(state.attempts["a1"].verdict, "inconclusive");
+    }
+
+    #[test]
+    fn not_run_cannot_hide_a_started_retry_behind_an_older_success() {
+        use serde_json::json;
+        let root = tempdir().unwrap();
+        let mut journal = mw_journal(root.path());
+        let action = |call| json!({"tool":"exec","call_id":call,"arguments":{"cmd":"pytest"}});
+        let skip =
+            |call| json!({"tool":"exec","call_id":call,"status":"not_executed","executed":false});
+        append_obj(&mut journal, "action", action("a"));
+        append_obj(
+            &mut journal,
+            "tool_result",
+            json!({
+                "tool":"exec","call_id":"a","status":"succeeded","executed":true,"exit_code":0,"text":"3 passed in 0.5s"
+            }),
+        );
+        append_obj(&mut journal, "action", action("b"));
+        append_obj(&mut journal, "tool_result", skip("b"));
+        let mut state = TaskProjection::reduce(journal.events()).unwrap();
+        assert_eq!(state.attempts["a1"].verdict, "worked");
+        assert_eq!(state.attempts["a1"].last_ev, 2);
+        assert!(state.attempts["a1"].verified);
+        append_obj(&mut journal, "action", action("c"));
+        append_obj(
+            &mut journal,
+            "effect_started",
+            json!({"tool":"exec","call_id":"c","executed":true}),
+        );
+        state.reduce_tail(&journal.events()[5..]).unwrap();
+        append_obj(&mut journal, "tool_result", skip("c"));
+        state.reduce_tail(&journal.events()[7..]).unwrap();
+        let row = &state.attempts["a1"];
+        assert_eq!(row.verdict, "inconclusive");
+        assert!(!row.verified);
+        assert_eq!(row.exit_code, None);
+        assert_eq!(row.evs, [2, 7]);
     }
 
     #[test]
@@ -6200,7 +6411,7 @@ mod tests {
     }
 
     #[test]
-    fn cache_v5_roundtrip_carries_the_ledger_and_tail_continues_numbering() {
+    fn cache_roundtrip_carries_the_ledger_and_tail_continues_numbering() {
         let root = tempdir().unwrap();
         let mut journal = mw_journal(root.path());
         append_obj(
@@ -6240,7 +6451,7 @@ mod tests {
         rebuild_workstate_cache(&cache, &cached_prefix, &identity).unwrap();
         let loaded = load_current_workstate_cache(&cache, &identity)
             .unwrap()
-            .expect("current v5 cache must load");
+            .expect("current cache must load");
         assert_eq!(loaded, cached_prefix);
         assert_eq!(loaded.attempts["a2"].touched_sigs, vec![Some([7, 9])]);
         assert_eq!(loaded.attempts["a2"].sigs_src, "live");

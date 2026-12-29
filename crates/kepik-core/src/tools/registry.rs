@@ -575,7 +575,7 @@ fn exec_descriptor(
     let machine = access == super::WorkspaceAccess::MachineCommands;
     let ps_tip = "For 5.1 compatibility, chain with ';' instead of '&&'. Pipe a single-quoted here-string (@' ... '@ | ssh host bash -s) for multiline remote or Python commands. \
                   Run optional probes and checks that may require administrator rights separately. A Kepik approval does not elevate Windows privileges. \
-                  An unhandled native failure can stop the script. Keep diagnostics visible and report failures handled via $LASTEXITCODE. \
+                  An unhandled native failure can stop the script. An immediate $LASTEXITCODE check allows continuation but does not clear the code. Keep native diagnostics separate; 2>&1 can corrupt text. \
                   For finite native output, Select-Object -First 10 -Wait lets the program finish.";
     let (shell, profile) = if machine {
         (
@@ -624,7 +624,7 @@ fn exec_descriptor(
         object_schema(
             &["cmd"],
             json!({
-                "cmd": bounded_string(1, 256 * 1024, "Issue independent checks in separate batches. A failure can skip later calls in the batch. Keep partial results and verify effects. Check the reported cause and inputs before retrying."),
+                "cmd": bounded_string(1, 256 * 1024, "Use separate batches for shell commands. After an ordinary failure, read-only tools can continue until the next potential change, including any exec. Diagnose each error from its own output. Reuse earlier results and verify partial effects before retrying."),
                 "timeout_ms": {
                     "type": "integer", "minimum": 1, "maximum": super::process::MAX_TIMEOUT_MS,
                     "description": format!("Milliseconds, including shell startup. Omit for {} ms. Example: 30000 means 30 seconds. A timeout may leave partial changes.", super::process::DEFAULT_TIMEOUT_MS)
@@ -1208,6 +1208,8 @@ mod tests {
                 "optional probes",
                 "stop the script",
                 "$LASTEXITCODE",
+                "does not clear the code",
+                "2>&1 can corrupt text",
                 "Select-Object -First 10 -Wait",
             ] {
                 assert!(machine.description.contains(detail));

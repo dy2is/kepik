@@ -1148,7 +1148,7 @@ fn classify_completed_postcondition(evidence: &[PathEvidence]) -> (Postcondition
     if evidence.is_empty() {
         return (
             Postcondition::Unknown,
-            Some("no cited path probe was provided. File changes were not checked.".into()),
+            Some(kepik_types::command::COMPLETED_WITHOUT_PROBES.into()),
         );
     }
     if let Some(item) = evidence.iter().find(|item| item.error.is_some()) {

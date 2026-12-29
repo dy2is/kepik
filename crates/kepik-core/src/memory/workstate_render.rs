@@ -815,6 +815,22 @@ impl TaskProjection {
             ));
         }
 
+        // A cancelled batch can contain many skipped calls. Keep one bounded
+        // pointer outside the failure slots, without repeating command text.
+        let skipped = self
+            .attempts
+            .values()
+            .filter(|a| a.verdict == "not_run" && cur_attempt_ids.contains(&a.id));
+        if let Some(last) = skipped.clone().max_by_key(|a| a.last_ev) {
+            out.push(format!(
+                "NOT_RUN ({} distinct) · latest {} {} ev:{}",
+                skipped.count(),
+                one_line(&last.id, 20),
+                one_line(&last.fp_class, 24),
+                last.last_ev
+            ));
+        }
+
         // 4b — named competing claims (gate: conflicts OR n_active <= 24)
         let n_active_decs = self
             .decisions

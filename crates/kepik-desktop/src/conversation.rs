@@ -592,8 +592,15 @@ impl Activity {
                 (Status::NoMatch, _) => "benign_no_match",
                 _ => return None,
             };
-            let suffix =
-                header.strip_prefix(&format!("[process exit code {code}, {verdict}] {reason}"))?;
+            let verbose = kepik_types::command::exit_summary(code, verdict, reason, false);
+            let suffix = header.strip_prefix(&verbose).or_else(|| {
+                if report.files != FileChecks::NoneRequested {
+                    return None;
+                }
+                header.strip_prefix(&kepik_types::command::exit_summary(
+                    code, verdict, reason, true,
+                ))
+            })?;
             let suffix = match report.windows_access_hint {
                 Some(hint) => suffix.strip_suffix(hint.summary())?,
                 None => suffix,

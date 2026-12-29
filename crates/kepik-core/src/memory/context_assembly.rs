@@ -17,7 +17,8 @@
 //!   `extract_ledger(events, 600)` (sid + event count + boundary-`n` guard;
 //!   tail-only on append; a same-count/same-stamp rewrite returns the stale
 //!   prefix, which is Python's inherited contract — pinned, not "fixed");
-//!   F4 origin gate: assistant → claims, never a recall source; atoms = the
+//!   F4 origin gate: assistant → claims, tool output excluded from automatic
+//!   system recall; atoms = the
 //!   MemoryStore READ view, O1 `context_text` = anchor (`static_prefix_len()-1`;
 //!   the Tier-0 tools/system seats are NOT view messages) + pins + history +
 //!   Known slot + keystone MINUS the query-substring messages,
@@ -3172,6 +3173,12 @@ fn salience_objective(view: &[PressureMessage], fallback: &str) -> String {
 /// only when `isinstance(code, int)` — booleans qualify (True is 1), FLOATS DO
 /// NOT. The prefix test uses `str(ev.get('text',''))`.
 fn receipt_verdict(event: &Value) -> &'static str {
+    if event
+        .as_object()
+        .is_some_and(super::workstate_projection::receipt_not_run)
+    {
+        return "not_run";
+    }
     let status = event
         .get("status")
         .map(py_str_value)
@@ -6967,7 +6974,14 @@ impl ContextAssembler {
             .filter_map(|row| row.get("n").and_then(Value::as_u64))
             .collect();
         let mut ledger = ledger_fetch.entries;
-        ledger.retain(|entry| entry.kind != "user" || !visible_ids.contains(&entry.n));
+        // A command can print arbitrary text resembling a decision or a TODO.
+        // Keep it in tool history and receipts, even when the visible tool
+        // body has been paged out and the echo filter can no longer see it.
+        ledger.retain(|entry| match entry.kind.as_str() {
+            "tool_result" => false,
+            "user" => !visible_ids.contains(&entry.n),
+            _ => true,
+        });
         // D02: Python `_atom_entries` swallows a memory-store read error and
         // returns []; the ledger recall STILL runs and can render. Never abort
         // the injector here.
@@ -16949,6 +16963,8 @@ mod tests {
                 "failed",
             ),
             (json!({"status": "benign_no_match"}), "worked"),
+            (json!({"status":"not_executed","executed":false}), "not_run"),
+            (json!({"status":"aborted","executed":true}), "inconclusive"),
             (json!({"status": "uncertain"}), "inconclusive"),
             (json!({"status": "weird"}), "inconclusive"),
         ];
@@ -18653,6 +18669,43 @@ mod tests {
                 "lost recent success, reopened={reopened}"
             );
             assert!(stats.pressure.final_tokens < stats.pressure.before_tokens);
+        }
+    }
+
+    #[test]
+    fn tool_output_is_never_recast_as_system_recall_after_a_fold() {
+        let (_root, memory) = empty_memory();
+        let mut assembler = ContextAssembler::new();
+        let comment = "# Using staging fallback test-fixture.ini";
+        // Put both copies past the receipt preview so a text match cannot
+        // accidentally hide a regression in the origin check.
+        let output = format!("{}\r\n{comment}\r\n{comment}\r\n", "x".repeat(640));
+        let mut events = vec![
+            json!({"n":1,"kind":"objective","text":"Keep the release stable."}),
+            json!({"n":2,"kind":"user","text":"Decided to use port 8080 for the staging deploy."}),
+            json!({"n":3,"kind":"assistant","tool_calls":[
+                {"id":"c1","name":"exec","arguments":{"cmd":"show-config"}}]}),
+            json!({"n":4,"kind":"tool_result","protocol":crate::tools::model::TOOL_RESULT_PROTOCOL,
+                "call_id":"c1","tool":"exec","status":"succeeded","text":output,
+                "meta":{"untrusted":true,"exit_code":0}}),
+        ];
+        let (before, _) = assemble_with(&mut assembler, &events, &memory, None, "t1");
+        assert!(before
+            .messages()
+            .iter()
+            .any(|row| row.role == "tool" && row.text.contains(&output)));
+        events.extend([
+            json!({"n":5,"kind":"episode","start":2,"end":5,"text":"Earlier work."}),
+            json!({"n":6,"kind":"user","text":"Which staging deploy port did we decide to use?"}),
+        ]);
+        // Once the tool message no longer contributes to the context used for
+        // echo detection, the same origin rule must hold on replay.
+        for state in [&mut assembler, &mut ContextAssembler::new()] {
+            let (after, stats) = assemble_with(state, &events, &memory, None, "t2");
+            let recall = recall_slot_text(&after).expect("retain the user's earlier decision");
+            assert!(recall.contains("port 8080"), "{recall}");
+            assert!(!recall.contains("test-fixture.ini"), "{recall}");
+            assert_eq!(stats.recall.item_count, 1);
         }
     }
 

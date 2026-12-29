@@ -110,7 +110,13 @@ pub fn rollback_from_event(snapshot: &Value, cut: u64) -> io::Result<WorkStateRo
                 ),
                 "attempts" => matches!(
                     status,
-                    "open" | "worked" | "failed" | "inconclusive" | "superseded" | "rolled_back"
+                    "open"
+                        | "worked"
+                        | "failed"
+                        | "inconclusive"
+                        | "not_run"
+                        | "superseded"
+                        | "rolled_back"
                 ),
                 "hypotheses" => matches!(
                     status,

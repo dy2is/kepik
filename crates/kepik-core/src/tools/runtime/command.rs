@@ -152,10 +152,6 @@ pub(super) fn foreground(call: &ToolCallEnvelope, run: process::ProcessRun) -> T
         None
     };
     if status != ToolStatus::Succeeded || text.is_empty() || !run.path_evidence.is_empty() {
-        let exit = run.outcome.exit_code.map_or_else(
-            || "no exit code".to_owned(),
-            |code| format!("exit code {code}"),
-        );
         let reason = run
             .outcome
             .postcondition_reason
@@ -185,8 +181,15 @@ pub(super) fn foreground(call: &ToolCallEnvelope, run: process::ProcessRun) -> T
                 run.outcome.timed_out.then_some(run.timeout.as_millis()),
                 reason,
             )
+        } else if let Some(code) = run.outcome.exit_code {
+            kepik_types::command::exit_summary(
+                code,
+                verdict,
+                reason,
+                run.path_evidence.is_empty() && !run.supervision_failed,
+            )
         } else {
-            format!("[process {exit}, {verdict}] {reason}")
+            format!("[process no exit code, {verdict}] {reason}")
         };
         // The supervisor de-duplicates citations in request order. Keep
         // paths and untrusted command text out of the observation labels.
@@ -547,7 +550,9 @@ mod tests {
                         cancelled: false,
                         timed_out: false,
                         postcondition: process::Postcondition::Unknown,
-                        postcondition_reason: Some("No file checks requested.".into()),
+                        postcondition_reason: Some(
+                            kepik_types::command::COMPLETED_WITHOUT_PROBES.into(),
+                        ),
                         output_path: None,
                         benign_exit: false,
                         supervision_failed: false,
@@ -577,8 +582,14 @@ mod tests {
             let ok = receipt(0, out, err, text, false);
             assert_eq!(ok.status, ToolStatus::Succeeded);
             assert_eq!(ok.meta["console_silent"], true);
-            assert!(ok.text.starts_with("[process exit code 0, succeeded]"));
-            assert!(ok.text.ends_with("No visible console output."));
+            assert_eq!(
+                ok.text,
+                "[process exit code 0, succeeded] No visible console output."
+            );
+            assert_eq!(
+                ok.meta["postcondition_reason"],
+                kepik_types::command::COMPLETED_WITHOUT_PROBES
+            );
             let failed = receipt(37, out, err, text, false);
             assert_eq!(failed.status, ToolStatus::Failed);
             assert!(failed.text.contains("exit code 37, failed"));
@@ -586,6 +597,15 @@ mod tests {
         }
         let nonempty = receipt(0, "\r\n  real\n", "", "\r\n  real\n", false);
         assert_eq!(nonempty.text, "\r\n  real\n");
+        let failed = receipt(1, "", "error", "[stderr]\nerror", false);
+        assert_eq!(
+            failed.text,
+            "[process exit code 1, failed]\n[stderr]\nerror"
+        );
+        assert_eq!(
+            failed.meta["console_prefix_bytes"],
+            "[process exit code 1, failed]\n".len()
+        );
         let incomplete = receipt(0, " ", "", "[retained log]", true);
         assert_eq!(incomplete.meta["console_silent"], false);
         assert_eq!(incomplete.text, "[retained log]");

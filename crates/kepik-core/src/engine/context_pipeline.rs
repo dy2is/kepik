@@ -224,6 +224,27 @@ fn is_kept_despite_empty_text(message: &ContextMessage) -> bool {
     false
 }
 
+/// Only an objective that survived intact as a user message can stand in for
+/// its own anchor. Keep the anchor if pressure removed the original, or if it
+/// contains even one additional constraint, task, or prior-session note.
+fn visible_objective(anchor: &str, history: &[ContextMessage]) -> bool {
+    let Some((_, body)) = anchor.split_once("\">\n") else {
+        return false;
+    };
+    let Some(objective) = body
+        .strip_prefix("objective: ")
+        .and_then(|b| b.strip_suffix("\n</work-anchor>"))
+    else {
+        return false;
+    };
+    !objective.is_empty()
+        && !objective.contains(['\n', '\r'])
+        && crate::memory::context_engine::anchor_version_is_valid(anchor)
+        && history
+            .iter()
+            .any(|m| m.role == "user" && m.text == objective)
+}
+
 /// Map a projection view plus its assembly report into a provider-neutral
 /// [`ProjectedRequest`]. Pure: no protocol input, no I/O, no clock, no env.
 ///
@@ -276,6 +297,15 @@ pub fn map_projection(
             volatile_tail_start,
         );
         let is_static_seat = static_seat == Some(index);
+        // Omit both the duplicate and its own cache breakpoint. The index of
+        // the surviving history breakpoint is computed from emitted messages.
+        if is_static_seat
+            && view
+                .get(static_prefix_end..volatile_tail_start)
+                .is_some_and(|history| visible_objective(&message.text, history))
+        {
+            continue;
+        }
 
         // Python filters empty content blocks (`client.py` `_append_user`).
         // The shared predicate exempts tool-call carriers and tool results.
@@ -592,6 +622,41 @@ mod tests {
             actual, golden["mapper"],
             "mapper output diverged from the pinned golden"
         );
+    }
+
+    #[test]
+    fn visible_objective_replaces_only_an_exact_single_purpose_anchor() {
+        let mut view = scenario_view();
+        let stats = scenario_stats();
+        let anchor = |body| crate::memory::context_engine::render_anchor(body, 1000).0;
+        view[2].text = anchor("objective: first question");
+        let projected = map_projection(&view, &stats).unwrap();
+        assert_eq!(projected.cache_breakpoints, [6]);
+        assert_eq!(
+            projected
+                .messages
+                .iter()
+                .filter(|m| m.content.contains("first question"))
+                .count(),
+            1
+        );
+        assert_eq!(projected.messages[6].content, "second question");
+        for body in [
+            "objective: first question\nconstraints (user):\n- keep data",
+            "objective: first",
+            "objective: original question",
+        ] {
+            view[2].text = anchor(body);
+            assert_eq!(
+                map_projection(&view, &stats).unwrap().cache_breakpoints,
+                [1, 7]
+            );
+        }
+        view[2].text = anchor("objective: first question");
+        view[4].role = "assistant".into();
+        let folded = map_projection(&view, &stats).unwrap();
+        assert_eq!(folded.messages[1].content, view[2].text);
+        assert_eq!(folded.cache_breakpoints, [1, 7]);
     }
 
     #[test]

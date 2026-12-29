@@ -61,6 +61,21 @@ impl FileChecks {
     }
 }
 
+/// A completed process without citations has no file observation to display.
+/// Preserve the reason in metadata and recognize the original verbose header
+/// during replay. Never drop a nonstandard reason or an interruption warning.
+pub const COMPLETED_WITHOUT_PROBES: &str =
+    "no cited path probe was provided. File changes were not checked.";
+
+pub fn exit_summary(code: i32, verdict: &str, reason: &str, unchecked: bool) -> String {
+    let mut prefix = format!("[process exit code {code}, {verdict}]");
+    if !reason.is_empty() && !(unchecked && reason == COMPLETED_WITHOUT_PROBES) {
+        prefix.push(' ');
+        prefix.push_str(reason);
+    }
+    prefix
+}
+
 /// A stopped command without file probes has one standard explanation.
 /// Sharing its exact form lets the desktop separate machine guidance from
 /// console bytes without parsing the program's untrusted output.

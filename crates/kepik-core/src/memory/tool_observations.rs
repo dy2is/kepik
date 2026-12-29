@@ -302,16 +302,41 @@ fn commands(events: &[Value], actions: &HashMap<u64, &Value>) -> Observations {
     let mut attempts = Vec::new();
     let mut started = HashMap::new();
     let mut turn_start = 0;
+    let mut turn = None;
+    let mut closed = false;
     for (i, event) in events.iter().enumerate() {
         let Some(n) = event["n"].as_u64() else {
             continue;
         };
         match event["kind"].as_str() {
-            Some("turn_start" | "turn_end" | "turn_suspend") => {
-                attempts.clear();
+            Some("turn_start") => {
+                let parent = event["continued_from_turn"]
+                    .as_str()
+                    .filter(|s| !s.is_empty());
+                // Play explicitly links the next turn to its predecessor.
+                // Never infer that link from similar prompts or exit codes.
+                if !closed || parent.is_none() || parent != turn {
+                    attempts.clear();
+                }
+                turn = event["turn_id"].as_str();
+                closed = false;
                 started.clear();
                 turn_start = n;
             }
+            Some("turn_end" | "turn_suspend") => {
+                started.clear();
+                closed = true;
+            }
+            Some("user") => {
+                // Steering can change the objective inside an open turn.
+                // Keep the original receipts in history, not in the active index.
+                attempts.clear();
+                started.clear();
+                if closed {
+                    turn = None;
+                }
+            }
+            _ if closed => continue,
             Some("effect_started") if event["tool"] == "exec" => {
                 if let Some(id) = event["action_id"].as_str() {
                     started.insert(id, event);
@@ -337,11 +362,17 @@ fn commands(events: &[Value], actions: &HashMap<u64, &Value>) -> Observations {
     // Keep an outstanding file check even when its process failure has
     // already been summarized. Never present one exit as three problems.
     view.summarized.extend(&view.process_only);
+    if closed {
+        return view;
+    }
     // Compare served bytes as well as command identity. Equal exit codes
     // alone say nothing about the output or the effects of either run.
     let mut latest = HashMap::new();
     for &(i, cmd, outcome) in attempts.iter().rev() {
         let e = &events[i];
+        if e["n"].as_u64().is_some_and(|n| n < turn_start) {
+            break;
+        }
         let Some(text) = e["text"].as_str() else {
             continue;
         };
@@ -366,7 +397,17 @@ fn commands(events: &[Value], actions: &HashMap<u64, &Value>) -> Observations {
     if pending.is_empty() {
         return view;
     }
-    view.text = format!("[Command failures this turn: {}. Check prerequisites before retrying. If this affects the goal, explain the impact now. Verify a fallback or report what remains blocked.]", pending.len());
+    // This index is rendered on *every* request. Repeating an instruction
+    // to announce the same failure invites a progress update loop.
+    let scope = if pending
+        .iter()
+        .any(|f| events[f.at]["n"].as_u64().is_some_and(|n| n < turn_start))
+    {
+        "across linked turns"
+    } else {
+        "this turn"
+    };
+    view.text = format!("[Command failures {scope}: {}. Historical observations. Equal exit codes do not establish a common cause.]", pending.len());
     for failure in pending.iter().take(3) {
         let event = &events[failure.at];
         if let Some(n) = event["n"].as_u64() {
@@ -393,8 +434,22 @@ fn commands(events: &[Value], actions: &HashMap<u64, &Value>) -> Observations {
         let quoted = label(&preview)
             .filter(|s| s.len() <= 150)
             .unwrap_or_default();
+        let files = match FileChecks::from_meta(&event["meta"]) {
+            FileChecks::Confirmed => ", cited files changed",
+            FileChecks::Incomplete => ", file changes unverified",
+            _ => "",
+        };
+        let output = if event["meta"]["console_silent"] == true {
+            ", no visible output"
+        } else if event["meta"]["output_truncated"] == true
+            || event["meta"]["excerpt_truncated"] == true
+        {
+            ", output truncated"
+        } else {
+            ""
+        };
         view.text.push_str(&format!(
-            "\nev:{} exec {reason} ×{} {}",
+            "\nev:{} exec {reason} ×{}{files}{output} {}",
             event["n"], failure.count, quoted
         ));
     }
@@ -894,6 +949,46 @@ pub(super) mod tests {
         success[2]["meta"]["postcondition"] = json!("landed");
         success[2]["meta"]["path_evidence"] = json!([{"changed":true}]);
         events.extend(success);
+        assert!(recent(&events, 0).is_empty());
+    }
+
+    #[test]
+    fn linked_play_keeps_distinct_failures_without_repeating_an_instruction() {
+        let mut events = vec![json!({"n":0,"kind":"turn_start","turn_id":"t1"})];
+        let mut first = exec(1, "first", 1);
+        first[2]["meta"]["console_silent"] = json!(true);
+        events.extend(first);
+        let mut other = exec(4, "other", 1);
+        other[2]["meta"]["path_evidence"] = json!([{"error":"untrusted"}]);
+        events.extend(other);
+        events.extend(exec(7, "inspect", 0));
+        let view = recent(&events, 0);
+        assert!(view.contains("Command failures this turn: 2"));
+        assert!(view.contains("ev:3 exec exit 1 ×1, no visible output"));
+        assert!(view.contains("ev:6 exec exit 1 ×1, file changes unverified"));
+        assert!(!view.contains("explain the impact now") && !view.contains("untrusted"));
+        events.push(json!({"n":10,"kind":"turn_end","turn_id":"t1"}));
+        assert!(recent(&events, 0).is_empty());
+        let play = json!({"n":11,"kind":"turn_start","turn_id":"t2","continued_from_turn":"t1"});
+        events.push(play.clone());
+        assert!(recent(&events, 0).contains("across linked turns: 2"));
+        assert!(recent(&events, 7).is_empty());
+        events[11]["continued_from_turn"] = json!("another");
+        assert!(recent(&events, 0).is_empty());
+        events[11] = play;
+        let mut steered = events[..4].to_vec();
+        steered.push(json!({"n":4,"kind":"user","steer":true,"text":"Check another input"}));
+        steered.extend(exec(5, "new check", 1));
+        steered.extend_from_slice(&events[10..]);
+        let view = recent(&steered, 0);
+        assert!(!view.contains("ev:3 ") && view.contains("ev:7 "));
+        let mut dangling = events.clone();
+        dangling.remove(10);
+        assert!(recent(&dangling, 0).is_empty());
+        events.extend(exec(12, "first", 0));
+        let view = recent(&events, 0);
+        assert!(!view.contains("ev:3 ") && view.contains("ev:6 "));
+        events.push(json!({"n":15,"kind":"turn_start","turn_id":"fresh"}));
         assert!(recent(&events, 0).is_empty());
     }
 

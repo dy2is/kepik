@@ -341,6 +341,17 @@ fn quote(s: &str) -> String {
 // setup is selected by a fixed prefix, never by inherited environment data.
 // The shell removes the separate source variable before invoking any child.
 const EXEC_SOURCE: &str = "KEPIK_EXEC_SOURCE";
+const EXECUTABLE_EXTENSIONS: &str = ".COM;.EXE;.BAT;.CMD";
+
+// PowerShell uses PATHEXT to decide whether to wait for a native process
+// and collect its exit code. Supply the fallback before starting the shell.
+// Preserve any nonempty host configuration, including custom extensions.
+fn host_path_ext(value: Option<std::ffi::OsString>) -> std::ffi::OsString {
+    value
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| EXECUTABLE_EXTENSIONS.into())
+}
+
 const POWERSHELL_RUNNER: &str = concat!(
     "$private:KepikIsolated = $true\n",
     include_str!("windows_exec/runner.ps1")
@@ -571,6 +582,31 @@ fn run_trusted_fixture_with_wsl_utf8(
         .unwrap();
     assert!(!home.exists(), "host command initialized an MXC profile");
     output
+}
+
+#[test]
+fn trusted_powershell_missing_path_ext_preserves_native_exit_and_output() {
+    use std::os::windows::process::CommandExt;
+    assert_eq!(host_path_ext(Some(".EXE;.CUSTOM".into())), ".EXE;.CUSTOM");
+    for shell in trusted_test_shells() {
+        for value in [None, Some(std::ffi::OsString::new())] {
+            let result = std::process::Command::new(&shell)
+                .args(TRUSTED_POWERSHELL_ARGS)
+                .env("PATHEXT", host_path_ext(value))
+                .env(
+                    EXEC_SOURCE,
+                    r#"cmd.exe /d /c exit 31; "observed=$LASTEXITCODE""#,
+                )
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .unwrap();
+            assert_eq!(result.status.code(), Some(31), "{shell:?} {result:?}");
+            assert_eq!(
+                String::from_utf8_lossy(&result.stdout).trim(),
+                "observed=31"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1116,7 +1152,7 @@ pub(super) fn plan(
         ("WINDIR".into(), win),
         ("ComSpec".into(), format!(r"{system}\cmd.exe")),
         ("PATH".into(), paths.join(";")),
-        ("PATHEXT".into(), ".COM;.EXE;.BAT;.CMD".into()),
+        ("PATHEXT".into(), EXECUTABLE_EXTENSIONS.into()),
         ("TEMP".into(), temp.clone()),
         ("TMP".into(), temp.clone()),
         ("USERPROFILE".into(), temp.clone()),
@@ -1350,6 +1386,7 @@ fn spawn_trusted_host(
     let mut cmd = tokio::process::Command::new(shell);
     cmd.args(TRUSTED_POWERSHELL_ARGS)
         .current_dir(cwd)
+        .env("PATHEXT", host_path_ext(std::env::var_os("PATHEXT")))
         .env(EXEC_SOURCE, command)
         .env("PYTHONIOENCODING", "utf-8")
         .stdin(std::process::Stdio::null())

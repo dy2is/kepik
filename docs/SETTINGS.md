@@ -86,6 +86,21 @@ and reopen it normally to return to standard Windows permissions.
 
 ### Reading a Windows command failure
 
+When the Windows host omits [`PATHEXT`](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_command_precedence?view=powershell-7.6)
+or leaves it empty, the child shell receives `.COM;.EXE;.BAT;.CMD`.
+Kepik preserves custom extension lists and leaves the parent environment alone.
+
+In a batch, a normal failed process can still be followed by read-only tools.
+The first operation that could change state stops the rest of the batch.
+Any shell command counts as a potential change, even if its stated goal is
+inspection. Run independent shell checks in separate batches. An explicit
+stop or a loss of supervision can also stop reads.
+
+`NOT_RUN` means the call never started. Its command has no exit code.
+An uncertain result can mean a process started and some work took place.
+Play carries failure references across linked turns. The references describe
+individual commands, not the current status of the whole task.
+
 When a command prints a table followed by text, Kepik finishes formatting
 the table so that the later lines remain visible. A receipt that says
 **No visible console output** still includes the exit code. This means
@@ -95,6 +110,14 @@ intended effects before deciding whether to run it again.
 Some programs send UTF-16LE through a PowerShell text pipeline. Kepik
 recognizes split line endings and preserves the replacement character
 `�` where the earlier conversion already lost a character.
+For readable native output, keep standard output and standard error separate
+when possible. [PowerShell treats merged streams as text](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_redirection?view=powershell-7.5#example-7-redirecting-binary-data-from-a-native-command).
+
+Kepik allows an immediate exit-code check to run after a native failure.
+Printing [`$LASTEXITCODE`](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_automatic_variables?view=powershell-7.5#lastexitcode)
+can show the error and let later statements run. It does not reset that code.
+For finite output, [`Select-Object -Wait`](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.utility/select-object?view=powershell-7.5)
+allows the upstream command to finish even if only a few rows are displayed.
 
 Check the reported line and exit code. An unhandled native failure can stop
 the script before later commands run. An assignment can capture diagnostics

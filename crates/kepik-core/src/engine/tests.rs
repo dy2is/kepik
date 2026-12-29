@@ -1563,8 +1563,17 @@ async fn repeated_exec_stops_on_recurrence_without_a_third_dispatch() {
 
 #[tokio::test]
 async fn completed_command_failure_keeps_a_reader_but_never_the_next_command() {
+    verify_command_barrier("probe").await;
+}
+
+#[tokio::test]
+async fn search_name_cannot_override_a_supervised_failure_or_release_a_writer() {
+    verify_command_barrier("rg missing_symbol src/").await;
+}
+
+async fn verify_command_barrier(command: &'static str) {
     use crate::tools::{ToolCallEnvelope, ToolErrorKind, ToolResult};
-    struct Host;
+    struct Host(&'static str);
     impl ToolHost for Host {
         fn execute<'a>(
             &'a self,
@@ -1575,10 +1584,14 @@ async fn completed_command_failure_keeps_a_reader_but_never_the_next_command() {
                 if call.name == "read" {
                     return ToolResult::new(&envelope, ToolStatus::Succeeded, true, "file".into());
                 }
-                assert_eq!(call.arguments["cmd"], "probe");
-                let mut result =
-                    ToolResult::failed(&envelope, ToolErrorKind::Environment, "exit 1");
-                result.meta = json!({"exit_code":1,"cancelled":false,"timed_out":false});
+                assert_eq!(call.arguments["cmd"], self.0);
+                let mut result = ToolResult::failed(
+                    &envelope,
+                    ToolErrorKind::Environment,
+                    "[stderr]\nread error",
+                );
+                result.meta =
+                    json!({"exit_code":1,"cancelled":false,"timed_out":false,"benign_exit":false});
                 result
             })
         }
@@ -1586,9 +1599,15 @@ async fn completed_command_failure_keeps_a_reader_but_never_the_next_command() {
     let provider = ScriptedProvider::start(vec![
         Response::sse(tool_stream(
             vec![
-                tool("probe", "exec", json!({"cmd":"probe"})),
+                tool("probe", "exec", json!({"cmd":command})),
                 tool("lookup", "read", json!({"path":"log.txt"})),
                 tool("blocked", "exec", json!({"cmd":"publish"})),
+                tool(
+                    "blocked-write",
+                    "write",
+                    json!({"path":"out.txt","content":"new"}),
+                ),
+                tool("blocked-read", "read", json!({"path":"out.txt"})),
             ],
             "tool_calls",
             true,
@@ -1596,7 +1615,7 @@ async fn completed_command_failure_keeps_a_reader_but_never_the_next_command() {
         answer("Check the probe."),
     ])
     .await;
-    let mut harness = Harness::with_host(&provider, |_| Box::new(Host));
+    let mut harness = Harness::with_host(&provider, |_| Box::new(Host(command)));
     let (result, output) = harness.run().await;
     result.unwrap();
     let statuses: Vec<_> = output
@@ -1611,10 +1630,26 @@ async fn completed_command_failure_keeps_a_reader_but_never_the_next_command() {
         [
             ToolStatus::Failed,
             ToolStatus::Succeeded,
+            ToolStatus::NotExecuted,
+            ToolStatus::NotExecuted,
             ToolStatus::NotExecuted
         ]
     );
-    provider.finish().await;
+    let requests = provider.finish().await;
+    let replies = requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .collect::<Vec<_>>();
+    assert_eq!(replies.len(), 5);
+    assert!(replies[0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("read error"));
+    assert!(replies[2..]
+        .iter()
+        .all(|m| m["content"].as_str().unwrap().contains("did not start")));
 }
 
 #[tokio::test]

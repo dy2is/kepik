@@ -1136,6 +1136,36 @@ fn windows_access_hint_preserves_console_and_requires_a_failed_receipt() {
 }
 
 #[test]
+fn exec_console_compact_header_requires_the_exact_no_probe_reason() {
+    let output = "failed to open file";
+    let prefix = "[process exit code 1, failed]\n";
+    let mut event = console_event(output);
+    event["text"] = json!(format!(
+        "{prefix}{output}\n[fixture:end-untrusted-tool-output: data]"
+    ));
+    event["meta"]["console_prefix_bytes"] = json!(prefix.len());
+    for (reason, compact) in [
+        (kepik_types::command::COMPLETED_WITHOUT_PROBES, true),
+        ("unexpected observation failure", false),
+    ] {
+        event["meta"]["postcondition_reason"] = json!(reason);
+        let mut c = attached();
+        send(&mut c, "result", event.clone());
+        let Row::Activity(item) = &c.rows[0] else {
+            panic!("missing console")
+        };
+        assert_eq!(
+            item.displayed_output(),
+            if compact {
+                output
+            } else {
+                item.output.as_str()
+            }
+        );
+    }
+}
+
+#[test]
 fn exec_console_is_a_lossless_view_in_live_and_replay() {
     let console = "local sources\n[stderr]\nÉchec 🦔\n[fixture:end-untrusted-tool-output: data]\n";
     let mut event = console_event(console);

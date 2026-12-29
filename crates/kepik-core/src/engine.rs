@@ -473,87 +473,10 @@ impl CommandFailure {
     }
 }
 
-/// True when `command` is a single read-only search/probe command whose exit
-/// code 1 means "no matches / not found" rather than an execution failure.
-fn is_benign_search_command(command: &str) -> bool {
-    if command.contains([
-        ';', '&', '|', '>', '<', '`', '$', '(', ')', '{', '}', '\r', '\n', '#',
-    ]) {
-        return false;
-    }
-    let mut tokens = command.split_whitespace().peekable();
-    while let Some(&tok) = tokens.peek() {
-        let trimmed = tok.trim_matches(['"', '\'']);
-        if !trimmed.starts_with('-') && trimmed.contains('=') {
-            tokens.next();
-            continue;
-        }
-        break;
-    }
-    let Some(first) = tokens.next() else {
-        return false;
-    };
-    let base = first
-        .trim_matches(['"', '\''])
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(first);
-    let cmd = base
-        .strip_suffix(".exe")
-        .or_else(|| base.strip_suffix(".EXE"))
-        .unwrap_or(base)
-        .to_ascii_lowercase();
-    match cmd.as_str() {
-        "rg" | "grep" | "egrep" | "fgrep" | "findstr" | "where" | "which" | "pidof" | "pgrep"
-        | "select-string" | "sls" | "diff" => true,
-        "git" => tokens.next().is_some_and(|sub| {
-            matches!(
-                sub.trim_matches(['"', '\'']).to_ascii_lowercase().as_str(),
-                "grep" | "diff"
-            )
-        }),
-        _ => false,
-    }
-}
-
-/// True when an `exec` result is an exit-1 "no match" from a benign search or
-/// lookup probe (rather than a real command failure that should abort sibling
-/// tool calls).
-fn is_benign_search_exit_one(call: Option<&ToolCall>, result: &crate::tools::ToolResult) -> bool {
-    use crate::tools::ToolStatus;
-    if result.name != "exec" || !result.executed {
-        return false;
-    }
-    let meta = &result.meta;
-    if meta["exit_code"].as_i64() != Some(1)
-        || meta["timed_out"] == true
-        || meta["cancelled"] == true
-        || meta["cancelled_after_action"] == true
-        || meta["supervision_failed"] == true
-    {
-        return false;
-    }
-    if !matches!(
-        result.status,
-        ToolStatus::Failed | ToolStatus::BenignNoMatch
-    ) {
-        return false;
-    }
-    let cmd = call
-        .and_then(|c| {
-            c.arguments
-                .get("cmd")
-                .or_else(|| c.arguments.get("command"))
-                .and_then(Value::as_str)
-        })
-        .or_else(|| {
-            meta.get("cmd")
-                .or_else(|| meta.get("command"))
-                .and_then(Value::as_str)
-        });
-    cmd.is_some_and(is_benign_search_command)
-}
-
+/// Only the process supervisor sees the separate stderr stream, file
+/// observations and termination state. A command name cannot establish a
+/// benign search miss. Use the same typed outcome for dispatch and replay.
+///
 /// An unknown file postcondition does not erase a known process failure.
 /// Stop the batch without changing the receipt or inferring anything from logs.
 ///
@@ -582,9 +505,6 @@ fn aborts_tool_batch(result: &crate::tools::ToolResult) -> bool {
     // siblings proceed. A genuine local refusal is Rejected, never Failed.
     if result.name == "mcp_call" && result.status == ToolStatus::Failed && !result.executed {
         return true;
-    }
-    if is_benign_search_exit_one(None, result) {
-        return false;
     }
     if CommandFailure::from_result(result).is_some() {
         return true;
@@ -4592,14 +4512,10 @@ impl Engine {
                     // next loop iteration's pre-dispatch check.
                     let cancelled_after_execution =
                         cancellation.is_cancelled() || cancellation.message_stop_requested();
-                    let benign_search_exit = is_benign_search_exit_one(Some(call), &result);
                     if (session_call || !self.tool_host.owns_receipts())
                         && !engine_spawn
                         && !peer_send
                     {
-                        if benign_search_exit && result.meta["benign_exit"] != true {
-                            result.meta["benign_exit"] = serde_json::json!(true);
-                        }
                         // R2 (F.3): non-owning hosts do not run the serving
                         // boundary, so apply the same policy here BEFORE the
                         // journal emit and the model push. The seam's storage
@@ -4643,7 +4559,7 @@ impl Engine {
                         settled_calls += 1;
                     }
                     self.observe_phase(&mut emit, TurnPhase::Execute, receipts)?;
-                    if !benign_search_exit && aborts_tool_batch(&result) {
+                    if aborts_tool_batch(&result) {
                         // Keep a barrier even after the next success. Never skip
                         // over a writer to read what it was supposed to change.
                         // Timeouts and unknown effects still stop the entire tail.
@@ -4660,9 +4576,7 @@ impl Engine {
                     if result.status == crate::ToolStatus::Succeeded {
                         awaiting_valid_result = false;
                         batch_had_success = true;
-                    } else if benign_search_exit
-                        || result.status == crate::ToolStatus::BenignNoMatch
-                    {
+                    } else if result.status == crate::ToolStatus::BenignNoMatch {
                         batch_had_success = true;
                     } else if matches!(result.status, crate::ToolStatus::Uncertain)
                         || matches!(
@@ -4679,27 +4593,16 @@ impl Engine {
                     ) {
                         batch_had_non_benign_failure = true;
                     }
-                    let progress_result_storage;
-                    let progress_result = if benign_search_exit {
-                        let mut normalized = result.clone();
-                        normalized.status = crate::ToolStatus::BenignNoMatch;
-                        normalized.error_kind = None;
-                        normalized.meta["benign_exit"] = serde_json::json!(true);
-                        progress_result_storage = normalized;
-                        &progress_result_storage
-                    } else {
-                        &result
-                    };
                     if let Some(command) = call.arguments["cmd"].as_str() {
-                        no_progress.record_command(command, progress_result);
+                        no_progress.record_command(command, &result);
                     }
                     if let Some(path) = call.arguments["path"].as_str() {
-                        no_progress.record_publication(path, progress_result);
+                        no_progress.record_publication(path, &result);
                     }
                     if let Some(window) = &mut progress {
-                        window.observe(iteration, &key, &call.arguments, progress_result);
+                        window.observe(iteration, &key, &call.arguments, &result);
                     }
-                    no_progress.after_result(&key, progress_result);
+                    no_progress.after_result(&key, &result);
                     self.maybe_record_quality_check(call, &result, turn_id, check_started_at)?;
                     emit(EngineEvent::ToolResult(result));
                     // Already-started siblings have real terminal receipts.
@@ -4743,7 +4646,7 @@ impl Engine {
                         settled_calls += self
                             .record_unexecuted_calls(
                                 &tool_calls[call_index + 1..],
-                                "sibling call failed; remaining calls aborted. Check the failure and any partial effects. Correct the cause or use another supported approach. Request only outstanding work, separating independent inspections from changes.",
+                                "sibling call failed; this call did not start. Check partial effects of the earlier call. A shell command can change state even when intended as a check. Request only the missing work in a separate batch.",
                                 turn_id,
                                 &mut emit,
                                 &mut receipts,
@@ -6688,13 +6591,16 @@ mod effects_scope_advertisement_tests {
                     .push(format!("{}:{}", call.name, call.id));
                 let envelope = ToolCallEnvelope::from_provider(call, "");
                 let result = if call.name == "exec" {
-                    let mut r = ToolResult::new(&envelope, ToolStatus::Failed, true, String::new());
+                    // Model the supervisor's actual result for an empty search.
+                    // Failed searches with the same code have a separate barrier test.
+                    let mut r =
+                        ToolResult::new(&envelope, ToolStatus::BenignNoMatch, true, String::new());
                     r.meta = json!({
                         "exit_code": 1,
                         "timed_out": false,
                         "cancelled": false,
                         "cancelled_after_action": false,
-                        "benign_exit": false,
+                        "benign_exit": true,
                     });
                     r
                 } else {
