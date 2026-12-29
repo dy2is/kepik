@@ -3,6 +3,16 @@ use super::*;
 use crate::elevation::Request;
 use std::{fs, io, path::Path};
 
+/// Release the lock at the end of the write even if a concurrent process
+/// launch briefly shares the open file description.
+struct PreferenceLock(fs::File);
+
+impl Drop for PreferenceLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 impl Preferences {
     /// A regular settings save keeps the current admin default on disk.
     /// Explicit default changes preserve all other fields, including newer ones.
@@ -17,6 +27,7 @@ impl Preferences {
             .write(true)
             .open(path.with_extension("lock"))?;
         lock.try_lock().map_err(io::Error::other)?;
+        let _guard = PreferenceLock(lock);
         let bytes = match fs::read(path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => b"{}".to_vec(),
@@ -167,6 +178,26 @@ mod tests {
         assert_eq!(saved["admin_for_new_chats"], true);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn admin_default_releases_the_lock_before_inherited_handles_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop.lock");
+        let file = fs::File::create(&path).unwrap();
+        file.try_lock().unwrap();
+        let inherited = file.try_clone().unwrap();
+        let guard = PreferenceLock(file);
+        let another = fs::File::open(&path).unwrap();
+        assert!(matches!(
+            another.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        drop(guard);
+        another.try_lock().unwrap();
+        another.unlock().unwrap();
+        drop(inherited);
+    }
+
     #[test]
     fn admin_default_failed_writes_keep_the_previous_choice() {
         let dir = tempfile::tempdir().unwrap();
@@ -187,6 +218,7 @@ mod tests {
         lock.try_lock().unwrap();
         assert!(prefs.write_windows(&path, Some(true)).is_err());
         assert!(!prefs.admin_for_new_chats);
+        lock.unlock().unwrap();
         drop(lock);
         prefs.write_windows(&path, Some(true)).unwrap();
         assert!(prefs.admin_for_new_chats);

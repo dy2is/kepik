@@ -213,12 +213,23 @@ mod tests {
 
     #[tokio::test]
     async fn admin_socket_opens_refreshes_and_switches_models_only_in_the_attached_chat() {
+        // Keep the entire socket protocol exercise portable. Hosts without
+        // DPAPI keep a newly saved account in the saving process only.
+        exercise_admin_catalog(false).await;
+    }
+
+    #[tokio::test]
+    #[cfg_attr(not(windows), ignore = "requires Windows DPAPI or WSL interop")]
+    async fn admin_socket_reloads_the_standard_workers_protected_account() {
+        exercise_admin_catalog(true).await;
+    }
+
+    async fn exercise_admin_catalog(cross_process_store: bool) {
         let state = tempfile::tempdir().unwrap();
         let work = tempfile::tempdir().unwrap();
         let sid = "sess_selected";
         let daemon = machine(state.path(), work.path(), sid).await;
-        // A separate standard worker saves the account after elevation. The
-        // plan ships a static catalog, including on manual refresh.
+        let settings = Arc::clone(&daemon.settings);
         let mut socket = AdminSocket::open(daemon, sid).await;
         let mut switch = json!({
             "op":"switch_model", "provider":"minimax-plan", "control":"test-ui",
@@ -229,21 +240,26 @@ mod tests {
         let attached = socket.rpc("attach", json!({"session_id":sid})).await;
         assert_eq!(attached["result"]["permissions"]["administrator"], true);
 
-        let mut config = DaemonConfig::loopback(state.path());
-        config.folderless = true;
-        let mut standard = Daemon::new(config).unwrap();
-        standard.settings = Arc::new(settings::Settings::new(
-            state.path(),
-            Some("standard".into()),
-        ));
-        let account = standard
-            .settings_request(&json!({
-                "op":"save_key", "provider":"minimax-plan", "control":"standard",
-                "key":"sk-cp-fixture", "cwd":null
-            }))
-            .await
-            .unwrap();
-        assert!(!account.to_string().contains("sk-cp-fixture"));
+        if cross_process_store {
+            let mut config = DaemonConfig::loopback(state.path());
+            config.folderless = true;
+            let mut standard = Daemon::new(config).unwrap();
+            standard.settings = Arc::new(settings::Settings::new(
+                state.path(),
+                Some("standard".into()),
+            ));
+            let account = standard
+                .settings_request(&json!({
+                    "op":"save_key", "provider":"minimax-plan", "control":"standard",
+                    "key":"sk-cp-fixture", "cwd":null
+                }))
+                .await
+                .unwrap();
+            assert!(!account.to_string().contains("sk-cp-fixture"));
+            assert!(state.path().join("account-keys.dpapi").is_file());
+        } else {
+            settings.fixture_key("minimax-plan", "sk-cp-fixture");
+        }
         let missing_login = socket
             .rpc(
                 "settings",

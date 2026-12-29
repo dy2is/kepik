@@ -2,7 +2,9 @@
 
 All notable changes to Kepik are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/).
 
-## [Windows Preview 0.6.0.82](https://github.com/dy2is/kepik/releases/tag/preview-0.6.0.82)
+## [Windows Preview 0.6.0.83](https://github.com/dy2is/kepik/releases/tag/preview-0.6.0.83)
+
+This release includes the changes from the unpublished build 82. Desktop also releases the preferences lock when a save finishes.
 
 ### Fixed
 
