@@ -33,7 +33,8 @@ does not guarantee access to management services or the user's SSH keys.
 PowerShell 5.1 can turn redirected native stderr into a terminating shell
 error. The embedded runner uses syntax tree boundaries. It scopes the
 preference to the resolved executable, keeps merged diagnostics as text
-and checks status after the pipeline. It treats an immediately following
+unless the script sorts error records itself, and checks status after the
+pipeline. It treats an immediately following
 status check as a handler. It leaves deferred script blocks and functions
 under the author's control. It does not interpret arbitrary output or
 guarantee that a script returning zero achieved its objective. Validate
@@ -71,6 +72,7 @@ full canonical intent and retains its own budget.
 | 429 without a delay or a recognized transient signal | One retry on a fresh request after one second, none after tool work or an earlier retry |
 | A single valid Retry-After up to 15 seconds | For an otherwise eligible retry, wait at least the advertised duration and the local backoff |
 | Longer, malformed or repeated Retry-After | Stop automatic retries |
+| A Gemini 429 without the header, with a `RetryInfo` delay in its error details | Same rules as Retry-After, unless a quota ID names a daily limit |
 | Previously visible output or unsettled actions | Keep existing replay barriers |
 
 Both delta seconds and HTTP dates are accepted. An absolute date uses the

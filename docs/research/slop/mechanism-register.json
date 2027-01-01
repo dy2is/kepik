@@ -3,9 +3,130 @@
   "description": "Mechanisms that enforce Kepik invariants. Every entry has an owner, contract, tests, cost, and removal condition.",
   "entries": [
     {
+      "id": "provider.reasoning_replay",
+      "owner": "kepik-core",
+      "contract": "Return provider-specific reasoning items only with the matching tool requests within the active turn. Keep them within their original account, route and model, bound memory and input cost, and keep opaque data out of public events. A generic transport failure cannot authorize a compatibility retry. An input overflow leaves out whole exchanges, oldest first, for the rest of the turn, and the request row counts them. Later exchanges still return. A service error keeps its explanation unless it repeats returned reasoning.",
+      "paths": [
+        "crates/kepik-core/src/provider/turn_reasoning.rs",
+        "crates/kepik-core/src/provider.rs",
+        "crates/kepik-core/src/engine.rs",
+        "crates/kepik-core/src/engine/context_pipeline.rs",
+        "crates/kepik-core/src/engine/tests_reasoning.rs",
+        "crates/kepik-core/src/provider/gemini.rs",
+        "crates/kepik-core/src/engine/tests_gemini.rs"
+      ],
+      "tests": [
+        "engine::tests_reasoning::every_chat_service_gets_its_reasoning_back_for_this_turn_only",
+        "engine::tests_gemini::a_turn_with_a_parallel_batch_returns_every_part_in_place",
+        "engine::tests_gemini::gemini_stream_refusals_do_not_repeat_the_request",
+        "engine::tests_gemini::a_resumed_turn_marks_the_calls_it_cannot_sign",
+        "engine::tests_reasoning::another_account_never_receives_the_reasoning",
+        "engine::tests_reasoning::compacted_batches_cannot_starve_the_next_request",
+        "engine::tests_reasoning::oversized_return_keeps_the_tool_exchange_without_exceeding_input",
+        "engine::tests_reasoning::anthropic_thinking_returns_signed_and_in_its_own_order",
+        "engine::tests_reasoning::replay_payloads_never_reach_finish_metadata_events_or_journals",
+        "engine::tests_reasoning::a_service_that_refuses_the_field_is_asked_again_without_it_only_once",
+        "engine::tests_reasoning::code_that_looks_like_a_secret_keeps_its_reasoning",
+        "engine::tests_reasoning::code_that_looks_like_a_secret_does_not_end_a_responses_turn",
+        "engine::tests_reasoning::a_service_error_after_reasoning_still_says_what_is_wrong",
+        "provider::turn_reasoning::tests::a_tight_request_loses_the_oldest_reasoning_first_and_for_good",
+        "provider::turn_reasoning::tests::an_error_keeps_its_explanation_unless_it_repeats_reasoning"
+      ],
+      "negative_control": "Switch accounts after a tool call, start another turn, or return an unrelated error. Replaying a prior item, exposing a signature or retrying the unrelated failure must fail the corresponding test. Remove the reserve cap or the final size check and a 20K tool-loop test must fail. Clear the shared turn on a single tight request, transmit a partial exchange, or undo a provider refusal on a later request. Compare call arguments with the masked journal copy, or withhold every error once reasoning exists.",
+      "cost": "M",
+      "removal_condition": "Remove when all supported services manage tool-loop state without client replay and equivalent privacy and continuity tests pass."
+    },
+    {
+      "id": "daemon.model_facts",
+      "owner": "kepik-daemon + kepik-core",
+      "contract": "Keep service declarations separate from local choices. Project the same exact provider and model into selection, composer metadata and dispatch. A manual field is validated against its level set. Only paired settings or authorized provider management can edit the local choices.",
+      "paths": [
+        "crates/kepik-core/src/provider/chat_reasoning.rs",
+        "crates/kepik-core/src/model_catalog/google.rs",
+        "crates/kepik-core/src/provider/discovery.rs",
+        "crates/kepik-daemon/src/catalog.rs",
+        "crates/kepik-daemon/src/actor.rs",
+        "crates/kepik-daemon/src/daemon/reasoning.rs",
+        "crates/kepik-daemon/src/daemon/settings/facts.rs",
+        "crates/kepik-daemon/src/daemon/settings/overrides.rs",
+        "crates/kepik-daemon/src/daemon/settings/custom.rs",
+        "crates/kepik-daemon/src/daemon/providers_rpc.rs",
+        "crates/kepik-desktop/src/models/overrides.rs",
+        "crates/kepik-tui/src/settings/accounts/custom/overrides.rs",
+        "crates/kepik-tui/src/settings/accounts/effort.rs",
+        "android/app/src/main/kotlin/dev/kepik/mobile/data/ModelFacts.kt"
+      ],
+      "tests": [
+        "provider::chat_reasoning::tests::every_known_model_list_shape_gives_its_own_levels",
+        "daemon::settings::custom::tests::model_settings_round_trip_from_preview_to_wire_and_restart",
+        "daemon::settings::facts::tests::old_facts_do_not_cross_provider_or_model_boundaries",
+        "daemon::settings::facts::tests::gemini_levels_come_from_the_documentation_until_the_person_sets_them",
+        "model_catalog::google::tests::thinking_is_an_optional_fact_not_a_list_of_levels",
+        "daemon::settings::overrides::tests::bad_changes_leave_the_whole_file_untouched",
+        "daemon::settings::overrides::tests::patch_is_scoped_durable_and_reversible",
+        "catalog::tests::launcher_facts_follow_the_exact_endpoint_and_access_decision",
+        "daemon::composer_metadata_tests::same_model_provider_changes_and_return_to_default_reach_live_clients",
+        "model_settings_change_only_touched_keys_and_return_to_service_values",
+        "tui_pty_effort_requests_the_levels_then_applies_one_exact_choice",
+        "modelOverridesUseTheExactFrames"
+      ],
+      "negative_control": "Remove the provider or model match, allow an unreviewed preview ID or accept incompatible levels. Check the HTTP field and stored file after rejection, restart and return to Auto.",
+      "cost": "S",
+      "removal_condition": "Remove when the shared model catalog can persist scoped declarations, manual edits and protocol controls with the same refresh and replay guarantees."
+    },
+    {
+      "id": "provider.media_inputs",
+      "owner": "kepik-core + kepik-daemon",
+      "contract": "Send audio, video or PDF data only with a positive model setting and an encoder for the active protocol. A manual image refusal leaves the draft intact. Filter unsupported historical inputs before dispatch and report known service substitutions without echoing provider text.",
+      "paths": [
+        "crates/kepik-core/src/provider/media.rs",
+        "crates/kepik-core/src/provider/validation.rs",
+        "crates/kepik-daemon/src/daemon/attachments_rpc.rs",
+        "crates/kepik-daemon/src/daemon/settings/facts.rs",
+        "crates/kepik-core/src/memory/context_assembly.rs"
+      ],
+      "tests": [
+        "provider::media::tests::exact_loopback_bodies_cover_each_encoder_and_both_entries",
+        "provider::media::tests::unsupported_route_omits_historical_video_even_with_opt_in",
+        "daemon::attachments_rpc::inputs_tests::final_image_refusal_preserves_entire_draft_for_retry",
+        "daemon::attachments_rpc::inputs_tests::permitted_media_are_typed_and_independently_gated"
+      ],
+      "negative_control": "Disable one input kind, change protocol with old media, or refuse a staged image. Check the exact outgoing parts, the omission note and draft preservation.",
+      "cost": "M",
+      "removal_condition": "Remove when a shared typed attachment transport covers the same encoding, policy, budget and replay checks."
+    },
+    {
+      "id": "clients.reasoning_cards",
+      "owner": "kepik-daemon + kepik-desktop + kepik-tui + Android",
+      "contract": "Display only explicitly marked provider text or summaries, keeping live and replayed identity together. Keep manual fold choices local and bounded. Avoid parsing hidden content and keep opaque items out of the public projection.",
+      "paths": [
+        "crates/kepik-daemon/src/wire.rs",
+        "crates/kepik-daemon/src/daemon/subagent_thread.rs",
+        "crates/kepik-desktop/src/conversation/reasoning.rs",
+        "crates/kepik-desktop/src/reasoning_folds.rs",
+        "crates/kepik-tui/src/reasoning.rs",
+        "crates/kepik-tui/src/state.rs",
+        "crates/kepik-tui/src/reducer.rs",
+        "android/app/src/main/kotlin/dev/kepik/mobile/ui/workspace/ReasoningRow.kt",
+        "android/app/src/main/kotlin/dev/kepik/mobile/data/ReasoningFolds.kt"
+      ],
+      "tests": [
+        "wire::tests::thinking_wire_projects_only_request_bound_reasoning",
+        "wire::tests::thinking_replay_is_public_and_shares_identity_with_live_tail",
+        "conversation::tests::reasoning::folded_hidden_or_distant_reasoning_is_never_parsed",
+        "reasoning::tests::a_fold_choice_survives_a_restart_and_stays_in_its_session",
+        "anythingNotMarkedRawOrSummaryStaysHidden",
+        "oneDeltaOfALongTextReadsOnlyTheTail",
+        "many_reasoning_deltas_cost_one_layout_and_a_folded_card_costs_none"
+      ],
+      "negative_control": "Remove the visibility marker, change the request identifier, append a small delta to a long card or reopen the chat. Check withheld data, parsed extent and restored fold choice.",
+      "cost": "M",
+      "removal_condition": "Remove when a common client transcript renderer provides equivalent accessibility, privacy, streaming and persistence guarantees."
+    },
+    {
       "id": "desktop.windows_elevation",
       "owner": "kepik-desktop + kepik-daemon",
-      "contract": "Offer Admin for one idle conversation. A saved preference preselects it on first send. Remember the warning in this window. A failed command can offer a button but cannot authorize a launch or replay the command. Windows controls consent for a dedicated daemon. Verify the two processes and the same Windows account over a private pipe, then check the project, chat and effective Full access before switching. Send only an unchanged, explicitly authorized first draft. Keep model catalogs and switching on the attached chat. Route account edits and default permissions to a standard worker with no workspace. End the grant on chat switch, successful branch or return to standard access. Persist neither Windows credentials nor elevation.",
+      "contract": "Offer Admin for one idle conversation. A saved preference preselects it on first send. Remember the warning in this window. A failed command can offer a button but cannot authorize a launch or replay the command. Windows controls consent for a dedicated daemon. Verify the two processes and the same Windows account over a private pipe, then check the project, chat and effective Full access before switching. Send only an unchanged, explicitly authorized first draft. Keep model catalogs and switching on the attached chat. Route account edits and default permissions to a standard worker with no workspace. End the grant on chat switch, successful branch or return to standard access. Persist neither Windows credentials nor elevation. Bind each inline Admin offer to the currently attached, idle chat and its actual workspace capability. Keep draft preferences across reconnects without restoring a grant.",
       "paths": [
         "crates/kepik-desktop/src/elevation.rs",
         "crates/kepik-desktop/src/elevation/native.rs",
@@ -54,16 +175,22 @@
         "standard_settings::tests::account_worker_failure_does_not_disconnect_the_admin_chat",
         "scope::tests::admin_branch_switches_only_after_the_normal_worker_attaches_the_child",
         "scope::tests::failed_admin_branch_keeps_the_source_draft_and_connection_without_retrying",
-        "daemon::admin_session::tests::admin_socket_opens_refreshes_and_switches_models_only_in_the_attached_chat"
+        "daemon::admin_session::tests::admin_socket_opens_refreshes_and_switches_models_only_in_the_attached_chat",
+        "elevation::tests::admin_reconnect_keeps_the_unsent_draft_choice_through_first_send",
+        "elevation::tests::admin_reconnect_never_restores_a_binding_request_or_another_drafts_choice",
+        "permissions::selector::tests::unconfirmed_access_stays_visible_until_an_explicit_keyboard_retry_is_acknowledged",
+        "permissions::selector::tests::compact_admin_on_send_is_readable_and_keyboard_focus_does_not_elevate",
+        "scope::tests::busy_admin_imports_and_queues_in_the_attached_project_without_enabling_navigation",
+        "elevation::tests::admin_receipt_offer_tracks_the_attached_idle_chat_and_connection"
       ],
-      "negative_control": "A cancelled warning must leave the draft intact. Reject a mismatched or absent session ID, a second conversation, a pending turn, a global permission change on the elevated pipe, and an administrator handshake with only file access. A changed draft or nonempty history must prevent first send. A stale preference save cannot grant access. A detached chat cannot switch models. A stale account reply cannot satisfy a new picker request. A failed branch must keep the original connection.",
+      "negative_control": "A cancelled warning must leave the draft intact. Reject a mismatched or absent session ID, a second conversation, a pending turn, a global permission change on the elevated pipe, and an administrator handshake with only file access. A changed draft or nonempty history must prevent first send. A stale preference save cannot grant access. A detached chat cannot switch models. A stale account reply cannot satisfy a new picker request. A failed branch must keep the original connection. Change the chat or use a text-only route between render and click. A stale offer cannot launch anything.",
       "cost": "M",
       "removal_condition": "Replace when a platform mechanism provides equivalent revocable, visible, same-account elevation for a single conversation without a reusable endpoint."
     },
     {
       "id": "tools.workspace_access",
       "owner": "kepik-core + kepik-daemon + kepik-desktop + kepik-cli",
-      "contract": "File access, Windows command reach and networking are separate operator decisions. Keep project identity, relative paths and evidence anchored to the launch directory. Describe the Windows fixed-drive limit and explain missing drive grants from the captured roots without querying a target volume. Enforce exclusions on discovery, direct tools and bounded sibling suggestions. Advertise the actual shell, isolated profile and grants independently. Never grant a machine command based on a model argument. Retire a paired daemon only while idle. Confirm the new scope before attaching. Children inherit the authorized file scope. Read-only delegates have no mutation tools. Neither mode inherits a shell. Initialize the tool profile inside isolation and keep machine configuration private to each command. Align native streams without importing host profiles.",
+      "contract": "File access, Windows command reach and networking are separate operator decisions. Keep project identity, relative paths and evidence anchored to the launch directory. Describe the Windows fixed-drive limit and explain missing drive grants from the captured roots without querying a target volume. Enforce exclusions on discovery, direct tools and bounded sibling suggestions. Advertise the actual shell, isolated profile and grants independently. Never grant a machine command based on a model argument. Retire a paired daemon only while idle. Confirm the new scope before attaching. Children inherit the authorized file scope. Read-only delegates have no mutation tools. Neither mode inherits a shell. Initialize the tool profile inside isolation and keep machine configuration private to each command. Align native streams without importing host profiles. Direct Windows execution additionally requires explicit host command scope and full network access. The sandbox handles isolated requests. Confirm the selected backend at the client boundary. Explain a chat's active file tools using confirmed permissions for that conversation. Check Windows scratch volumes with the native drive type and reject protected roots across equivalent local spellings.",
       "paths": [
         "crates/kepik-core/src/tools/machine.rs",
         "crates/kepik-core/src/tools/policy.rs",
@@ -82,7 +209,10 @@
         "crates/kepik-core/src/engine/subagent_exec.rs",
         "crates/kepik-core/src/engine/tests_subagent_exec.rs",
         "crates/kepik-core/src/tools/windows_exec/runner.ps1",
-        "crates/kepik-core/src/tools/sandbox.rs"
+        "crates/kepik-core/src/tools/sandbox.rs",
+        "crates/kepik-desktop/src/scope/dialog.rs",
+        "crates/kepik-desktop/src/scope.rs",
+        "crates/kepik-desktop/src/scope/tests.rs"
       ],
       "tests": [
         "bridge::tests::access::handshake_requires_the_effective_command_and_network_scope",
@@ -102,16 +232,26 @@
         "windows_exec::native_programs_find_private_machine_data_and_utf8_pipes",
         "windows_exec::profile_does_not_initialize_through_an_appdata_junction",
         "windows_exec::project_tools_share_home_but_not_scratch_or_host_paths",
-        "project_exec::project_tool_home_survives_reopen_but_temp_does_not"
+        "project_exec::project_tool_home_survives_reopen_but_temp_does_not",
+        "tools::policy::tests::protected_machine_paths_keep_the_denial_and_offer_actionable_guidance",
+        "tools::sandbox::tests::trusted_host_requires_full_network_at_configuration_and_call_time",
+        "bridge::lifecycle_tests::machine_handshake_requires_the_executor_for_the_requested_network",
+        "bridge::tests::access::owned_daemon_project_commands_deny_private_state_with_full_network",
+        "bridge::tests::access::owned_daemon_machine_commands_keep_private_state_and_network_isolated",
+        "scope::dialog::folder_grant_preview_separates_machine_files_and_network_authority",
+        "scope::tests::file_access_explanations_use_the_attached_chat_not_default_tools",
+        "scope::tests::file_access_explanations_wait_for_matching_permission_acknowledgements",
+        "config::effects_config_tests::windows_volume_checks_reject_network_devices_and_ambiguous_types",
+        "config::effects_config_tests::windows_protected_roots_match_case_and_verbatim_aliases_before_creation"
       ],
-      "negative_control": "Treat a mounted ISO as a fixed drive or mislabel a protected path as an excluded drive. Restore the managed-folder network override, accept mismatched daemon reports, skip a project binding check, reveal a protected path, omit the machine state link check or withhold the eligible local directories. The matching fixture must fail. Remove ProgramData or the UTF-8 pipe variable in a fresh sandbox. Replace AppData with a junction to a writable sibling.",
+      "negative_control": "Treat a mounted ISO as a fixed drive or mislabel a protected path as an excluded drive. Restore the managed-folder network override, accept mismatched daemon reports, skip a project binding check, reveal a protected path, omit the machine state link check or withhold the eligible local directories. The matching fixture must fail. Remove ProgramData or the UTF-8 pipe variable in a fresh sandbox. Replace AppData with a junction to a writable sibling. Advertise a direct host executor with isolated networking, or authorize a different execution mode at dispatch. Expose the default capability list before the current chat acknowledges its permissions. Accept remote or unknown drive types, or compare protected paths case-sensitively on Windows.",
       "cost": "M",
       "removal_condition": "Retire only when a platform grant implementation provides the same explicit consent, command environment, protected file isolation, durable receipts and reconnect verification."
     },
     {
       "id": "daemon.custom_providers",
       "owner": "kepik-daemon + kepik-core + kepik-desktop + kepik-tui",
-      "contract": "Only the paired client can preview, save and remove a custom Chat Completions destination. A single-use preview binds the destination, active profile, key, revision and reviewed model IDs. The daemon keeps each account pool in protected storage. Replacing the destination retires the route. The client refreshes a visible catalog without starting a service or selecting a model. Metadata is display evidence only.",
+      "contract": "Only the paired client can preview, save and remove a custom Chat Completions destination. A single-use preview binds the destination, active profile, key, revision and reviewed model IDs. The daemon keeps each account pool in protected storage. Replacing the destination retires the route. The client refreshes a visible catalog without starting a service or selecting a model. Metadata is display evidence only. During a partial refresh, carry an exact previously known limit only until its original expiry. Typing a model name has an independent selection lifetime. Fence late probes when credentials or the endpoint change. Distinguish rejected access from an outage. Label verified stale lists even on first open.",
       "paths": [
         "crates/kepik-core/src/provider/discovery.rs",
         "crates/kepik-core/src/provider/discovery/tests.rs",
@@ -124,7 +264,10 @@
         "crates/kepik-desktop/src/models/catalog.rs",
         "crates/kepik-tui/src/settings/accounts/custom.rs",
         "crates/kepik-tui/src/settings/tests/accounts.rs",
-        "crates/kepik-desktop/src/bridge/tests/accounts.rs"
+        "crates/kepik-desktop/src/bridge/tests/accounts.rs",
+        "crates/kepik-daemon/src/catalog.rs",
+        "crates/kepik-daemon/src/sign_in.rs",
+        "crates/kepik-desktop/src/models.rs"
       ],
       "tests": [
         "provider::discovery::tests::discovery_preserves_unknowns_and_does_not_infer_features_from_names",
@@ -139,16 +282,31 @@
         "daemon::settings::custom::tests::custom_provider_auto_switch_retries_only_the_refusal_on_the_same_model_and_path",
         "daemon::settings::custom::tests::custom_provider_vault_survives_restart_and_serializes_stale_edits",
         "bridge::tests::accounts::custom_provider_real_form_previews_without_saving_or_picking_and_requires_confirmation",
-        "settings::tests::accounts::custom_provider_terminal_preview_is_private_and_never_starts_a_chat"
+        "settings::tests::accounts::custom_provider_terminal_preview_is_private_and_never_starts_a_chat",
+        "daemon::settings::tests::manual_model_selection_preserves_discovered_windows_without_reopening_other_choices",
+        "daemon::settings::tests::transient_detail_windows_never_cross_accounts_revisions_or_their_original_expiry",
+        "daemon::settings::tests::context_window_reuses_a_renewed_account_but_not_a_revised_custom_route",
+        "daemon::settings::custom::tests::custom_provider_reload_preserves_only_an_exact_window_during_a_detail_outage",
+        "daemon::settings::tests::manual_selection_does_not_extend_expired_limits_during_a_detail_outage",
+        "catalog::tests::late_catalog_probe_discards_results_after_key_rotation_at_the_same_url",
+        "catalog::tests::late_catalog_probes_cannot_displace_the_current_endpoint_or_retry_old_credentials",
+        "catalog::tests::native_picker_reload_retains_labels_and_limits_only_for_the_same_account",
+        "catalog::tests::late_catalog_probe_cannot_publish_across_a_concurrent_settings_check",
+        "models::tests::picker_labels_initial_stale_models_and_isolates_a_late_provider_error",
+        "bridge::tests::accounts::custom_provider_narrow_preview_and_filter_survive_refresh_and_back",
+        "panels::custom::tests::automatic_catalog_refresh_requests_verified_fallback_without_forcing_a_manual_probe",
+        "catalog::tests::compatible_picker_reload_never_reuses_models_for_rejected_credentials",
+        "daemon::settings::tests::compatible_refresh_only_restores_a_matching_catalog_during_an_outage",
+        "sign_in::tests::model_list_rejection_is_distinct_from_a_temporary_outage"
       ],
-      "negative_control": "Attempt key substitution, an unpaired preview, a stale save from another launcher, a credentialed redirect, a cursor cycle, an unreviewed model visibility change and reuse of a retired conversation on a new server. Verify no hidden key can return from the public snapshot.",
+      "negative_control": "Attempt key substitution, an unpaired preview, a stale save from another launcher, a credentialed redirect, a cursor cycle, an unreviewed model visibility change and reuse of a retired conversation on a new server. Verify no hidden key can return from the public snapshot. Renew discovered limits when a manual name is entered or discard a recent exact limit after a transient detail error.",
       "cost": "M",
       "removal_condition": "Replace discovery when the provider protocol exposes a bounded, authenticated catalog with matching account isolation, explicit capabilities, stable per-destination IDs and a user-reviewable update path."
     },
     {
       "id": "daemon.provider_profiles",
       "owner": "kepik-daemon + kepik-desktop + kepik-tui",
-      "contract": "Only the paired settings channel can select and manage protected registrations. Keep the installation ID stable, bind each ChatGPT login independently, serialize refresh across processes, and never identify a grant by its email. Load single-account vaults in place. The picker exposes one row per provider, opaque profile IDs, account labels, active state and per-provider switching consent. A model catalog belongs to the account that fetched it.",
+      "contract": "Only the paired settings channel can select and manage protected registrations. Keep the installation ID stable, bind each ChatGPT login independently, serialize refresh across processes, and never identify a grant by its email. Load single-account vaults in place. The picker exposes one row per provider, opaque profile IDs, account labels, active state and per-provider switching consent. A model catalog belongs to the account that fetched it. Scope lists, route limits, reloads and errors to the account and endpoint. Resolve the actual workspace tool capability even for inherited defaults.",
       "paths": [
         "crates/kepik-daemon/src/daemon/settings.rs",
         "crates/kepik-daemon/src/daemon/settings/profiles.rs",
@@ -160,7 +318,11 @@
         "crates/kepik-desktop/src/panels/accounts.rs",
         "crates/kepik-desktop/src/bridge/tests/accounts.rs",
         "crates/kepik-tui/src/settings/accounts.rs",
-        "crates/kepik-tui/src/settings/tests/accounts.rs"
+        "crates/kepik-tui/src/settings/tests/accounts.rs",
+        "crates/kepik-daemon/src/catalog.rs",
+        "crates/kepik-desktop/src/models.rs",
+        "crates/kepik-desktop/src/scope.rs",
+        "crates/kepik-core/src/provider/discovery.rs"
       ],
       "tests": [
         "daemon::settings::profiles::tests::profiles_actions_require_pairing_exact_route_and_opaque_id",
@@ -174,23 +336,34 @@
         "daemon::settings::profiles::tests::profiles_renewal_wait_observes_only_the_original_login",
         "sign_in::tests::account_registration_migrates_embedded_v1_identity_without_the_auxiliary_file",
         "bridge::tests::accounts::owned_daemon_account_picker_persists_only_the_chosen_profile",
-        "settings::tests::accounts::chatgpt_sign_out_keeps_the_account_until_explicit_removal"
+        "settings::tests::accounts::chatgpt_sign_out_keeps_the_account_until_explicit_removal",
+        "catalog::tests::default_picker_without_a_configured_model_never_adds_an_implicit_choice",
+        "catalog::tests::picker_reload_bypasses_the_ttl_and_coalesces_concurrent_clicks",
+        "catalog::tests::picker_reload_on_failure_never_shares_cached_models_across_keys",
+        "daemon::settings::tests::compatible_catalog_follows_live_endpoint_and_key_for_manual_and_discovered_models",
+        "daemon::tests::default_picker_scopes_live_and_cached_models_but_keeps_offline_history",
+        "models::tests::default_picker_prefers_the_provider_catalog_on_open_and_reload",
+        "models::tests::picker_reload_keeps_filter_and_only_displays_a_confirmed_stale_list",
+        "models::tests::picker_discloses_partial_details_until_the_next_complete_refresh",
+        "daemon::settings::tests::workspace_tools_follow_the_actual_default_and_selected_provider",
+        "scope::tests::workspace_tools_follow_the_daemon_across_drafts_attachments_and_switches"
       ],
-      "negative_control": "Attempt to remove another provider's account, revoke a connected registration through remove, use a stale catalog, and open two holds on one refresh slot. Reject a corrupt or relocated vault without writing it. Verify an explicit DPAPI rejection stops immediately and a lost interop exchange retries at most once. Click through both pickers and verify that the request carries the selected opaque ID.",
+      "negative_control": "Attempt to remove another provider's account, revoke a connected registration through remove, use a stale catalog, and open two holds on one refresh slot. Reject a corrupt or relocated vault without writing it. Verify an explicit DPAPI rejection stops immediately and a lost interop exchange retries at most once. Click through both pickers and verify that the request carries the selected opaque ID. Rebind the endpoint in flight or remove the displayed catalog after expiration and falsely announce stale rows.",
       "cost": "M",
       "removal_condition": "Replace the registry if a platform account service can preserve the same registration scope, migration, consent, refresh serialization and paired-only management across both clients."
     },
     {
       "id": "engine.account_switch",
       "owner": "kepik-core + kepik-daemon",
-      "contract": "A provider-specific opt-in permits retrying a refused request on the next authorized account only on precise balance or plan refusal evidence, with no output or unsettled actions. Preserve route, model, budgets and completed observations. Reset live replay items when the grant changes. Pause refused accounts until manual reactivation and announce the change without private identifiers.",
+      "contract": "A provider-specific opt-in permits retrying a refused request on the next authorized account only on precise balance or plan refusal evidence, with no output or unsettled actions. Preserve route, model, budgets and completed observations. Reset live replay items when the grant changes. Pause refused accounts until manual reactivation and announce the change without private identifiers. Recheck the bound account before recording the outgoing allowance. Prior catalog caps expire on an actual change.",
       "paths": [
         "crates/kepik-core/src/provider/accounts.rs",
         "crates/kepik-core/src/provider.rs",
         "crates/kepik-core/src/engine.rs",
         "crates/kepik-core/src/engine/review_provider.rs",
         "crates/kepik-core/src/engine/tests/continuations.rs",
-        "crates/kepik-daemon/src/daemon/settings/profiles.rs"
+        "crates/kepik-daemon/src/daemon/settings/profiles.rs",
+        "crates/kepik-daemon/src/daemon/settings.rs"
       ],
       "tests": [
         "provider::accounts::tests::account_switch_requires_a_precise_non_conflicting_balance_refusal",
@@ -202,7 +375,9 @@
         "engine::tests::continuations::account_switch_never_crosses_a_partial_chat_retry",
         "engine::tests::continuations::account_switch_remembers_unpublished_output_across_responses_retries",
         "daemon::settings::profiles::tests::profiles_real_selector_routes_only_the_refused_request_and_keeps_the_next_turn",
-        "daemon::settings::profiles::tests::profiles_parallel_refusals_choose_the_same_account_without_downgrading_consent"
+        "daemon::settings::profiles::tests::profiles_parallel_refusals_choose_the_same_account_without_downgrading_consent",
+        "engine::tests::continuations::account_switch_reprices_only_the_changed_account_and_keeps_the_request",
+        "daemon::settings::tests::turn_route_uses_one_account_snapshot_until_the_account_actually_changes"
       ],
       "negative_control": "Reject generic quota categories, spend caps, wrong billing routes, contradictory statuses, private output, partial retry output, unconfirmed effects, revoked consent and cycles. Verify the exact account sequence on loopback and compare the old and new request bodies for replay leakage.",
       "cost": "M",
@@ -211,23 +386,40 @@
     {
       "id": "engine.transient_episode_parts",
       "owner": "kepik-core",
-      "contract": "Store transient pressure sources as reusable, byte-verified JSONL parts and a short ordered index of scratch handles. Never change existing sources or the persisted episode format. Across nested prefixes each row is written at most once per power-of-two level.",
+      "contract": "Store transient pressure sources as reusable, byte-verified JSONL parts and a short ordered index of scratch handles. Never change existing sources or the persisted episode format. Across nested prefixes each row is written at most once per power-of-two level. Search retained text within a single shared byte and result budget. Group nearby matches but allow separate excerpts on long JSON lines. Give each match a cursor within its own verified part and keep verifying the tail after truncation. For one request, group up to 16,384 candidate scratch names by digest and recheck each matching file's current bytes before using it. Clear the hints after the request or on a directory change. Above the name budget, use complete bounded-memory lookups.",
       "paths": [
         "crates/kepik-core/src/engine/context_pipeline.rs",
         "crates/kepik-core/src/memory/pager.rs",
-        "crates/kepik-core/src/memory/context_assembly.rs"
+        "crates/kepik-core/src/memory/context_assembly.rs",
+        "crates/kepik-core/src/tools/runtime/command.rs",
+        "crates/kepik-core/src/tools/registry.rs",
+        "crates/kepik-core/src/storage.rs",
+        "crates/kepik-core/src/storage/journal.rs",
+        "crates/kepik-core/src/storage/native_journal.rs",
+        "crates/kepik-core/src/storage/scratch.rs",
+        "crates/kepik-core/src/engine/journal_port.rs"
       ],
       "tests": [
-        "engine::context_pipeline::scratch_writer_tests::episode_prefixes_reuse_verified_parts_and_keep_older_sources_readable"
+        "engine::context_pipeline::scratch_writer_tests::episode_prefixes_reuse_verified_parts_and_keep_older_sources_readable",
+        "engine::context_pipeline::scratch_writer_tests::scratch_grep_episode_index_from_recursive_fold",
+        "tools::runtime::tests::scratch_grep_episode_index_returns_part_local_read_cursors",
+        "tools::runtime::command::tests::scratch_grep_episode_index_refuses_arbitrary_expansion",
+        "tools::runtime::command::tests::scratch_grep_episode_index_does_not_follow_deduplicated_nonpart_aliases",
+        "tools::runtime::command::tests::scratch_grep_episode_index_shares_one_byte_budget_and_checks_the_tail",
+        "tools::runtime::command::tests::scratch_grep_long_lines_group_nearby_hits_and_bound_distant_excerpts",
+        "tools::runtime::command::tests::scratch_grep_long_lines_preserve_anchors_and_progress_past_empty_matches",
+        "engine::context_pipeline::scratch_writer_tests::scratch_projection_reuses_aliases_in_one_scan_and_checks_each_read",
+        "engine::journal_port::tests::scratch_names_remain_session_bound_across_both_journals",
+        "storage::scratch::tests::scratch_name_limit_discards_the_partial_index_but_still_checks_bytes"
       ],
-      "negative_control": "Writing one full prefix per request exceeds the byte bound. Corrupting a shared part or replacing it with a symlink must prevent the next fold.",
+      "negative_control": "Writing one full prefix per request exceeds the byte bound. Corrupting a shared part or replacing it with a symlink must prevent the next fold. Stop at the first hit on a long Unicode line, reuse offsets across parts, omit the scan bound or corrupt a later part. Rescan the entire directory on every alias, forget new names, trust changed bytes, mix sessions, or consult a partial index after the name budget is spent.",
       "cost": "S",
       "removal_condition": "Remove when verified journal ranges are directly pageable without duplicating raw spans."
     },
     {
       "id": "engine.adaptive_steps",
       "owner": "kepik-core + kepik-daemon + kepik-desktop + kepik-tui",
-      "contract": "Default daemon parent turns to Auto when no step limit is configured. Name remaining steps and requests separately from historical usage. Count novel, complete inspections, confirmed publications and independent command checks. Pause after 120 steps without fresh evidence. Preserve explicit limits, cancellation and all effect guards. Manual continuation starts a fresh turn. Report the recorded limit axis in live and replay views.",
+      "contract": "Default daemon parent turns to Auto when no step limit is configured. Name remaining steps and requests separately from historical usage. Count novel, complete inspections, confirmed publications and independent command checks. Pause after 120 steps without fresh evidence. Preserve explicit limits, cancellation and all effect guards. Manual continuation starts a fresh turn. Report the recorded limit axis in live and replay views. Near a limit, ask for the missing result before any further check.",
       "paths": [
         "crates/kepik-core/src/engine.rs",
         "crates/kepik-core/src/engine/no_progress.rs",
@@ -243,7 +435,8 @@
         "engine::tests::continuity::fresh_and_resumed_turns_name_remaining_steps_in_provider_requests",
         "engine::tests::continuity::adaptive_mode_preserves_explicit_limits",
         "engine::tests::continuity::explicit_continue_after_step_budget_reuses_the_receipt_without_dispatch",
-        "daemon::settings::tests::adaptive_steps_require_explicit_unambiguous_consent"
+        "daemon::settings::tests::adaptive_steps_require_explicit_unambiguous_consent",
+        "memory::slate_legacy::tests::native_pressure_asks_for_the_missing_result_before_more_checks"
       ],
       "negative_control": "engine::no_progress::tests::adaptive_window_rejects_long_cycles_and_cosmetic_changes exercises a cycle longer than the inactivity window, parameter-only changes and masked observations.",
       "cost": "M",
@@ -252,11 +445,15 @@
     {
       "id": "engine.tool_feedback",
       "owner": "kepik-core",
-      "contract": "Compare served bytes for the same read, list_dir, glob or grep intent across distinct batches. Advise on the third match and each doubling. Independently request a visible update after four silent tool batches and each doubling. Reuse the advisory on a transport retry. It grants no permissions, blocks no inspection and creates no conversation row. Track actual command runs by digest across edits for advice only. A change in the timeout or output does not imply a new command. Rebuild advisory observations from at most 128 linked receipts and 2048 journal events at resume. On Play, restore observations and plan age internally without adding a prompt, receipt list or plan reminder to the first request. Cite historical receipts using engine-owned categories during open-turn recovery. Keep the active task visible under plan compression.",
+      "contract": "Compare served bytes for the same read, list_dir, glob or grep intent across distinct batches. Advise on the third match and each doubling. After four silent batches and each doubling, suggest one useful finding only if the user wants updates. Forget evicted read ranges but retain overlaps. Refer to visible lines only. Reuse the advisory on a transport retry. It grants no permissions, blocks no inspection and creates no conversation row. Track actual command runs by digest across edits for advice only. A change in the timeout or output does not imply a new command. Rebuild advisory observations from at most 128 linked receipts and 2048 journal events at resume. On Play, restore observations and plan age internally without adding a prompt, receipt list or plan reminder to the first request. Cite historical receipts using engine-owned categories during open-turn recovery. Keep the active task visible under plan compression.",
       "paths": [
         "crates/kepik-core/src/engine/no_progress.rs",
         "crates/kepik-core/src/engine.rs",
         "crates/kepik-core/src/engine/tests/continuations.rs",
+        "crates/kepik-core/src/engine/tests.rs",
+        "crates/kepik-core/src/tools/runtime.rs",
+        "crates/kepik-core/src/memory/context_assembly.rs",
+        "crates/kepik-core/src/memory/file_slate.rs",
         "crates/kepik-core/src/memory/slate_legacy.rs"
       ],
       "tests": [
@@ -266,11 +463,17 @@
         "memory::context_assembly::tests::native_plan_keeps_late_active_step_when_next_and_tasks_collapse",
         "engine::no_progress::tests::repeated_inspection_advice_is_sparse_and_counts_parallel_siblings_once",
         "engine::no_progress::tests::silent_feedback_is_sparse_and_independent_of_inspection_advice",
+        "engine::no_progress::tests::a_quiet_batch_only_invites_useful_updates",
+        "engine::no_progress::tests::evicting_a_read_keeps_overlapping_sources_and_other_files",
+        "engine::tests::a_fresh_read_after_pressure_is_not_a_repeat",
+        "memory::context_assembly::tests::empty_or_cut_slate_ranges_do_not_instruct_the_model_to_skip_a_file",
+        "memory::context_assembly::tests::degraded_known_keeps_only_complete_live_ranges",
+        "memory::file_slate::tests::dropping_the_oldest_receipt_removes_only_its_exclusive_lines",
         "engine::tests::unchanged_inspections_advise_both_routes_without_blocking_or_rewriting_history",
         "engine::tests::continuations::long_silent_continuation_retries_once_preserves_all_calls_and_stops_on_quota",
         "engine::no_progress::tests::command_advice_counts_actual_runs_across_edits_without_blocking_them"
       ],
-      "negative_control": "engine::no_progress::tests::masked_failed_changed_and_resteered_reads_do_not_count_as_repeats Inject a Play-only hint and the quota replay test must reject the changed request. A skipped call or idempotent replay must not increment the count. Two siblings count as a single batch.",
+      "negative_control": "engine::no_progress::tests::masked_failed_changed_and_resteered_reads_do_not_count_as_repeats Inject a Play-only hint and the quota replay test must reject the changed request. A skipped call or idempotent replay must not increment the count. Two siblings count as a single batch. Skip read eviction or retain a heading without ranges. The corresponding read and slate tests must fail.",
       "cost": "S",
       "removal_condition": "Remove when provider-native tool feedback covers silent batches and repeated observations without restricting legitimate rechecks."
     },
@@ -294,7 +497,7 @@
     {
       "id": "engine.recovery_progress",
       "owner": "kepik-core + kepik-daemon + kepik-desktop + kepik-tui",
-      "contract": "Prioritize failures and uncertain effects in summaries. Carry plan age across explicit continuations only. Preserve progress when qualifying a final reply. Report bounded receipt references for interrupted and failed children. Reset HTTP 524 backoff on a new logical request, preserving turn accounting. Show waits only on active turns and flag partial output. Keep live identifiers above restored stream positions.",
+      "contract": "Prioritize failures and uncertain effects in summaries. Carry plan age across explicit continuations only. Preserve progress when qualifying a final reply. Report bounded receipt references for interrupted and failed children. Reset HTTP 524 backoff on a new logical request, preserving turn accounting. Show waits only on active turns and flag partial output. Keep live identifiers above restored stream positions. Preserve the last successful file publication receipt of the active turn and distinguish a later failed retry from an earlier success.",
       "paths": [
         "crates/kepik-core/src/tools/plan.rs",
         "crates/kepik-core/src/tools/registry.rs",
@@ -315,12 +518,13 @@
         "crates/kepik-desktop/src/preferences/locale.rs",
         "crates/kepik-tui/src/chrome.rs",
         "crates/kepik-tui/src/reducer.rs",
-        "crates/kepik-tui/src/state.rs"
+        "crates/kepik-tui/src/state.rs",
+        "crates/kepik-core/src/memory/workstate_render.rs"
       ],
       "tests": [
         "memory::context_assembly::tests::episode_prioritizes_native_and_legacy_failures_without_losing_instructions",
         "memory::context_assembly::tests::episode_excludes_transport_and_progress_without_dropping_evidence",
-        "engine::no_progress::tests::plan_age_tracks_real_changes_and_resets_on_steering",
+        "engine::no_progress::tests::plan_age_tracks_real_changes_and_survives_steering",
         "engine::no_progress::tests::plan_age_survives_six_short_resumes_but_not_new_instructions",
         "engine::tests::resumed_plan_reminder_reaches_request_without_leaking_to_new_prompt",
         "engine::tests::unverified_commit_preserves_progress_and_only_rewrites_final_reply",
@@ -332,39 +536,51 @@
         "conversation::tests::partial_output_marks_live_and_replayed_receipts_without_changing_text",
         "engine::subagent_exec::tests::partial_evidence_is_bounded_and_scoped_to_the_current_child_turn",
         "engine::tests_subagent_exec::child_deadline_during_524_returns_receipt_evidence_without_replaying_work",
-        "engine::tests::setup_524_after_progress_restarts_delay_without_repeating_note_or_tool",
+        "engine::tests::setup_524_after_progress_keeps_the_backoff_ramp_without_repeating_note_or_tool",
+        "engine::tests::service_retry_notices_cover_only_real_waits",
+        "engine::tests::plain_http_errors_keep_checked_codes_in_live_and_durable_rows",
+        "daemon::tests::failed_continuation_keeps_one_typed_error_instead_of_a_second_raw_copy",
+        "engine::subagent_exec::tests::child_failure_never_copies_the_service_body_into_a_parent_request",
         "wire::tests::provider_retry_is_live_and_scoped_to_the_turn",
         "conversation::tests::retry_status_replaces_itself_and_clears_without_transcript_rows",
         "chrome::tests::retry_label_yields_to_offline_and_tool_status",
-        "reducer::tests::provider_retry_is_transient_and_scoped_to_the_active_turn"
+        "reducer::tests::provider_retry_is_transient_and_scoped_to_the_active_turn",
+        "memory::workstate_render::tests::a_failed_file_retry_does_not_relabel_a_published_change"
       ],
-      "negative_control": "Ignore uncertain outcomes, reset plan age on resume, replace prior prose, omit failed child evidence, reuse a live ID after attach, ignore partial output flags or retain stale waits.",
+      "negative_control": "Ignore uncertain outcomes, reset plan age on resume, replace prior prose, omit failed child evidence, reuse a live ID after attach, ignore partial output flags or retain stale waits. Count every attempt as failed or invent a publication from an unexecuted or replayed result.",
       "cost": "S",
       "removal_condition": "Retire each projection once the shared provider and journal protocol supplies equivalent failure, progress, child receipt and transient retry information."
     },
     {
       "id": "engine.provider_backpressure",
       "owner": "kepik-core",
-      "contract": "Honor valid Retry-After directives and gateway backoff. Only a typed HTTP 524 before stream output and with all prior calls settled can outlive the normal retry count and accept a longer wait. Both stop modes and explicit turn budgets still apply. Allow only a single fresh retry on a bare 429.",
+      "contract": "Honor valid Retry-After directives and gateway backoff. Only a typed HTTP 524 before stream output and with all prior calls settled can outlive the normal retry count and accept a longer wait. Both stop modes and explicit turn budgets still apply. Allow only a single fresh retry on a bare 429. Count prior retries backward to the latest non-steering user instruction or explicit objective boundary so live chat resets on a new user turn, resumed open turns retain in-turn retries, and mid-turn steering cannot reset the ceiling.",
       "paths": [
         "crates/kepik-core/src/cancellation.rs",
         "crates/kepik-core/src/provider/retry_after.rs",
         "crates/kepik-core/src/provider.rs",
         "crates/kepik-core/src/engine/resilience.rs",
         "crates/kepik-core/src/engine.rs",
-        "crates/kepik-core/src/engine/tests.rs"
+        "crates/kepik-core/src/engine/tests.rs",
+        "crates/kepik-core/src/engine/tests_resume.rs"
       ],
       "tests": [
         "provider::retry_after::tests::header_is_a_single_unsigned_interval_or_http_date",
         "engine::tests::bare_rate_limit_retries_once_on_fresh_requests_and_never_after_tools",
         "engine::tests::setup_retry_respects_provider_delays_and_rejects_ambiguous_headers",
-        "engine::resilience::tests::only_a_safe_setup_524_outlives_the_bounded_budgets",
+        "engine::resilience::tests::safe_setup_524_is_bounded_per_request_and_per_objective",
         "engine::tests::setup_server_extra_retries_recover_past_shared_budget",
         "engine::tests::setup_524_wait_honors_both_stop_modes",
         "engine::tests::setup_524_does_not_override_explicit_turn_limits",
-        "engine::tests::short_rate_limit_after_tools_retries_only_the_follow_up"
+        "engine::tests::short_rate_limit_after_tools_retries_only_the_follow_up",
+        "engine::tests::two_explicit_rate_limits_after_a_read_do_not_repeat_it_or_retry_a_quota",
+        "engine::tests::a_disconnected_turn_can_stop_before_reconnecting",
+        "engine::resilience::tests::a_lost_connection_gets_seconds_to_come_back",
+        "engine::tests_resume::live_chat_retry_ceiling_resets_after_a_new_user_instruction",
+        "engine::tests_resume::live_chat_retry_ceiling_includes_retries_inside_the_reopened_turn",
+        "engine::tests_resume::mid_turn_steering_does_not_reset_objective_retry_ceiling_but_objective_row_does"
       ],
-      "negative_control": "Drop the header, shorten the gateway wait, restore the finite 524 ceiling, ignore stop requests, extend retries to other statuses, possible output or unsettled calls, or reset the bare 429 budget. Repeated and malformed headers must suppress replay.",
+      "negative_control": "Drop the header, shorten the gateway wait, remove the finite 524 ceiling, ignore stop requests, extend retries to other statuses, possible output or unsettled calls, or reset the bare 429 budget. Repeated and malformed headers must suppress replay.",
       "cost": "S",
       "removal_condition": "Remove once every provider transport enforces equivalent turn-aware retry and cancellation semantics."
     },
@@ -414,28 +630,57 @@
     {
       "id": "desktop.submission_recovery",
       "owner": "kepik-desktop",
-      "contract": "Keep a draft until its own request is accepted. An uncertain response requires a matching, complete reload before another submission. Reload reads history and never submits a draft. Count attempts and calls once per turn on live and replay paths.",
+      "contract": "Keep a draft until its own request is accepted. An uncertain response requires a matching, complete reload before another submission. Reload reads history and never submits a draft. Count attempts and calls once per turn on live and replay paths. Recover failed follow-ups by chat and exact payload. Keep Stop available next to Send and use separate interaction IDs across edits. Constrain the queue before it can displace the editor or transcript. Keep a new chat's access selection with its exact draft. Wait for the worker to confirm a matching grant before sending. Preserve edits and release stale online state on reconnect. Keep a refused global default blocking default-following drafts across draft switches and mid-sync disconnects while allowing chats with an explicit confirmed mode or active Admin access to keep working, and clear Admin refusal notices on a confirmed global save. Announce kept access only after the chat's own acknowledgement, and never let a reply about the defaults hide a failed chat choice. Persist handled failed follow-up queue IDs locally (bounded to 64 per chat) and check queued messages or background replies before launching an Admin handoff.",
       "paths": [
         "crates/kepik-desktop/src/main.rs",
         "crates/kepik-desktop/src/workspace.rs",
         "crates/kepik-desktop/src/conversation.rs",
         "crates/kepik-desktop/src/bridge/tests/submissions.rs",
-        "crates/kepik-desktop/src/bridge/tests/continuations.rs"
+        "crates/kepik-desktop/src/bridge/tests/continuations.rs",
+        "crates/kepik-desktop/src/follow_up.rs",
+        "crates/kepik-desktop/src/scope.rs",
+        "crates/kepik-desktop/src/permissions.rs",
+        "crates/kepik-desktop/src/scope/tests.rs",
+        "crates/kepik-desktop/src/permissions/selector.rs",
+        "crates/kepik-desktop/src/standard_settings.rs",
+        "crates/kepik-desktop/src/library/marks.rs"
       ],
       "tests": [
         "bridge::tests::submissions::ambiguous_submission_preserves_the_draft_until_a_matching_reattach",
         "bridge::tests::submissions::clicking_reload_after_uncertain_delivery_only_refreshes_the_session",
         "conversation::tests::closed_replay_wins_over_stale_running_without_hiding_the_next_turn",
-        "bridge::tests::continuations::owned_daemon_operator_note_keeps_live_progress_and_reads_fresh_after_reattach"
+        "bridge::tests::continuations::owned_daemon_operator_note_keeps_live_progress_and_reads_fresh_after_reattach",
+        "follow_up::failed_follow_up_restores_only_the_matching_draft_without_sending_or_cancelling",
+        "follow_up::failed_follow_up_shows_restore_for_terminal_failures_only",
+        "follow_up::failed_follow_up_bounds_unicode_labels_and_restores_the_entire_message",
+        "follow_up::failed_follow_up_immediate_expiry_preserves_the_composer_for_manual_retry",
+        "scope::tests::failed_follow_up_lost_ack_reconciles_only_the_exact_intact_draft",
+        "workspace::compact_attachment_queue_scrolls_between_agents_and_editor",
+        "workspace::busy_draft_keeps_stop_and_send_separate_through_interrupt_and_completion",
+        "permissions::tests::blank_composer_pins_only_the_new_chat_before_sending_its_first_draft",
+        "permissions::tests::permission_handoff_spends_only_the_matching_first_prompt_and_files",
+        "scope::tests::scratch_access_restores_ask_before_first_send_under_full_or_admin_defaults",
+        "scope::tests::scratch_access_rechecks_project_and_route_and_expires_with_the_draft",
+        "scope::tests::reconnect_retires_old_permissions_and_keeps_settings_and_draft",
+        "permissions::tests::refused_default_blocks_every_draft_until_a_global_acknowledgement",
+        "permissions::tests::disconnect_mid_global_sync_keeps_auto_default_unconfirmed_until_acknowledged",
+        "permissions::selector::tests::chosen_access_is_sendable_after_its_own_acknowledgement_while_the_default_stays_refused",
+        "permissions::tests::kept_access_notice_waits_for_the_chats_own_confirmation",
+        "permissions::tests::a_reply_about_the_defaults_never_hides_a_failed_chat_mode",
+        "permissions::tests::an_unsent_chat_mode_stays_the_reported_failure_when_the_defaults_fail_too",
+        "permissions::tests::reconnect_checks_access_before_reporting_a_refused_default",
+        "preferences::access::permission_footer_reports_a_refused_default_without_presenting_the_old_report",
+        "standard_settings::tests::admin_chat_does_not_lose_access_when_saving_defaults_fails",
+        "follow_up::handled_failed_follow_up_stays_hidden_after_a_restart_once_dismissed_or_sent"
       ],
-      "negative_control": "bridge::tests::submissions::incomplete_reload_cannot_discard_history_or_unlock_a_draft",
+      "negative_control": "bridge::tests::submissions::incomplete_reload_cannot_discard_history_or_unlock_a_draft Lose an acknowledgement after editing the current draft. Change the draft between pressing and releasing Stop, or let the queue consume the remaining compact editor height. Change only an attachment between Send and confirmation. Reopen an older Ask draft with a Full default, or keep the old worker online after replacement.",
       "cost": "S",
       "removal_condition": "Replace when a durable submission ID supports exact automatic reconciliation and verified non-duplication across reconnects."
     },
     {
       "id": "core.exec_results",
       "owner": "kepik-core + kepik-types + kepik-desktop",
-      "contract": "Separate launch, exit, supervision loss, file observations and output retention in the live transcript, the next request and history. Identify invalid declared outputs before launch. Use receipt evidence for bounded recovery advice. Preserve shell error locations without embedding user code in the runner. Stop sequential project and trusted-host commands on unhandled errors before a later success can replace the failing exit code. Offer only foreground commands and bounded, redacted log windows from a matching visible session receipt. Reuse read for pagination without another tool schema. Use the same bounded timeout at validation, supervision and receipt creation. Report Windows access failures as advice without granting permissions. Finish PowerShell tables before a new top-level projection. Report the process status for whitespace-only output. Decode recognizable UTF-16LE console lines before redaction, preserving replacement characters when a redirect lost data. Separate a native stderr diagnostic from process status. Explain hidden output without printing captured data. Drain direct tar listings piped to Select-Object -First to preserve the producer's true exit. Attribute a source line only when it matches the submitted script. The supervisor alone classifies search misses. Compact headers omit only the standard no-probe detail.",
+      "contract": "Separate launch, exit, supervision loss, file observations and output retention in the live transcript, the next request and history. Identify invalid declared outputs before launch. Use receipt evidence for bounded recovery advice. Preserve shell error locations without embedding user code in the runner. Stop sequential project and trusted-host commands on unhandled errors before a later success can replace the failing exit code. Offer only foreground commands and bounded, redacted log windows from a matching visible session receipt. Reuse read for pagination without another tool schema. Use the same bounded timeout at validation, supervision and receipt creation. Report Windows access failures as advice without granting permissions. Finish PowerShell tables before a new top-level projection. Report the process status for whitespace-only output. Decode recognizable UTF-16LE console lines before redaction, preserving replacement characters when a redirect lost data. Explain hidden output without printing captured data. Attribute a source line only when it matches the submitted script. The supervisor alone classifies search misses. Compact headers omit only the standard no-probe detail. Preserve immediate PowerShell status checks across redirection and keep the caller's block status distinct from the native exit. Separate native stderr warnings from downstream failures and preserve the consumer's error preference. Evaluate the target and arguments once in the caller's scope. Track the invoked command for & $tool even if an argument rebinds the variable. Keep an earlier handled exit visible without attributing it to a failed optional cmdlet. Preserve literal arguments after --% and the original line numbers. Restrict implicit waits to literal, finite forms of the system tar, bcdedit and cmd executables piped directly to the built-in Select-Object -First. Respect explicit wait settings. Warn once when an observed native prefix stops early. Keep a security policy diagnostic distinct from elevation advice. Share the Windows command length check between the advertised schema, the runtime and both runners. Reject oversized UTF-16 input before asking for permission. Describe retained command output only for the corresponding access mode. When a script may redirect errors, keep cmdlets strict through their own parameter so that native stderr never becomes a terminating error. Any other script keeps the real Stop preference. A literal Stop at the top of the script repeats the default. Recognize the author's own preference by the identity of the variable, also in a file named at run time. Functions of an imported module follow plain PowerShell. Keep inserted text outside the excerpt of an error, and keep the original error records for a script that sorts them by type. Treat a status the script checks itself, in any branch or loop condition, as handled. Do not count ending a producer early as its failure. Strip comments and indentation from the runner to stay within the Windows command line. Unwrap common parenthesized native wrappers in any order, recognize attributed and local-scoped captures, preserve caller preference and nested -ErrorAction Continue without weakening $PSCmdlet.WriteError() or pipeline parameter-binding errors, and clear stale prefix exit codes on cut listings.",
       "paths": [
         "crates/kepik-types/src/command.rs",
         "crates/kepik-core/src/engine.rs",
@@ -449,7 +694,9 @@
         "crates/kepik-core/src/tools/redact.rs",
         "crates/kepik-core/src/engine/no_progress.rs",
         "crates/kepik-desktop/src/conversation.rs",
-        "crates/kepik-core/src/tools/windows_exec/runner.ps1"
+        "crates/kepik-core/src/tools/windows_exec/runner.ps1",
+        "crates/kepik-core/tests/windows_exec.rs",
+        "crates/kepik-core/tests/project_exec.rs"
       ],
       "tests": [
         "tools::windows_exec::trusted_powershell_missing_path_ext_preserves_native_exit_and_output",
@@ -484,9 +731,40 @@
         "engine::tests::nonzero_exec_aborts_siblings_even_when_file_changes_are_uncertain",
         "conversation::tests::exec_console_is_a_lossless_view_in_live_and_replay",
         "windows_exec::redirected_native_stderr_preserves_the_exit_and_powershell_policy",
-        "engine::tests::provider_presented_exec_descriptor_reflects_full_network_mode"
+        "engine::tests::provider_presented_exec_descriptor_reflects_full_network_mode",
+        "tools::runtime::command::tests::post_spawn_supervision_errors_cannot_claim_no_execution",
+        "tools::runtime::command::tests::windows_access_hint_recognizes_only_the_final_runner_category_on_stderr",
+        "tools::runtime::command::tests::windows_access_hint_runner_receipt_keeps_failed_exit_and_console",
+        "tools::windows_exec::trusted_powershell_security_diagnostic_keeps_policy_and_exit_intact",
+        "tools::windows_exec::trusted_powershell_redirects_keep_immediate_status_checks_intact",
+        "tools::windows_exec::trusted_powershell_wrapper_preserves_exit_codes_and_ignores_exit_zero_native_stderr",
+        "tools::windows_exec::trusted_powershell_keeps_the_native_status_in_the_callers_scope",
+        "tools::windows_exec::trusted_powershell_redirects_preserve_arguments_and_consumer_errors",
+        "tools::windows_exec::trusted_powershell_distinguishes_native_warnings_from_failed_pipeline_stages",
+        "tools::windows_exec::trusted_powershell_stop_parsing_keeps_literal_arguments_and_line_numbers",
+        "tools::windows_exec::trusted_powershell_only_waits_for_literal_system_listings",
+        "tools::windows_exec::trusted_powershell_finite_native_prefixes_keep_the_exit_and_explicit_handlers",
+        "tools::windows_exec::trusted_powershell_does_not_blame_an_optional_lookup_for_a_handled_native_failure",
+        "tools::windows_exec::trusted_powershell_classifies_a_dynamic_lookup_at_invocation_time",
+        "tools::windows_exec::trusted_powershell_enumeration_checks_native_failure_before_continuing",
+        "tools::windows_exec::trusted_powershell_short_circuit_diagnosis_is_scoped_to_native_prefixes",
+        "project_exec::log_windows_require_current_receipt_and_matching_bytes",
+        "engine::tests::uncertain_exec_needs_a_real_failure_to_abort_siblings",
+        "tools::windows_exec::post_spawn_job_assignment_stops_untracked_children_and_preserves_uncertainty",
+        "tools::runtime::command::tests::windows_access_hint_defers_to_the_runners_final_security_diagnostic",
+        "tools::runtime::command::tests::nested_powershell_security_errors_also_warn_against_retrying",
+        "tools::registry::tests::exec_source_limits_match_each_shell_and_count_encoded_text",
+        "tools::registry::tests::read_handles_and_single_file_search_reflect_command_and_file_scope",
+        "tools::runtime::command::tests::exec_source_limits_reject_oversized_input_before_approval_or_effect",
+        "tools::windows_exec::trusted_powershell_never_fails_a_script_for_a_warning_or_a_checked_status",
+        "tools::windows_exec::trusted_powershell_still_stops_on_every_real_error",
+        "tools::windows_exec::trusted_powershell_errors_stay_quiet_and_never_show_the_runner",
+        "tools::windows_exec::trusted_powershell_reading_the_first_filtered_rows_is_not_a_failure",
+        "tools::windows_exec::trusted_powershell_reading_the_first_rows_is_not_a_failure",
+        "tools::windows_exec::powershell_runner_leaves_room_on_the_windows_command_line",
+        "tools::windows_exec::trusted_powershell_grouped_native_failures_keep_the_callers_checks"
       ],
-      "negative_control": "Reclassify a failed search by its command name and observe an unauthorized dependent dispatch. Suppress a second table, drop the receipt for a CRLF-only success or ignore a redirected UTF-16 line boundary. A later successful command must not run after an unhandled failure. Preserve explicit exit handlers, stderr-only warnings, literal separators and true negative exits. Remove the scoped native preference or stop checking directly invoked blocks. Restore a module-relative line as a caller location. Remove the tar drain to lose a late archive error, or apply it to a shadowing function and observe unwanted processing. Reject leaked assignment text, misidentified binary data and access hints inferred from a missing archive entry. Also project_exec::log_windows_require_current_receipt_and_matching_bytes and engine::tests::uncertain_exec_needs_a_real_failure_to_abort_siblings.",
+      "negative_control": "Reclassify a failed search by its command name and observe an unauthorized dependent dispatch. Suppress a second table, drop the receipt for a CRLF-only success or ignore a redirected UTF-16 line boundary. A later successful command must not run after an unhandled failure. Preserve explicit exit handlers, stderr-only warnings, literal separators and true negative exits. Remove the scoped native preference or stop checking directly invoked blocks. Restore a module-relative line as a caller location. Skip a finite listing's wait and lose a late failure. Force waiting on a shadowing command, a different executable, a stream or a variable argument. Warn on a real negative exit without an early stop. Mask a failed consumer after an exit-zero warning or let a command inside a block replace the caller's status. Re-evaluate an argument, classify a rebound target after invocation or shift the line following --%. Propagate a handled exit from an optional lookup or ignore a new native failure with the same code. Reject leaked assignment text, misidentified binary data and access hints inferred from a missing archive entry. Emit a real security exception mentioning access denial, interrupt job assignment after spawn or propagate a stale status from a redirected pipeline. Restore the Stop preference and a redirected warning inside a function ends the program halfway. Continue after a missing command, a failed cmdlet in a nested block or an unrelated status check. Apply the parameter route to a script without a redirection and $PSCmdlet.WriteError() or a pipeline binding failure silently exits 0. Limit it to directly redirected statements and a warning in a nested function or a script file stops the program. Watch only the first pipeline stage and a filtered listing counts as a failure. Treat SilentlyContinue as unset and a quiet function prints its errors.",
       "cost": "M",
       "removal_condition": "Remove when a shared process receipt supplies the same lifecycle distinctions, scoped output windows, and compact history with equivalent negative controls."
     },
@@ -606,13 +884,16 @@
     {
       "id": "desktop.command_outcomes",
       "owner": "kepik-desktop",
-      "contract": "Use the same structured exit and file evidence for live and replayed commands. A completed process is not proof of a file change. Never derive execution status from console output. Use the configured timeout when available and suppress cleanup codes on terminated commands. Present a fully verified interruption summary once in the selected language. Preserve untrusted program output and keep the original receipt available for copying. Accept both compact and historical command headers only when corroborated by the file-check metadata.",
+      "contract": "Use the same structured exit and file evidence for live and replayed commands. A completed process is not proof of a file change. Never derive execution status from console output. Use the configured timeout when available and suppress cleanup codes on terminated commands. Present a fully verified interruption summary once in the selected language. Preserve untrusted program output and keep the original receipt available for copying. Accept both compact and historical command headers only when corroborated by the file-check metadata. Keep failed command navigation on an explicitly linked Play until a new instruction or confirmed matching retry. Keep long commands scrollable with the full text available to copy. The terminal uses the same timeout and cancellation evidence.",
       "paths": [
         "crates/kepik-desktop/src/conversation.rs",
         "crates/kepik-desktop/src/conversation/render.rs",
         "crates/kepik-core/src/tools/runtime.rs",
         "crates/kepik-types/src/command.rs",
-        "crates/kepik-daemon/src/daemon/subagent_thread.rs"
+        "crates/kepik-daemon/src/daemon/subagent_thread.rs",
+        "crates/kepik-tui/src/reducer.rs",
+        "crates/kepik-tui/src/tool_card.rs",
+        "crates/kepik-tui/src/tool_grouping.rs"
       ],
       "tests": [
         "conversation::tests::exec_console_compact_header_requires_the_exact_no_probe_reason",
@@ -621,50 +902,70 @@
         "conversation::tests::command_timeout_shows_the_requested_limit_and_hides_cleanup_exit_codes",
         "conversation::tests::interrupted_console_requires_a_complete_receipt_and_keeps_all_program_bytes",
         "conversation::tests::interaction::compact_timeout_shows_one_explanation_and_copies_the_original_receipt",
-        "conversation::tests::interaction::compact_console_fits_short_logs_and_bounds_long_logs"
+        "conversation::tests::interaction::compact_console_fits_short_logs_and_bounds_long_logs",
+        "conversation::tests::linked_play_command_history_matches_live_and_replay_until_an_exact_retry",
+        "conversation::tests::linked_play_command_history_requires_a_closed_parent_and_no_new_instruction",
+        "conversation::tests::cancelled_exec_preflight_is_not_a_refusal_in_live_or_replay",
+        "conversation::tests::interaction::linked_play_command_review_opens_the_original_console_after_scrolling",
+        "conversation::tests::interaction::long_single_line_command_scrolls_and_copies_without_displacing_exit_details",
+        "reducer::tests::typed_exec_receipts_distinguish_timeouts_preflight_and_denials"
       ],
-      "negative_control": "Accept a mismatched no-probe reason and hide part of a diagnostic. conversation::tests::uncertain_process_is_not_cleared_by_missing_or_conflicting_evidence Supply a timeout with exit code -1 or a missing duration. Alter the time budget, cancellation evidence, truncation flag or summary text. Short consoles must not shrink to a partial fourth line.",
+      "negative_control": "Accept a mismatched no-probe reason and hide part of a diagnostic. conversation::tests::uncertain_process_is_not_cleared_by_missing_or_conflicting_evidence Supply a timeout with exit code -1 or a missing duration. Alter the time budget, cancellation evidence, truncation flag or summary text. Short consoles must not shrink to a partial fourth line. Show an unrelated success or a second conversation's receipt after Play, or treat a preflight cancellation as an execution.",
       "cost": "S",
       "removal_condition": "Remove when shared wire projections carry both outcomes and reject conflicting receipts across clients."
     },
     {
       "id": "core.exec_recovery",
       "owner": "kepik-core",
-      "contract": "Distinguish a linked foreground process exit from its unverified file effects. Keep interrupted operations blocked until explicit review of the current journal snapshot. A lost supervisor invalidates exit evidence. Refresh the receipt snapshot under the journal writer lock without repairing a tail or recreating a removed session.",
+      "contract": "Distinguish a linked foreground process exit from its unverified file effects. Keep interrupted operations blocked until explicit review of the current journal snapshot. A lost supervisor invalidates exit evidence. Refresh the receipt snapshot under the journal writer lock without repairing a tail or recreating a removed session. Read approvals and receipts from a refreshed journal under the existing lock. Release that lock before reading recovery records and reject duplicate or competing terminal evidence.",
       "paths": [
         "crates/kepik-core/src/engine/recovery.rs",
         "crates/kepik-core/src/tools/receipt.rs",
         "crates/kepik-core/src/storage/journal.rs",
         "crates/kepik-daemon/src/actor.rs",
-        "crates/kepik-desktop/src/review.rs"
+        "crates/kepik-desktop/src/review.rs",
+        "crates/kepik-core/src/tools/approval.rs"
       ],
       "tests": [
         "storage::journal::tests::recover_call_excludes_writers_during_receipt_refresh",
         "storage::journal::tests::receipt_refresh_does_not_recreate_a_removed_session",
         "engine::recovery::tests::exited_exec_keeps_its_verdict_without_locking_closed_turns",
-        "review::tests::review_is_explicit_snapshot_bound_and_never_resends_text"
+        "review::tests::review_is_explicit_snapshot_bound_and_never_resends_text",
+        "tools::approval::tests::approval_recovery_refreshes_legacy_requests_and_rejects_mismatched_replies",
+        "tools::receipt::tests::receipt_recovery_keeps_legacy_status_and_duplicate_evidence",
+        "tools::receipt::tests::mutation_recovery_checks_spool_even_after_a_complete_receipt"
       ],
-      "negative_control": "explicit_recover_rpc_closes_open_turn_without_replaying_provider_or_effects A receipt carrying supervision_failed must retain operator review. Removing the writer lock lets the competing writer acquire the lock in recover_call_excludes_writers_during_receipt_refresh.",
+      "negative_control": "explicit_recover_rpc_closes_open_turn_without_replaying_provider_or_effects A receipt carrying supervision_failed must retain operator review. Removing the writer lock lets the competing writer acquire the lock in recover_call_excludes_writers_during_receipt_refresh. Read stale approvals, let a second receipt override the first, or treat a competing emergency record as harmless.",
       "cost": "S",
       "removal_condition": "Remove when all supported receipt formats separately encode process completion and postcondition evidence, with equivalent review controls."
     },
     {
       "id": "core.windows_mxc",
       "owner": "kepik-core",
-      "contract": "Windows project exec requires a qualified MXC process container, project-only writes and no unrestricted shell fallback. Networking follows the operator-configured daemon-startup mode KEPIK_EXEC_NET (isolated by default: MXC egress/ingress denied; full only when the operator explicitly configured it at startup). Per-call requests can never escalate beyond the configured mode.",
+      "contract": "Windows project exec requires a qualified MXC process container, project-only writes and no unrestricted shell fallback. Networking follows the operator-configured daemon-startup mode KEPIK_EXEC_NET (isolated by default: MXC egress/ingress denied; full only when the operator explicitly configured it at startup). Per-call requests can never escalate beyond the configured mode. A wider file grant with isolated networking still requires MXC. Recheck the requested network mode when planning each process.",
       "paths": [
         "crates/kepik-core/src/tools/windows_exec.rs",
         "crates/kepik-core/src/tools/sandbox.rs",
         "crates/kepik-core/src/tools/process.rs",
-        "crates/kepik-core/tests/windows_exec.rs"
+        "crates/kepik-core/tests/windows_exec.rs",
+        "crates/kepik-core/src/tools/machine.rs",
+        "crates/kepik-core/src/tools/runtime.rs",
+        "crates/kepik-desktop/src/bridge.rs"
       ],
       "tests": [
         "windows_exec::project_tool_executes_and_journals",
+        "tools::windows_exec::launch_tests::setup_errors_preserve_native_fields_and_redact_before_truncation",
+        "tools::windows_exec::launch_tests::the_link_check_only_names_project_aliases",
+        "tools::windows_exec::launch_tests::pending_deletion_requires_a_second_observation",
         "windows_exec::project_only_files_and_environment",
         "windows_exec::no_host_loopback",
-        "windows_exec::full_network_mode_reaches_loopback_server"
+        "windows_exec::full_network_mode_reaches_loopback_server",
+        "tools::sandbox::tests::trusted_host_requires_full_network_at_configuration_and_call_time",
+        "bridge::lifecycle_tests::machine_handshake_requires_the_executor_for_the_requested_network",
+        "bridge::tests::access::owned_daemon_project_commands_deny_private_state_with_full_network",
+        "bridge::tests::access::owned_daemon_machine_commands_keep_private_state_and_network_isolated"
       ],
-      "negative_control": "windows_exec::hard_link_is_refused_before_launch; a per-call full-network request under an isolated configuration is refused before launch (second half of windows_exec::full_network_mode_reaches_loopback_server).",
+      "negative_control": "windows_exec::hard_link_is_refused_before_launch; a per-call full-network request under an isolated configuration is refused before launch (second half of windows_exec::full_network_mode_reaches_loopback_server). Accept host execution for an isolated request or treat machine file access alone as a full network grant.",
       "cost": "M",
       "removal_condition": "Remove when a shared process backend enforces the same Windows project, network and process-tree boundaries."
     },
@@ -708,25 +1009,33 @@
     {
       "id": "desktop.editor",
       "owner": "kepik-desktop",
-      "contract": "Keep the same Unicode draft and selection through reflow. Reserve plain Enter for a line break in expanded view.",
+      "contract": "Keep the same Unicode draft and selection through reflow. Reserve plain Enter for a line break in expanded view. Keep expansion, selection and pending operator notes scoped to the current draft. Reconcile imports only with their original panel.",
       "paths": [
         "crates/kepik-desktop/src/editor.rs",
         "crates/kepik-desktop/src/editor/tests.rs",
         "crates/kepik-desktop/src/workspace.rs",
-        "crates/kepik-desktop/src/preferences.rs"
+        "crates/kepik-desktop/src/preferences.rs",
+        "crates/kepik-desktop/src/scope.rs",
+        "crates/kepik-desktop/src/spaces.rs",
+        "crates/kepik-daemon/src/daemon/attachments_rpc.rs"
       ],
       "tests": [
         "editor::tests::large_paste_keeps_selection_across_width_changes",
-        "editor::tests::inline_growth_leaves_the_conversation_readable"
+        "editor::tests::inline_growth_leaves_the_conversation_readable",
+        "daemon::attachments_rpc::tests::internal_dots_survive_desktop_import_without_allowing_parent_paths",
+        "scope::tests::expanded_draft_restores_enter_and_selection_on_return",
+        "scope::tests::expanded_draft_tracks_attachment_only_and_explicit_collapse",
+        "scope::tests::expanded_operator_note_keeps_cancel_visible_and_scoped",
+        "spaces::import_completion_only_dismisses_its_own_panel"
       ],
-      "negative_control": "editor::tests::expansion_uses_explicit_send_and_escape_restores_the_preference",
+      "negative_control": "editor::tests::expansion_uses_explicit_send_and_escape_restores_the_preference Change chats mid-edit or open a confirmation while an attachment import finishes.",
       "cost": "S",
       "removal_condition": "Remove if a common composer preserves selection, growth bounds and explicit submission across layouts."
     },
     {
       "id": "desktop.rendering",
       "owner": "kepik-desktop",
-      "contract": "Measure clipped history without retaining one-off meshes or syntax layouts. Keep short-lived reuse markers per text and width, including shared paragraphs. Age highlights after every pass and retain at most 128 used blocks. Reuse hard-broken layout groups and skip non-emoji lines during glyph lookup. Preserve original text, kerning boundaries, cursor positions and inert external resources.",
+      "contract": "Measure clipped history without retaining one-off meshes or syntax layouts. Keep short-lived reuse markers per text and width, including shared paragraphs. Age highlights after every pass and retain at most 128 used blocks. Reuse hard-broken layout groups and skip non-emoji lines during glyph lookup. Preserve original text, kerning boundaries, cursor positions and inert external resources. Reserve attachment card sizes in the wrapping row before placing previews. Bind each hit area to its file and position. Following replies keep their left edge after a narrow resize.",
       "paths": [
         "crates/kepik-desktop/src/conversation/render.rs",
         "crates/kepik-desktop/src/conversation/render/viewport.rs",
@@ -734,7 +1043,9 @@
         "crates/kepik-desktop/src/conversation/render/prose/parse.rs",
         "crates/kepik-desktop/src/conversation/render/prose/tests.rs",
         "crates/kepik-desktop/src/emoji.rs",
-        "crates/kepik-desktop/src/emoji/raster.rs"
+        "crates/kepik-desktop/src/emoji/raster.rs",
+        "crates/kepik-desktop/src/attachments.rs",
+        "crates/kepik-desktop/src/conversation/tests/interaction.rs"
       ],
       "tests": [
         "conversation::render::virtualization_tests::cached_history_keeps_search_anchor_while_the_stream_grows",
@@ -751,9 +1062,11 @@
         "conversation::render::prose::tests::streamed_emoji_rows_keep_the_same_selection_and_visible_mesh",
         "emoji::tests::candidate_lines_keep_byte_offsets_and_complete_clusters",
         "conversation::render::prose::tests::wide_table_scrolls_locally_without_hover_reflow",
-        "emoji::tests::preserves_wrapping_selection_and_draft"
+        "emoji::tests::preserves_wrapping_selection_and_draft",
+        "conversation::tests::interaction::wrapped_attachments_never_shift_or_clip_the_following_reply",
+        "conversation::tests::interaction::wrapped_attachments_open_the_selected_copy_with_duplicate_filenames"
       ],
-      "negative_control": "Caching every clipped label or forgetting shared lines changes the measured cache count. Skipping paragraph bounds reconstruction changes fractional heights. Retaining past highlights or trusting a hash alone fails the streaming and clipped-code checks. copy_preserves_long_lines_and_http_links_open_on_click guards code and link behavior.",
+      "negative_control": "Caching every clipped label or forgetting shared lines changes the measured cache count. Skipping paragraph bounds reconstruction changes fractional heights. Retaining past highlights or trusting a hash alone fails the streaming and clipped-code checks. copy_preserves_long_lines_and_http_links_open_on_click guards code and link behavior. Let a child reserve width outside the wrapping layout, or share a click target between multiple files with the same name.",
       "cost": "M",
       "removal_condition": "Drop one-off measurements when epaint bounds the history font cache. Remove highlight aging when the highlighter retains only live blocks by design. Drop layout grouping when native layout reuses complete paragraphs during streaming. Remove the renderer when equivalent inert Markdown and system color glyphs are available natively."
     },
@@ -777,22 +1090,63 @@
     },
     {
       "id": "clients.owned-replay",
-      "owner": "kepik-types + kepik-tui + kepik-desktop",
-      "contract": "Consume parsed results without duplicating history and release replay bodies before row layout. Keep RPC envelope checks, frame order, the borrowed reducer API, and whole-snapshot validation.",
+      "owner": "kepik-types + kepik-desktop + kepik-tui + Android",
+      "contract": "Consume parsed results without duplicating history and release replay bodies before row layout. Keep RPC envelope checks, frame order, the borrowed reducer API, and whole-snapshot validation. Use journal position for the durable cursor. Reconcile segmented replies with cumulative commits and partial live tails at reconnect. Reset transport counters only with a valid snapshot. Preserve genuinely repeated text and receipts in order. Reconcile the current request on retry and reconnect. Keep prior completed text on each side of its tool receipts. A live, explicitly empty commit may clear an unfinished draft from the same turn. Warn once for an older terminal frame without discarding a future turn.",
       "paths": [
         "crates/kepik-types/src/lib.rs",
         "crates/kepik-desktop/src/bridge.rs",
         "crates/kepik-tui/src/daemon_client.rs",
         "crates/kepik-tui/src/reducer.rs",
         "crates/kepik-tui/src/app.rs",
-        "crates/kepik-tui/src/session_switcher.rs"
+        "crates/kepik-tui/src/session_switcher.rs",
+        "crates/kepik-tui/src/state.rs",
+        "crates/kepik-desktop/src/conversation.rs",
+        "android/app/src/main/kotlin/dev/kepik/mobile/data/KepikClient.kt",
+        "android/app/src/main/kotlin/dev/kepik/mobile/ui/session/SessionReducer.kt",
+        "android/app/src/main/kotlin/dev/kepik/mobile/ui/session/SessionViewModel.kt",
+        "android/app/src/test/kotlin/dev/kepik/mobile/ui/session/SessionReducerTest.kt",
+        "android/app/src/test/kotlin/dev/kepik/mobile/ui/session/SessionViewModelTest.kt",
+        "android/app/src/test/kotlin/dev/kepik/mobile/ui/session/AttachOverlapTest.kt",
+        "android/PROTOCOL.md",
+        "crates/kepik-core/src/engine.rs",
+        "crates/kepik-core/src/engine/tests/continuations.rs",
+        "crates/kepik-daemon/src/wire.rs",
+        "crates/kepik-desktop/src/conversation/tests.rs",
+        "crates/kepik-tui/tests/reducer_invariants.rs"
       ],
       "tests": [
         "tests::parsed_reply_keeps_owned_history_and_derived_envelope_rules",
         "tests::consuming_wire_values_preserves_nested_and_flat_payload_ownership",
-        "daemon_client::tests::matched_replies_move_history_and_keep_unrelated_frames_in_order"
+        "daemon_client::tests::matched_replies_move_history_and_keep_unrelated_frames_in_order",
+        "conversation::tests::desktop_reconnect_accepts_reused_live_ids_once_after_full_replay",
+        "reducer::tests::reconnect_reused_transport_numbers_preserve_new_text_and_open_tail_identity",
+        "reducer::tests::reconnect_reused_transport_numbers_reset_only_after_a_valid_snapshot",
+        "reducer::tests::reconnect_after_live_commit_reconciles_journal_metadata_without_an_empty_bubble",
+        "reducer::tests::native_tool_segments_survive_live_commit_and_replay_at_each_disconnect",
+        "reducer::tests::native_tool_segments_keep_equal_parts_across_mixed_attach_and_commit",
+        "reducer::tests::native_tool_segments_without_request_ids_preserve_receipts_during_corrections",
+        "reducer::tests::native_tool_segments_repeat_identical_journal_rows_without_request_ids",
+        "reducer::tests::native_partial_reconnect_reconciles_groups_across_repeated_full_and_incremental_attach",
+        "reducer::tests::native_partial_reconnect_preserves_equal_and_prefix_sharing_deltas",
+        "dev.kepik.mobile.ui.session.AttachOverlapTest.fullReplayAfterIncrementalReconnectDoesNotReopenCompletedTurns",
+        "dev.kepik.mobile.ui.session.AttachOverlapTest.cumulativeCommitKeepsRepeatedProseAroundReceiptsAndCorrectsTheLastDelta",
+        "engine::tests::continuations::partial_retry_replaces_failed_text_usage_and_finish_metadata",
+        "conversation::tests::retry_commit_only_explicit_live_empty_text_retracts_a_partial_stream",
+        "conversation::tests::retry_commit_preserves_narration_and_answer_on_their_own_sides_of_a_tool",
+        "reducer::tests::native_retry_replaces_open_deltas_around_tools_at_each_disconnect",
+        "reducer::tests::native_retry_does_not_discard_a_completed_or_replayed_steer_boundary",
+        "reducer::tests::native_retry_open_tail_excludes_spooled_text_from_a_superseded_request",
+        "conversation::tests::retry_commit_after_attach_only_withdraws_an_open_attempt_on_empty_success",
+        "dev.kepik.mobile.ui.session.AttachOverlapTest.unrelatedRequestCannotClaimTheFirstAttemptOrItsSocketSequence",
+        "dev.kepik.mobile.ui.session.AttachOverlapTest.retryBeforeToolPreservesBothSidesThroughEveryReconnectCut",
+        "dev.kepik.mobile.ui.session.AttachOverlapTest.reconnectRetiresOnlyFailedProseBeforeAnEmptyOrCoalescedRetry",
+        "dev.kepik.mobile.ui.session.AttachOverlapTest.staleOrUnboundAttemptsCannotRemoveAReplyAndCompletedProseIsKept",
+        "dev.kepik.mobile.ui.session.AttachOverlapTest.emptyLiveCommitRetractsOnlyTheFailedAttemptAndKeepsItsNotice",
+        "dev.kepik.mobile.ui.session.AttachOverlapTest.emptyCommitRequiresExplicitCurrentLiveTextAndAStreamingRow",
+        "reducer::tests::late_stream_frames_warn_once_without_consuming_a_future_turn",
+        "late_older_turn_start_does_not_reset_current_projection"
       ],
-      "negative_control": "reducer::tests::owned_attach_validates_the_live_tail_before_any_replay_or_snapshot_change",
+      "negative_control": "reducer::tests::owned_attach_validates_the_live_tail_before_any_replay_or_snapshot_change Retain abandoned text, ignore the durable attempt on reattach, drop a successful segment, confuse a stale commit with a live one or merge two equal tool descriptions. Silently ignore a late frame or consume a future turn identity while reporting a late frame.",
       "cost": "S",
       "removal_condition": "Remove when both clients receive and validate typed snapshots with a single owner and no intermediate JSON object tree."
     },
@@ -888,18 +1242,42 @@
     },
     {
       "id": "daemon.attach",
-      "owner": "kepik-daemon",
-      "contract": "Transfer owned replay payloads into the attachment response once, preserving flat wire fields and event order.",
+      "owner": "kepik-daemon + Android",
+      "contract": "Transfer owned replay payloads into the attachment response once, preserving flat wire fields and event order. Preserve provider attempt boundaries when coalescing streamed text. Discard provisional text from an open tail only after a new attempt supersedes a matching failed one. Advertise backwards transcript pages at attach. Use exclusive journal cursors, filter private spool rows and check mutation receipts against the complete journal. Android carries partial turns across pages and prepends only complete turns to the latest live state.",
       "paths": [
         "crates/kepik-daemon/src/daemon.rs",
         "crates/kepik-daemon/src/daemon/tests.rs",
         "crates/kepik-daemon/src/wire.rs",
-        "crates/kepik-types/src/lib.rs"
+        "crates/kepik-types/src/lib.rs",
+        "crates/kepik-types/src/reply_parts.rs",
+        "crates/kepik-daemon/src/connection.rs",
+        "crates/kepik-desktop/src/bridge.rs",
+        "crates/kepik-tui/src/daemon_client.rs",
+        "android/app/src/main/kotlin/dev/kepik/mobile/ui/session/SessionHistory.kt",
+        "android/app/src/main/kotlin/dev/kepik/mobile/data/KepikClient.kt",
+        "android/app/src/main/kotlin/dev/kepik/mobile/data/FakeKepikClient.kt",
+        "android/app/src/main/kotlin/dev/kepik/mobile/data/Protocol.kt",
+        "android/app/src/main/kotlin/dev/kepik/mobile/ui/session/SessionViewModel.kt",
+        "android/app/src/test/kotlin/dev/kepik/mobile/ui/session/SessionHistoryTest.kt",
+        "android/app/src/test/kotlin/dev/kepik/mobile/data/KepikClientTest.kt"
       ],
       "tests": [
-        "wire::tests::attach_moves_replay_bodies_without_changing_flat_wire_order"
+        "wire::tests::attach_moves_replay_bodies_without_changing_flat_wire_order",
+        "wire::tests::stream_spooler_keeps_coalescing_within_one_request",
+        "wire::tests::open_tail_retracts_only_the_confirmed_superseded_request",
+        "daemon::tests::large_attach_reassembles_above_both_socket_limits_before_live_events",
+        "reply_parts::tests::a_partial_snapshot_never_mixes_sockets_ids_or_offsets",
+        "daemon::tests::history_replay_pages_equal_attach_without_resending_the_loaded_suffix",
+        "daemon::tests::history_replay_never_falls_back_to_raw_history_for_an_invalid_page",
+        "daemon::tests::history_replay_checks_complete_receipts_and_progresses_past_hidden_rows",
+        "dev.kepik.mobile.data.KepikClientTest.transcriptPagingUsesTheAdvertisedReplayProjectionAndExclusiveCursor",
+        "dev.kepik.mobile.ui.session.SessionHistoryTest.projectedPagesJoinSplitTurnsWithoutReplacingLiveStateAtZero",
+        "dev.kepik.mobile.ui.session.SessionHistoryTest.oldPeerUsesOnlyTheMissingAttachRangeAndIncludesRowZero",
+        "dev.kepik.mobile.ui.session.SessionHistoryTest.switchingChatsCancelsThePageAndKeepsTheCursor",
+        "dev.kepik.mobile.ui.session.SessionHistoryTest.emptyFilteredPagesAdvanceUntilTheStartOfALongTurn",
+        "dev.kepik.mobile.ui.session.SessionHistoryTest.sparseHistoryAcceptsWideIntervalsButRejectsUnboundOrOversizedPages"
       ],
-      "negative_control": "wire::tests::attach_moves_replay_bodies_without_changing_flat_wire_order",
+      "negative_control": "wire::tests::attach_moves_replay_bodies_without_changing_flat_wire_order Merge two request IDs into a single spool entry or hide the last failed request before a retry is accepted. Include the exclusive cursor, return raw rows for unsupported projections, trust an orphan receipt, stop after a hidden page, lose a split turn, drop row zero or overwrite a live message during a page fetch.",
       "cost": "S",
       "removal_condition": "Remove the consuming conversion when the wire serializer streams attachment events directly from storage."
     },
@@ -930,7 +1308,7 @@
     {
       "id": "desktop.motion",
       "owner": "kepik-desktop",
-      "contract": "Deliver the last visible pointer state, honor future egui timers at their intended deadline without deferring immediate input, and finish motion in its own viewport. Retain only paint for a dismissed panel, release its controls immediately and respect reduced motion.",
+      "contract": "Deliver the last visible pointer state, honor future egui timers at their intended deadline without deferring immediate input, and finish motion in its own viewport. Retain only paint for a dismissed panel, release its controls immediately and respect reduced motion. Keep the transcript width stable through drawer and agent sheet motion. Compact transitions have one active reading surface. One previous set of row positions can be restored on an unchanged root conversation. Discard it on style, visibility, disclosure and content changes.",
       "paths": [
         "crates/kepik-desktop/src/cadence.rs",
         "crates/kepik-desktop/src/conversation/render/motion.rs",
@@ -940,7 +1318,13 @@
         "crates/kepik-desktop/src/panels.rs",
         "crates/kepik-desktop/src/panels/outgoing.rs",
         "crates/kepik-desktop/src/models.rs",
-        "crates/kepik-desktop/src/panels/popover_tests/motion.rs"
+        "crates/kepik-desktop/src/panels/popover_tests/motion.rs",
+        "crates/kepik-desktop/src/chrome.rs",
+        "crates/kepik-desktop/src/workspace.rs",
+        "crates/kepik-desktop/src/conversation.rs",
+        "crates/kepik-desktop/src/conversation/render.rs",
+        "crates/kepik-desktop/src/conversation/render/viewport.rs",
+        "crates/kepik-desktop/src/frame_tests.rs"
       ],
       "tests": [
         "cadence::tests::first_wheel_wakes_parked_cursor_and_preserves_delivery_order",
@@ -949,9 +1333,15 @@
         "cadence::tests::welcome_hover_paints_and_settles_without_polling_the_pointer",
         "panels::popover_tests::motion::picker_body_travels_with_the_top_and_leaves_no_controls_or_paint",
         "frame_tests::visible_stream_tint_settles_without_the_working_indicator",
-        "frame_tests::focus_loss_cancels_stale_clicks_and_preserves_a_new_press"
+        "frame_tests::focus_loss_cancels_stale_clicks_and_preserves_a_new_press",
+        "frame_tests::navigation_motion_reflows_history_at_most_once_per_transition",
+        "frame_tests::agent_sheet_motion_reflows_history_once_and_keeps_parent_controls_clear",
+        "frame_tests::compact_agent_motion_keeps_transcripts_separate_across_breakpoints",
+        "conversation::render::virtualization_tests::previous_width_restores_wrapping_and_latest_until_a_stream_changes",
+        "conversation::render::viewport::tests::previous_width_is_bounded_and_only_for_unchanged_root_history",
+        "conversation::render::virtualization_tests::previous_width_expires_when_a_tool_opens_with_motion_disabled"
       ],
-      "negative_control": "panels::popover_tests::motion::dismiss_press_does_not_activate_the_control_behind_it",
+      "negative_control": "panels::popover_tests::motion::dismiss_press_does_not_activate_the_control_behind_it Resize the parent on intermediate frames, lay out hidden controls on compact screens, preserve the wrong side of a breakpoint, drop the previous width, cache child threads, ignore size or language changes, or skip a disclosure update under reduced motion.",
       "cost": "S",
       "removal_condition": "Remove when native event scheduling and panel transitions preserve clipped geometry, reversal, input cancellation and exact final frames without polling."
     },
@@ -1081,19 +1471,26 @@
     {
       "id": "desktop.project_bridge",
       "owner": "kepik-desktop",
-      "contract": "Only the paired project window may request project previews. Conversations retain the provider and model. Each turn uses the current credentials for that route from settings. The child drains on parent loss.",
+      "contract": "Only the paired project window may request project previews. Conversations retain the provider and model. Each turn uses the current credentials for that route from settings. The child drains on parent loss. When changing folders would interrupt other conversations, name that consequence in the existing confirmation. Recheck the affected conversations before replacing the worker. Save launch options without restarting a worker that is busy on another chat.",
       "paths": [
         "crates/kepik-desktop/src/bridge.rs",
         "crates/kepik-desktop/src/bridge/tests.rs",
         "crates/kepik-daemon/src/main.rs",
-        "crates/kepik-daemon/src/daemon/settings.rs"
+        "crates/kepik-daemon/src/daemon/settings.rs",
+        "crates/kepik-desktop/src/scope.rs",
+        "crates/kepik-desktop/src/scope/dialog.rs",
+        "crates/kepik-desktop/src/library.rs",
+        "crates/kepik-desktop/src/preferences.rs",
+        "crates/kepik-desktop/src/panels.rs"
       ],
       "tests": [
         "bridge::tests::owned_daemon_stops_on_parent_eof",
         "daemon::settings::tests::project_history_only_previews_matching_paired_conversations",
         "daemon::settings::tests::settings_uses_the_current_key_without_recording_it_in_sessions",
         "daemon::settings::tests::chatgpt_legacy_session_uses_active_login_after_restart",
-        "daemon::settings::tests::openrouter_uses_active_settings_even_with_legacy_metadata"
+        "daemon::settings::tests::openrouter_uses_active_settings_even_with_legacy_metadata",
+        "scope::tests::folder_switch_confirms_only_visible_background_work_and_rechecks_at_handoff",
+        "preferences::tests::background_reply_defers_saved_startup_options_but_keeps_live_permissions"
       ],
       "negative_control": "bridge::tests::desktop_control_is_private_and_workspace_owned",
       "cost": "M",
@@ -1102,7 +1499,7 @@
     {
       "id": "desktop.message_actions",
       "owner": "kepik-desktop",
-      "contract": "Edit a prompt in the same conversation. Archive its suffix only on a matching idle session, preserve existing drafts and never auto-submit. Branch separately from assistant replies.",
+      "contract": "Edit a prompt in the same conversation. Archive its suffix only on a matching idle session, preserve existing drafts and never auto-submit. Branch separately from assistant replies. Keep the selected message's attachment identities and text separate from later edits. Recover a pending edit without overwriting a newer draft.",
       "paths": [
         "crates/kepik-desktop/src/conversation.rs",
         "crates/kepik-desktop/src/conversation/render.rs",
@@ -1113,64 +1510,107 @@
         "crates/kepik-daemon/src/daemon/tests.rs",
         "crates/kepik-desktop/src/bridge/tests.rs",
         "crates/kepik-desktop/src/editor.rs",
-        "crates/kepik-core/src/storage/journal.rs"
+        "crates/kepik-core/src/storage/journal.rs",
+        "crates/kepik-desktop/src/edit_recovery.rs",
+        "crates/kepik-desktop/src/edit_recovery/tests.rs"
       ],
       "tests": [
         "conversation::tests::interaction::message_actions_follow_hover_without_reflow_and_copy_original_markdown",
         "conversation::tests::interaction::only_closed_turns_expose_their_prompt_and_last_reply_as_branch_points",
         "bridge::tests::owned_daemon_streams_before_the_provider_can_finish",
         "daemon::tests::fork_undo_rewind_tools_history_and_agent_rpcs_work_end_to_end",
-        "storage::journal::tests::history_cut_refuses_a_foreign_append"
+        "storage::journal::tests::history_cut_refuses_a_foreign_append",
+        "edit_recovery::tests::edit_keeps_the_selected_attachment_even_without_text_or_acknowledgement",
+        "edit_recovery::tests::edit_stores_the_entire_prompt_separately_if_another_file_arrives"
       ],
-      "negative_control": "Removing the latest-turn check accepts a stale edit. Removing the locked prefix comparison drops a concurrent append. Unknown branch boundaries and suspended turns must be rejected.",
+      "negative_control": "Removing the latest-turn check accepts a stale edit. Removing the locked prefix comparison drops a concurrent append. Unknown branch boundaries and suspended turns must be rejected. Edit a photo-only message during a lost acknowledgement and attach a different file.",
       "cost": "S",
       "removal_condition": "Replace when shared conversation controls support equally precise, non-destructive history selection."
     },
     {
       "id": "desktop.conversation",
-      "owner": "kepik-desktop",
-      "contract": "Reconcile replay and live updates without inventing tool success, duplicating accepted text or carrying activity across sessions.",
+      "owner": "kepik-desktop + Android",
+      "contract": "Reconcile replay and live updates without inventing tool success, duplicating accepted text or carrying activity across sessions. Correlate interrupts with the original session, turn and request. Keep active work visible to window-close checks and resume only the right agent thread. Avoid interrupting a pending library search with background activity checks. Surface pin errors. Keep the compact Stop and Send actions available independently on Desktop and Android. After Android sends a draft, keep its submitted files available to preview until the daemon replies. Retain the whole draft after rejection and clear only acknowledged input after success.",
       "paths": [
         "crates/kepik-desktop/src/conversation.rs",
-        "crates/kepik-desktop/src/conversation/tests.rs"
+        "crates/kepik-desktop/src/conversation/tests.rs",
+        "crates/kepik-desktop/src/agent_threads.rs",
+        "crates/kepik-desktop/src/library.rs",
+        "crates/kepik-desktop/src/main.rs",
+        "crates/kepik-desktop/src/scope.rs",
+        "crates/kepik-desktop/src/library/search.rs",
+        "crates/kepik-desktop/src/library/organize.rs",
+        "crates/kepik-desktop/src/library/results.rs",
+        "android/app/src/main/kotlin/dev/kepik/mobile/ui/workspace/ChatWorkspaceScreen.kt",
+        "android/app/src/main/kotlin/dev/kepik/mobile/ui/workspace/KepikComposer.kt",
+        "android/app/src/test/kotlin/dev/kepik/mobile/ui/workspace/SessionControlsTest.kt",
+        "android/app/src/main/kotlin/dev/kepik/mobile/ui/session/SessionViewModel.kt",
+        "android/app/src/main/kotlin/dev/kepik/mobile/ui/workspace/AttachmentComponents.kt",
+        "android/app/src/test/kotlin/dev/kepik/mobile/ui/session/SessionViewModelTest.kt"
       ],
       "tests": [
         "conversation::tests::attach_merges_live_tail_and_replay_without_doubling_text_or_tools",
-        "conversation::tests::busy_and_recovery_follow_daemon_facts"
+        "conversation::tests::busy_and_recovery_follow_daemon_facts",
+        "agent_threads::tests::play_refreshes_an_open_child_from_its_cursor_even_with_a_late_final_page",
+        "agent_threads::tests::only_a_new_spawn_matching_the_whole_thread_identity_wakes_the_inspector",
+        "library::tests::window::background_turn_confirms_window_close_until_work_finishes",
+        "library::tests::window::background_turn_keyboard_new_keeps_the_admin_session_bound_while_busy",
+        "scope::tests::background_turn_stop_leaves_blank_draft_sendable_and_survives_return",
+        "scope::tests::background_turn_stop_between_acceptance_and_start_waits_for_the_right_turn",
+        "scope::tests::background_turn_late_interrupt_cannot_unlock_another_chat_or_newer_turn",
+        "library::tests::background_activity_poll_waits_for_slow_search_but_explicit_refresh_invalidates_it",
+        "library::tests::search_in_a_running_chat_marks_only_an_exact_hit_in_the_attached_transcript",
+        "library::tests::switching_away_from_a_running_session_in_same_project_keeps_running_indicator",
+        "library::tests::window::sidebar_pin_and_unpin_report_save_errors_and_allow_retry",
+        "dev.kepik.mobile.ui.workspace.SessionControlsTest.stopAndSendStayIndependentWithTextOrAnAttachmentAtCompactWidth",
+        "dev.kepik.mobile.ui.session.SessionViewModelTest.pendingSendKeepsItsAttachmentsAndOnlyClearsAcknowledgedInput",
+        "dev.kepik.mobile.ui.workspace.SessionControlsTest.pendingSendHidesOnlyTheRemovalActionUntilRejection"
       ],
-      "negative_control": "conversation::tests::missing_receipts_and_refusals_never_turn_into_success",
+      "negative_control": "conversation::tests::missing_receipts_and_refusals_never_turn_into_success Send a late stop response after switching sessions or resuming a new turn on the same thread. Remove a submitted attachment before acknowledgement, leave the remove button active, or clear newer text and attachments on success.",
       "cost": "S",
       "removal_condition": "Remove if a common reducer guarantees the same identity and receipt invariants on both clients."
     },
     {
       "id": "tools.project_span",
       "owner": "kepik-core",
-      "contract": "A single exact span is compared against a full snapshot before editing. A confirmed pre-publication refusal records no execution. Uncertain publication stays unresolved.",
+      "contract": "A single exact span is compared against a full snapshot before editing. A confirmed pre-publication refusal records no execution. Uncertain publication stays unresolved. Windows writers serialize publication with legacy peers and release a newly created lock file on close or process exit. Never remove an existing name.",
       "paths": [
         "crates/kepik-core/src/tools/fs.rs",
-        "crates/kepik-core/src/tools/runtime.rs"
+        "crates/kepik-core/src/tools/runtime.rs",
+        "crates/kepik-core/src/tools/registry.rs"
       ],
       "tests": [
         "tools::runtime::tests::project_edit_replaces_one_exact_span_and_preserves_surrounding_bytes",
-        "tools::runtime::tests::read_offset_reaches_absolute_lines_in_single_and_prewarmed_calls"
+        "tools::runtime::tests::read_offset_reaches_absolute_lines_in_single_and_prewarmed_calls",
+        "tools::fs::tests::windows_publication_lock_leaves_no_new_files_and_preserves_existing_names",
+        "tools::fs::tests::windows_publication_lock_serializes_both_new_and_legacy_writers",
+        "tools::fs::tests::windows_publication_lock_stays_exclusive_for_an_older_peer",
+        "tools::fs::tests::windows_publication_lock_is_released_when_a_process_dies",
+        "tools::registry::tests::write_contract_distinguishes_creating_from_replacing_a_file"
       ],
-      "negative_control": "tools::runtime::tests::edit_conflicts_settle_without_a_recovery_prompt_or_partial_write",
+      "negative_control": "tools::runtime::tests::edit_conflicts_settle_without_a_recovery_prompt_or_partial_write Crash a writer, hold a legacy lock or replace the lock path. Verify that only transient entries disappear.",
       "cost": "M",
       "removal_condition": "Remove only when the replacement tool proves equivalent snapshot and publication semantics."
     },
     {
       "id": "runtime.read_only_default",
       "owner": "kepik-daemon",
-      "contract": "The default daemon exposes the read tool and no effect-capable tool; effects remain off unless explicitly staged.",
+      "contract": "Keep standalone read-only defaults free of effects. A paired project can advertise bounded read-only tools and the exact supported session capabilities. Derive action availability from the effective route.",
       "paths": [
         "crates/kepik-daemon/src/config.rs",
-        "crates/kepik-daemon/src/daemon.rs"
+        "crates/kepik-daemon/src/daemon.rs",
+        "crates/kepik-desktop/src/bridge.rs",
+        "crates/kepik-desktop/src/scope.rs"
       ],
       "tests": [
-        "config::tools_config_tests::default_tools_posture_is_read_only",
-        "daemon::tests::capabilities_report_read_only_tools_and_no_effect_families"
+        "config::effects_config_tests::tools_default_to_read_only",
+        "daemon::tests::capabilities_report_read_only_tools_and_no_effect_families",
+        "daemon::tests::paired_read_only_clarification_is_independent_of_plans_and_skills",
+        "bridge::lifecycle_tests::read_only_clarification_requires_an_exact_broker_descriptor",
+        "daemon::settings::tests::workspace_tools_follow_the_actual_default_and_selected_provider",
+        "scope::tests::workspace_tools_follow_the_daemon_across_drafts_attachments_and_switches"
       ],
-      "negative_control": "config::tools_config_tests::staged_effects_are_refused_when_tools_are_off",
+      "negative_control": "Alter the paired clarification descriptor, expose a tool in a folderless chat or advertise workspace tools on a text-only default.",
       "cost": "S",
       "removal_condition": "Remove only when an equivalent fail-closed capability policy is engine-owned, tested, and the read-only default is no longer a product safety boundary."
     },
@@ -1203,7 +1643,7 @@
     {
       "id": "context.receipt_recovery",
       "owner": "kepik-core",
-      "contract": "Track the active model budget on each assembled request. Under pressure keep typed outcomes distinct from quoted output, flag plans older than later tool activity, reuse only verified session cursors and search the same redacted bytes that read serves.",
+      "contract": "Track the active model budget on each assembled request. Under pressure keep typed outcomes distinct from quoted output, flag plans older than later tool activity, reuse only verified session cursors and search the same redacted bytes that read serves. Price whole exchanges including history that has already been compacted. Accept a pressure fold only if the resulting request is smaller. Prioritize failed checks, confirmed changes, subsequent reads, current constraints and source labels before repeated probes. Keep the verified archive locator visible even if a tool index is reduced to its minimum body. When folding with history reservation enabled, replace plain succeeded spilled tool results with a compact verified read pointer while preserving errors, warnings, partial coverage, changed files and truncated outputs.",
       "paths": [
         "crates/kepik-core/src/engine/context_pipeline.rs",
         "crates/kepik-core/src/memory/context_assembly.rs",
@@ -1217,9 +1657,18 @@
         "memory::context_assembly::tests::shrink_preserves_catalog_json_and_original_archive_cursor_across_floors",
         "memory::workstate_render::tests::native_plan_recency_tracks_dispatch_without_claiming_effects",
         "memory::pager::tests::scratch_pages_reopen_original_cursor_without_wrapping_a_read_in_another_spill",
-        "tools::runtime::tests::scratch_grep_checks_scope_digest_redaction_and_match_limit"
+        "tools::runtime::tests::scratch_grep_checks_scope_digest_redaction_and_match_limit",
+        "memory::context_assembly::tests::native_fold_prices_the_prefix_keeps_pairs_and_rejects_a_larger_view",
+        "memory::context_assembly::tests::native_episode_recovers_merged_diagnostics_without_overriding_stderr",
+        "memory::context_assembly::tests::native_episode_indexes_quoted_documents_after_ordinary_turns_and_noisy_reads",
+        "memory::context_assembly::tests::native_episode_keeps_the_correction_and_distinct_file_observations_after_noise",
+        "memory::context_assembly::tests::native_episode_file_only_receipts_ignore_retired_constraints_and_replays",
+        "memory::context_assembly::tests::native_episode_keeps_failed_exit_and_file_checks_independent",
+        "memory::context_assembly::tests::native_episode_indexes_the_middle_of_dialogue_even_without_file_tools",
+        "memory::context_assembly::tests::native_episode_path_survives_every_body_floor_and_index_eviction",
+        "memory::pager::tests::folding_keeps_one_verified_hop_to_an_old_success_and_preserves_warnings"
       ],
-      "negative_control": "Remove the digest comparison to expose same-size replacement or skip the executed check to treat a rejected tool call as a later dispatch.",
+      "negative_control": "Remove the digest comparison to expose same-size replacement or skip the executed check to treat a rejected tool call as a later dispatch. Split an exchange, re-expand a previously cleared body, insert a document between many plain chat messages or bury a failed check behind repeated reads. Remove a real episode locator under the minimum body allowance or claim one without an archive.",
       "cost": "M",
       "removal_condition": "Remove when a single journal projection provides the same bounded recovery, typed provenance and verified read cursors."
     },
@@ -1280,36 +1729,45 @@
     {
       "id": "context.assembly_cost",
       "owner": "kepik-core",
-      "contract": "Carry rich history through pressure in order, omit work for empty recall candidates and tokenize each context line once. Preserve token costs, origin labels, artifact boundaries, and the first changed prefix position.",
+      "contract": "Carry rich history through pressure in order, omit work for empty recall candidates and tokenize each context line once. Preserve token costs, origin labels, artifact boundaries, and the first changed prefix position. Borrow ordered dense spans and derive work state from borrowed journal fields when the snapshot satisfies the same ordering and visibility contract.",
       "paths": [
         "crates/kepik-core/src/memory/context_assembly.rs",
         "crates/kepik-core/src/memory/context_engine.rs",
         "crates/kepik-core/src/memory/ledger.rs",
-        "crates/kepik-core/src/memory/recall.rs"
+        "crates/kepik-core/src/memory/recall.rs",
+        "crates/kepik-core/src/engine/context_pipeline.rs",
+        "crates/kepik-core/src/memory/workstate_projection.rs"
       ],
       "tests": [
         "memory::context_assembly::tests::mission_excluded_from_pin_dedup_but_in_known_corpus",
         "memory::context_assembly::tests::economic_target_bounds_cumulative_growth_across_a_growing_history",
         "memory::context_engine::tier0_tests::prefix_count_stops_at_the_first_difference_even_if_the_tail_matches",
         "memory::ledger::tests::ledger_artifacts_match_python_oracle_fixture",
-        "memory::recall::tests::token_boundaries_and_precomputed_cost_survive_context_normalization"
+        "memory::recall::tests::token_boundaries_and_precomputed_cost_survive_context_normalization",
+        "memory::context_assembly::tests::episode_rows_borrow_dense_spans_and_preserve_filtered_import_order",
+        "engine::context_pipeline::tests::borrowed_workstate_matches_the_probe_for_every_snapshot_prefix"
       ],
-      "negative_control": "token_boundaries_and_precomputed_cost_survive_context_normalization rejects pricing duplicate tokens once and keying a document by supplied tokens instead of its body.",
+      "negative_control": "token_boundaries_and_precomputed_cost_survive_context_normalization rejects pricing duplicate tokens once and keying a document by supplied tokens instead of its body. Assume sparse rows are contiguous or include a future row before its prefix.",
       "cost": "S",
       "removal_condition": "Remove if a single upstream context projection handles pressure, recall and prefix accounting without copying or retokenizing the history."
     },
     {
       "id": "context.active_instruction",
       "owner": "kepik-core",
-      "contract": "Objective continuity across folds: the resolved instruction of the active turn (mission first, substantive corrections in order, bare continuations resolved to the substantive mission they continue, carried across consecutive continuation turns) is derived from the journal on every assembly. Preserve the original user role. Once answered, do not append it again if the actual user rows still carry the whole mission in order. Exclude visible user rows from ledger recall. Reserve space during degradation and restore the instruction if a fold removes it. Quote whole earlier messages from the same objective in order using at most 2048 spare bytes after the current request. Exclude bare relaunches. The deterministic digest reserves places for the latest user instructions in the projected episode prose; the structured-ledger goal is the latest resolved instruction. The work-state and the active-instruction seats are protected at any index; a ladder-dropped anchor is replaced in the rebuilt projection by a compact active instruction when none was seated, and the sent projection is re-measured (never silently re-seated). Keep tool output out of automatic system recall. At the provider boundary omit only an exact single-purpose anchor duplicated by a surviving user message.",
+      "contract": "Objective continuity across folds: the resolved instruction of the active turn (mission first, substantive corrections in order, bare continuations resolved to the substantive mission they continue, carried across consecutive continuation turns) is derived from the journal on every assembly. Preserve the original user role. Once answered, do not append it again if the actual user rows still carry the whole mission in order. Exclude visible user rows from ledger recall. Reserve space during degradation and restore the instruction if a fold removes it. Quote whole earlier messages from the same objective in order after the current request. Allow at most 2,048 spare bytes normally. After a physical fold, budget up to 8,192 bytes according to the instruction allowance. Mark gaps when a large paste would displace corrections. Keep the current user request before any repeated context. Exclude bare relaunches. The deterministic digest reserves places for the latest user instructions in the projected episode prose; the structured-ledger goal is the latest resolved instruction. The work-state and the active-instruction seats are protected at any index; a ladder-dropped anchor is replaced in the rebuilt projection by a compact active instruction when none was seated, and the sent projection is re-measured (never silently re-seated). Keep tool output out of automatic system recall. At the provider boundary omit only an exact single-purpose anchor duplicated by a surviving user message. Keep linked continuations tied to their original mission. Preserve short choices, attachment-only replies and the user role of recalled decisions. Reclaim duplicate space for earlier user quotes. Preserve actual repetitions, one-off edits, short corrections and the original order of the surviving text. Visibly distinguish sparse samples and gaps from contiguous recent quotes. Keep current input intact ahead of optional history. Pair an unambiguous exact reference in the current request with its next user update if both fit. Treat those quotes as context. Only elide repeated objectives when the actual request including line breaks and indentation is visible. Follow explicit continuation links back to a matching user submission. An image or file sent without text keeps the folded quotes of the earlier corrections and adds no instruction. Count the active photo and recheck the newest tool batch after each reduction. A child message does not replace the user instruction.",
       "paths": [
         "crates/kepik-core/src/memory/context_assembly.rs",
         "crates/kepik-core/src/memory/context_engine.rs",
         "crates/kepik-core/src/memory/pager.rs",
         "crates/kepik-core/src/engine/context_pipeline.rs",
-        "crates/kepik-core/src/provider/stateless.rs"
+        "crates/kepik-core/src/provider/stateless.rs",
+        "crates/kepik-core/src/memory/quoted_history.rs",
+        "crates/kepik-core/src/engine/tests_f6a3.rs",
+        "crates/kepik-core/src/engine/tests/continuity.rs"
       ],
       "tests": [
+        "memory::context_assembly::tests::small_window_preserves_the_short_result_once_the_larger_one_fits",
+        "memory::context_assembly::tests::steering_after_a_photo_keeps_room_for_it_and_the_latest_tool",
         "memory::context_assembly::tests::tool_output_is_never_recast_as_system_recall_after_a_fold",
         "engine::context_pipeline::tests::visible_objective_replaces_only_an_exact_single_purpose_anchor",
         "memory::context_assembly::tests::followup_context_keeps_prior_corrections_without_turning_them_into_new_orders",
@@ -1317,22 +1775,51 @@
         "memory::context_assembly::tests::active_instruction_supersedes_anchor_and_survives_folds",
         "memory::context_assembly::tests::vertical_fold_preserves_workstate_and_active_instruction_at_user_role",
         "memory::context_assembly::tests::digest_keeps_latest_instruction_behind_transport_flood",
-        "provider::stateless::tests::trailing_user_instruction_keeps_user_role_on_responses"
+        "provider::stateless::tests::trailing_user_instruction_keeps_user_role_on_responses",
+        "engine::context_pipeline::tests::native_recall_keeps_folded_user_decision_out_of_system_messages",
+        "engine::context_pipeline::tests::native_recall_precedes_stale_evidence_classification_and_preserves_cache_seats",
+        "engine::tests_f6a3::full_request_takes_priority_over_a_duplicate_under_pressure",
+        "engine::tests_f6a3::attachment_only_turn_does_not_repeat_an_answered_instruction",
+        "engine::tests_f6a3::an_expanded_user_row_does_not_repeat_after_an_answer",
+        "engine::tests_f6a3::a_short_choice_is_never_replaced_by_the_request_to_offer_options",
+        "engine::tests_f6a3::play_steer_preserves_the_mission_in_the_provider_request_after_pressure",
+        "memory::context_assembly::tests::play_steer_keeps_the_original_mission_through_linked_turns",
+        "memory::context_assembly::tests::large_reference_that_nearly_fits_does_not_hide_earlier_constraints",
+        "memory::context_assembly::tests::native_dialogue_fold_preserves_corrections_across_large_pastes",
+        "memory::context_assembly::tests::folded_user_context_reaches_the_first_request_and_each_tool_followup",
+        "memory::context_assembly::tests::large_visible_request_releases_its_duplicate_to_recover_hidden_user_changes",
+        "memory::quoted_history::tests::repeated_quotes_recover_constraints_without_losing_one_changed_character",
+        "memory::quoted_history::tests::bounded_older_quotes_keep_distinct_changes_and_the_contiguous_tail",
+        "memory::context_assembly::tests::large_visible_request_remains_whole_after_reading_another_document",
+        "engine::tests_f6a3::fresh_user_followup_is_not_echoed_together_with_old_requests",
+        "memory::quoted_history::tests::one_off_change_survives_pairs_of_familiar_review_requests",
+        "memory::quoted_history::tests::frequent_quoted_templates_do_not_crowd_out_older_corrections",
+        "memory::quoted_history::tests::terse_corrections_keep_their_order_across_a_thousand_other_questions",
+        "memory::quoted_history::tests::exact_topic_uses_whole_names_and_never_resurfaces_an_unfit_update",
+        "memory::quoted_history::tests::exact_topic_pairs_survive_a_crowded_sample_without_leaking_hidden_markup",
+        "memory::context_assembly::tests::folded_topic_uses_the_current_question_and_only_users_before_the_cut",
+        "engine::tests::continuity::normalized_objective_preserves_the_multiline_request_once_on_the_wire",
+        "engine::context_pipeline::tests::normalized_objective_requires_the_original_user_formatting",
+        "engine::tests::continuity::play_after_an_unanswered_request_keeps_one_verbatim_copy_across_links",
+        "memory::context_assembly::tests::linked_input_requires_every_turn_to_match_even_with_identical_words",
+        "memory::context_assembly::tests::input_without_text_keeps_folded_corrections_and_adds_no_instruction"
       ],
-      "negative_control": "Allow printed tool decisions into system recall or omit an anchor with constraints. memory::context_assembly::tests::vertical_fold_preserves_workstate_and_active_instruction_at_user_role (removing the seat, its origin protection, or the work-state origin protection fails the final-message, role, or integrity assertions). Disabling history matching or visible-ledger filtering fails answered_user_message_is_not_replayed_as_new_input_or_system_recall.",
+      "negative_control": "Allow printed tool decisions into system recall or omit an anchor with constraints. memory::context_assembly::tests::vertical_fold_preserves_workstate_and_active_instruction_at_user_role (removing the seat, its origin protection, or the work-state origin protection fails the final-message, role, or integrity assertions). Disabling history matching or visible-ledger filtering fails answered_user_message_is_not_replayed_as_new_input_or_system_recall. Admit a document that displaces earlier corrections or replay answered text over a new choice. Match a similar number or an ambiguous name, surface a correction outside the visible prefix, cross a broken Play link or flatten a code block. Require a text instruction before quoting and an image alone drops every earlier correction.",
       "cost": "M",
       "removal_condition": "Remove only if captured provider bodies across folds prove the latest user instruction survives in every route without the dedicated seat."
     },
     {
       "id": "completion.review",
       "owner": "kepik-core",
-      "contract": "Only fresh checks covering current changes can support completion. Read-only follow-ups do not inherit completion claims. Optional model review uses the active request and cannot treat an earlier test as verification after a later edit. Native MCP calls count as effects only when dispatched (never not_sent/rejected) and not qualified read-only; fresh evidence reserves the first and last mutations with their server/tool identity.",
+      "contract": "Only fresh checks covering current changes can support completion. Read-only follow-ups do not inherit completion claims. Optional model review uses the active request and cannot treat an earlier test as verification after a later edit. Native MCP calls count as effects only when dispatched (never not_sent/rejected) and not qualified read-only; fresh evidence reserves the first and last mutations with their server/tool identity. Carry bounded untrusted repair feedback once, only to the next request, with or without the context spine.",
       "paths": [
         "crates/kepik-core/src/engine.rs",
         "crates/kepik-core/src/quality/completion_gate.rs",
         "crates/kepik-core/src/quality/check_receipt.rs",
         "crates/kepik-core/src/engine/review.rs",
-        "crates/kepik-daemon/src/config.rs"
+        "crates/kepik-core/src/memory/pager.rs",
+        "crates/kepik-daemon/src/config.rs",
+        "crates/kepik-daemon/src/daemon/tests.rs"
       ],
       "tests": [
         "quality::completion_gate::tests::read_only_follow_up_inherits_neither_downgrade_nor_verification",
@@ -1343,9 +1830,11 @@
         "engine::review::tests::fresh_changes_reserve_first_and_last_mutations",
         "completion_honesty::uncertain_write_cannot_surface_as_an_unqualified_success",
         "engine::tests_m8a::fresh_review_sees_no_conversation_and_needs_work_from_fresh_wins",
-        "daemon::tests::completion_review_is_plumbed_and_off_by_default"
+        "daemon::tests::completion_review_is_plumbed_and_off_by_default",
+        "memory::pager::tests::completion_notes_stay_in_the_audit_log_across_turns",
+        "daemon::tests::completion_review_product_boundary_journals_review_row_for_unverified_claim"
       ],
-      "negative_control": "daemon::tests::completion_review_is_plumbed_and_off_by_default",
+      "negative_control": "Drop reviewer feedback, inject it twice on the next request, or replay a review note on an unrelated turn.",
       "cost": "M",
       "removal_condition": "Remove only when the deterministic completion contract supplies equivalent or stronger evidence, including an honest blocked and unverified outcome."
     },
@@ -1461,26 +1950,30 @@
     {
       "id": "engine.no_progress_detector",
       "owner": "kepik-core",
-      "contract": "The third request for an identical effect in a turn blocks that request and its remaining siblings before dispatch. The first blocked exec lets the model replan once within the existing turn budget, with a reference to the matching receipt when available. Further blocks or repeated mutations end the turn. A successful write or edit clears command counts while preserving the per-turn replan limit. Ordinary reads are exempt. When two complete, unredacted, zero-exit process outputs for the same command with no file checks are both visible, the earlier copy can refer to the later one. Both calls and durable receipts remain independent. After eight command batches without a verified file change, give bounded advice at doubling intervals. Never classify shell intent or replay a command based on this signal.",
+      "contract": "The third request for an identical effect in a turn blocks that request and its remaining siblings before dispatch. The first blocked exec lets the model replan once within the existing turn budget, with a reference to the matching receipt when available. Further blocks or repeated mutations end the turn. A successful write or edit clears command counts while preserving the per-turn replan limit. Ordinary reads are exempt. When two complete, unredacted, zero-exit process outputs for the same command with no file checks are both visible, the earlier copy can refer to the later one. Both calls and durable receipts remain independent. After eight command batches without a verified file change, give bounded advice at doubling intervals. Never classify shell intent or replay a command based on this signal. Offer sparse synthesis checkpoints during exploration. Distinguish an idle streak from a configured limit, including the cost of the final reply. Leave the last action available.",
       "paths": [
         "crates/kepik-core/src/memory/tool_observations.rs",
         "crates/kepik-core/src/memory/context_assembly.rs",
         "crates/kepik-core/src/engine/no_progress.rs",
         "crates/kepik-core/src/engine.rs",
-        "crates/kepik-core/src/tools/model.rs"
+        "crates/kepik-core/src/tools/model.rs",
+        "crates/kepik-core/src/memory/slate_legacy.rs",
+        "crates/kepik-core/src/engine/tests/continuity.rs"
       ],
       "tests": [
         "engine::no_progress::tests::one_exact_repeat_is_tolerated_and_the_second_trips",
         "engine::no_progress::tests::inspection_repeats_are_not_a_loop",
-        "engine::no_progress::tests::distinct_repeated_commands_share_one_replan",
+        "engine::no_progress::tests::distinct_repeated_commands_share_replan_budget_before_exhaustion",
         "memory::context_assembly::tests::repeated_exec_preserves_both_receipts_and_one_full_console_body",
         "memory::tool_observations::tests::repeated_exec_keeps_changed_failed_partial_and_hidden_results",
         "engine::tests::repeated_exec_replans_with_the_matching_receipt_and_skips_siblings",
         "engine::tests::repeated_exec_stops_on_recurrence_without_a_third_dispatch",
         "engine::tests_errors::repeating_an_effect_ends_the_turn_as_no_progress",
-        "engine::no_progress::tests::changing_commands_get_sparse_advice_without_replaying_or_disclosing_output"
+        "engine::no_progress::tests::changing_commands_get_sparse_advice_without_replaying_or_disclosing_output",
+        "engine::tests::continuity::exploration_checkpoint_reaches_the_provider_without_forcing_an_answer",
+        "memory::slate_legacy::tests::native_idle_and_final_action_have_distinct_guidance"
       ],
-      "negative_control": "engine::tests_errors::changing_arguments_is_progress_not_a_loop: distinct arguments must reach the step cap, not report a loop",
+      "negative_control": "engine::tests_errors::changing_arguments_is_progress_not_a_loop: distinct arguments must reach the step cap, not report a loop Remove the checkpoint, omit either remaining counter or report an idle streak as a nearly spent turn.",
       "cost": "S",
       "removal_condition": "Remove if a state-hash-based progress check subsumes fingerprint comparison with equal or better precision on measured runs."
     },
@@ -1830,6 +2323,367 @@
       "negative_control": "Remove the unattended branch: the unattended tests open a gate and the run blocks. Remove the per-turn budget: the fourth-question test accepts the question. Both mutations were run and restored.",
       "cost": "M",
       "removal_condition": "Retire only when a measured clarification policy on Kepik's own traffic shows the gate adds attention cost without improving task outcomes, or when a replacement enforces the same fail-closed unattended and budget rules."
+    },
+    {
+      "id": "context.model_limits",
+      "owner": "kepik-core + kepik-daemon",
+      "contract": "Choose the client and the separate shared, input and output limits from one verified account and endpoint snapshot. A retry reuses its prepared input. Keep the active cap while automatic switching is enabled. When a switch actually succeeds, keep only a planning estimate and reapply the user's output preference. Changing the automatic switching preference moves the catalog of the same active account to its new revision.",
+      "paths": [
+        "crates/kepik-core/src/provider.rs",
+        "crates/kepik-core/src/provider/discovery.rs",
+        "crates/kepik-core/src/engine.rs",
+        "crates/kepik-core/src/engine/context_pipeline.rs",
+        "crates/kepik-core/src/probe.rs",
+        "crates/kepik-daemon/src/catalog.rs",
+        "crates/kepik-daemon/src/daemon/settings.rs",
+        "crates/kepik-daemon/src/daemon/settings/profiles.rs",
+        "crates/kepik-core/src/engine/tests/continuations.rs"
+      ],
+      "tests": [
+        "engine::tests::request_output_cap_distinguishes_shared_and_independent_limits",
+        "engine::tests::request_caps_reach_native_adapters_without_crossing_protocols",
+        "engine::tests::request_caps_use_one_projection_for_anthropic_retries",
+        "provider::tests::model_limits_keep_shared_input_and_output_distinct",
+        "provider::discovery::tests::discovery_retries_transient_details_without_poisoning_the_endpoint_cache",
+        "probe_uses_the_stricter_published_input_bound_without_inventing_output",
+        "catalog::tests::catalog_limits_keep_the_input_alias_out_of_cached_context",
+        "catalog::tests::native_catalog_limits_replace_previous_metadata_for_only_the_exact_account",
+        "catalog::tests::native_catalog_limits_survive_a_failed_probe_and_a_pin_never_probes",
+        "daemon::settings::tests::route_limits_bind_output_to_exact_model_revision_and_account",
+        "daemon::settings::tests::turn_route_uses_one_account_snapshot_until_the_account_actually_changes",
+        "daemon::settings::tests::compatible_catalog_follows_live_endpoint_and_key_for_manual_and_discovered_models",
+        "engine::context_pipeline::scratch_writer_tests::context_budget_distinguishes_environment_model_and_fallback_per_assembly",
+        "engine::tests::continuations::account_switch_reprices_only_the_changed_account_and_keeps_the_request",
+        "daemon::settings::tests::auto_switch_request_keeps_limits_for_only_the_same_active_account"
+      ],
+      "negative_control": "Swap accounts between selection and dispatch, reserve generation space twice for an input-only model, or apply an output cap from one account after failover.",
+      "cost": "M",
+      "removal_condition": "Retire when every protocol can provide and enforce a stable account-specific request budget at the same dispatch boundary."
+    },
+    {
+      "id": "context.user_images",
+      "owner": "kepik-core + kepik-daemon + kepik-desktop + kepik-tui + Android",
+      "contract": "Estimate native user images separately from ordinary text and remeasure the prepared request after removing older media under pressure. Keep original attachments intact. Report omissions once per affected user input in the active turn and replay. Keep the notice on the original image submission when queued text arrives before dispatch. Restore the original attachments when space permits. Only report image indices when an image-only submission matches the exact suffix that survived. Use the same validated counts in live and replayed events.",
+      "paths": [
+        "crates/kepik-core/src/context_budget.rs",
+        "crates/kepik-core/src/engine.rs",
+        "crates/kepik-core/src/engine/context_pipeline.rs",
+        "crates/kepik-core/src/engine/engine_event.rs",
+        "crates/kepik-daemon/src/wire.rs",
+        "crates/kepik-desktop/src/conversation.rs",
+        "crates/kepik-desktop/src/conversation/render.rs",
+        "crates/kepik-tui/src/reducer.rs",
+        "crates/kepik-core/src/engine/folderless_context.rs",
+        "android/app/src/main/kotlin/dev/kepik/mobile/ui/session/SessionReducer.kt",
+        "android/app/src/main/kotlin/dev/kepik/mobile/ui/workspace/TranscriptRows.kt",
+        "android/app/src/main/res/values/strings.xml",
+        "android/app/src/main/res/values-fr/strings.xml",
+        "android/app/src/test/kotlin/dev/kepik/mobile/ui/session/ImageOmissionTest.kt",
+        "crates/kepik-types/src/lib.rs"
+      ],
+      "tests": [
+        "context_budget::tests::native_user_images_cost_image_tokens_only_in_message_media",
+        "engine::tests_f6a3::one_native_photo_survives_a_small_window_without_a_base64_text_charge",
+        "engine::tests_f6a3::historical_photo_pressure_keeps_the_current_user_photo",
+        "engine::tests_f6a3::too_many_images_report_only_the_affected_input_and_retain_the_last_one",
+        "engine::tests_f6a3::omitted_input_media_is_correlated_once_across_provider_retries",
+        "daemon::tests::omitted_input_media_matches_the_same_user_row_live_and_on_replay",
+        "conversation::tests::omitted_input_media_ignores_stale_unmatched_and_duplicate_requests",
+        "conversation::tests::interaction::omitted_input_media_stays_in_the_original_bubble_on_live_and_replay",
+        "reducer::tests::shared_image_omission_annotates_one_user_row_on_live_and_replay",
+        "reducer::tests::shared_image_omission_requires_the_current_image_and_first_attempt",
+        "engine::tests::folderless_image_pressure_keeps_the_correction_and_replays_originals_after_resize",
+        "engine::tests_f6a3::text_steering_before_dispatch_keeps_the_current_image_and_its_original_row",
+        "engine::tests_f6a3::omitted_input_media_survives_steering_before_the_first_request",
+        "reducer::tests::shared_image_omission_tracks_the_original_input_across_queued_steering",
+        "conversation::tests::omitted_input_media_follows_the_original_photo_through_queued_steering",
+        "dev.kepik.mobile.ui.session.ImageOmissionTest",
+        "tests::input_image_omission_requires_a_positive_bounded_prefix",
+        "engine::tests::folderless_play_reprices_the_original_photos_without_a_second_omission",
+        "engine::tests_f6a3::steered_photos_survive_tool_followups_and_linked_play_without_repeating_the_notice",
+        "context_budget::tests::image_positions_require_an_exact_suffix_of_an_image_only_submission",
+        "reducer::tests::shared_image_omission_describes_only_verified_first_dispatch_counts",
+        "conversation::tests::omitted_input_media_counts_require_a_matching_complete_list_on_first_dispatch",
+        "conversation::tests::interaction::omitted_input_media_distinguishes_two_of_four_from_an_uncounted_omission"
+      ],
+      "negative_control": "Count encoded bytes as a second text message, drop a newer image first or apply an old omission after retrying or switching chats. Remove the positive count check, change which images survive or apply a notice to a subsequent clarification.",
+      "cost": "M",
+      "removal_condition": "Retire when provider-native request accounting and durable per-input delivery results give the same visible guarantees without local estimates."
+    },
+    {
+      "id": "engine.subagent_resume",
+      "owner": "kepik-core + kepik-daemon + kepik-desktop + Android",
+      "contract": "Return launch IDs before child completion. Default to read-only. Never hold back the parent or a sibling, whatever their number, and refuse a check that overlapped a writing child as proof. Collect only selected reports through wait_agent, end a wait on a user message, and settle children before closing their parent turn. Deliver reports finished before a stop after Play and record children lost in a crash. Keep assignment and peer text outside system instructions. Only a validated optional method selects a versioned procedure. Honor /solo through steering and linked Play. Resume only matching stopped readers in the same workspace with the original method, assignment and read-only grant. Share an explicit turn request limit across descendants and retries, reserving one parent response. Count each child journal range once and mark missing usage as partial. Preserve the final answer and conclusion. Bind Desktop and Android inspectors to the active child and distinguish task outcomes from loading errors.",
+      "paths": [
+        "crates/kepik-core/src/engine/subagent_exec.rs",
+        "crates/kepik-core/src/engine/subagent_exec/background.rs",
+        "crates/kepik-core/src/engine/subagent_exec/restore.rs",
+        "crates/kepik-core/src/engine/tests_subagent_exec/background.rs",
+        "crates/kepik-core/src/engine.rs",
+        "crates/kepik-core/src/engine/subagents/mod.rs",
+        "crates/kepik-core/src/engine/subagent_messages.rs",
+        "crates/kepik-core/src/engine/budget.rs",
+        "crates/kepik-core/src/tools/registry.rs",
+        "crates/kepik-core/src/engine/tests_context_usage.rs",
+        "crates/kepik-core/src/engine/tests_m8a.rs",
+        "crates/kepik-core/src/engine/tests_subagent_exec.rs",
+        "crates/kepik-daemon/src/wire.rs",
+        "crates/kepik-daemon/src/daemon/tests.rs",
+        "crates/kepik-desktop/src/preferences/access.rs",
+        "crates/kepik-desktop/src/preferences/tests.rs",
+        "crates/kepik-desktop/src/agent_threads.rs",
+        "android/app/src/main/kotlin/dev/kepik/mobile/ui/workspace/SubagentThreadSheet.kt",
+        "android/app/src/test/kotlin/dev/kepik/mobile/ui/workspace/SubagentStatusTest.kt",
+        "android/app/src/test/kotlin/dev/kepik/mobile/ui/workspace/SessionControlsTest.kt"
+      ],
+      "tests": [
+        "engine::tests_subagent_exec::background::blocked_reader_allows_parent_and_successive_reader_then_selective_wait",
+        "engine::tests_subagent_exec::background::cancel_wait_settles_blocked_reader_and_does_not_dispatch_tail",
+        "engine::tests_subagent_exec::background::any_number_of_children_run_while_the_parent_keeps_working",
+        "engine::tests_subagent_exec::background::a_user_message_ends_the_wait_but_not_the_child",
+        "engine::tests_subagent_exec::background::the_final_answer_survives_a_budget_stop_with_a_running_child",
+        "engine::tests_subagent_exec::background::play_still_delivers_a_report_finished_before_the_stop",
+        "engine::tests_subagent_exec::background::children_lost_with_their_daemon_are_settled_once",
+        "engine::tests_subagent_exec::background::solo_keeps_a_finished_report_and_stops_the_rest",
+        "engine::tests_subagent_exec::background::a_check_beside_a_writing_child_is_not_trusted",
+        "engine::tests_subagent_exec::background::long_reports_are_collected_in_parts",
+        "conversation::tests::launch_receipt_does_not_finish_the_child",
+        "engine::subagent_exec::tests::reader_resume_requires_a_linked_skip_and_rejects_later_effects",
+        "engine::subagent_exec::tests::child_report_keeps_the_answer_and_conclusion_within_the_character_cap",
+        "engine::subagents::vnext_unit_tests::child_method_is_bounded_versioned_and_optional",
+        "engine::subagent_messages::subagent_mailboxes_enforce_group_membership_sender_budget_and_closure",
+        "engine::tests_subagent_exec::child_handoffs_keep_distinct_tasks_and_peer_slots_after_a_rejection",
+        "engine::tests_subagent_exec::solo_excludes_spawn_rejects_unsolicited_calls_and_resets_on_a_new_turn",
+        "engine::tests_subagent_exec::solo_steering_takes_effect_before_the_next_request",
+        "engine::tests_subagent_exec::solo_follows_only_linked_play_and_never_uses_attached_or_generated_text",
+        "engine::tests_subagent_exec::play_restores_the_original_method_and_assignment_per_reader",
+        "engine::tests_subagent_exec::play_rejects_mismatched_methods_and_unknown_versions",
+        "engine::tests_subagent_exec::play_rejects_stopped_readers_after_a_workspace_change",
+        "engine::tests_subagent_exec::play_rejects_malformed_or_conflicting_reader_modes",
+        "engine::tests_subagent_exec::play_pins_implicit_readers_to_ro_after_a_project_grant",
+        "engine::tests_subagent_exec::play_continues_stopped_readers_in_place_without_a_user_message",
+        "engine::tests_subagent_exec::child_report_uses_the_final_reply_instead_of_pre_tool_narration",
+        "engine::tests_subagent_exec::turn_request_budget_reserves_the_root_reply_and_preserves_receipts",
+        "engine::tests_subagent_exec::turn_request_budget_shares_extra_calls_between_concurrent_readers",
+        "engine::tests_subagent_exec::turn_request_budget_counts_a_grandchild_once_and_returns_unused_capacity",
+        "engine::tests_subagent_exec::turn_request_budget_play_counts_only_resumed_work_and_resets",
+        "engine::tests_subagent_exec::turn_request_budget_play_stop_leaves_the_reserved_request_unused",
+        "engine::tests_subagent_exec::turn_request_budget_stops_child_retries_and_keeps_interrupted_usage",
+        "engine::tests_subagent_exec::child_progress_is_journaled_and_projected_live",
+        "engine::tests_subagent_exec::child_usage_preserves_interrupted_samples_once_across_retry",
+        "engine::tests_m8a::turn_request_budget_guards_primary_retry_and_fresh_reviews",
+        "engine::tests_context_usage::observed_usage_totals_reject_conflicting_ranges_and_flag_legacy_children",
+        "daemon::tests::attach_session_usage_includes_review_and_child_work_before_the_replay_cursor",
+        "preferences::tests::subagent_inspection_switch_distinguishes_saved_choice_from_running_worker",
+        "agent_threads::tests::subagent_inspection_stop_targets_the_whole_reply_once_and_back_only_navigates",
+        "agent_threads::tests::subagent_inspection_loading_errors_do_not_change_the_task_outcome",
+        "agent_threads::tests::play_refreshes_an_open_child_from_its_cursor_even_with_a_late_final_page",
+        "agent_threads::tests::only_a_new_spawn_matching_the_whole_thread_identity_wakes_the_inspector",
+        "dev.kepik.mobile.ui.workspace.SessionControlsTest.openChildSheetReflectsTheParentsFinalStatus",
+        "dev.kepik.mobile.ui.workspace.SubagentStatusTest.onlyExplicitChildSuccessIsShownAsSuccess"
+      ],
+      "negative_control": "Hold the first child response until the parent has called MCP and collected the second report. Joining at launch, a limit on running children or a join before a parent edit must deadlock the fixture and fail its deadline. Accept a changed workspace, later effect, conflicting mode or unknown method version. Allow a spawn after /solo or let an attachment disable delegation. Give siblings independent limits, reset the counter after Play or charge a replayed range twice. Promote pre-tool text, a stale terminal page or a loading error to a final outcome.",
+      "cost": "M",
+      "removal_condition": "Retire when a replacement preserves the user veto, bounded delegation, verified reader identity and permissions, single-count usage and truthful terminal states across live updates and replay."
+    },
+    {
+      "id": "quality.prompt_layer",
+      "owner": "kepik-core",
+      "contract": "Keep task-specific file and tool guidance separate from routine conversation. Respect the requested language, format and number of drafts. The folderless route names actual project controls. Preserve built-in guidance for checking calculations without overriding a requested method. Tests cover prompt contents and wire descriptions. They cannot guarantee model adherence.",
+      "paths": [
+        "crates/kepik-core/src/quality/prompt.rs",
+        "crates/kepik-core/src/quality/prompt/style.md",
+        "crates/kepik-core/src/quality/prompt/effects.md",
+        "crates/kepik-core/src/quality/prompt/effects_folderless.md",
+        "crates/kepik-core/src/skills.rs",
+        "crates/kepik-core/src/skills/builtin/math-science.md",
+        "crates/kepik-core/src/skills/builtin/research-synthesis.md",
+        "crates/kepik-core/src/tools/registry.rs"
+      ],
+      "tests": [
+        "engine::tests::session_tools::conversation_guidance_for_personal_work_keeps_session_tools_independent_of_files",
+        "quality::prompt::tests::conversation_guidance_respects_requested_output_and_separates_file_work",
+        "skills::tests::builtins_respect_the_requested_method_and_relevance_of_source_details"
+      ],
+      "negative_control": "Require repository inspection for a personal reply, force an unavailable command for arithmetic, give obsolete menu directions or bypass the static prompt budgets.",
+      "cost": "S",
+      "removal_condition": "Retire a rule when paired dialogue and tool evaluations show no material benefit or an equivalent higher-level control makes it redundant."
+    },
+    {
+      "id": "context.folderless",
+      "owner": "kepik-core",
+      "contract": "Budget dialogue without a project on each new request. Preserve the original journal, a whole working exchange, tool pairing, linked continuations and corrections. Only quote a named user paste if its heading is unambiguous in the same objective and the entire text fits. Make the prepared messages stable across transport retries. Place a recovered paste between the earlier request and its subsequent corrections. Prefer a document named in the question over most optional quotes, while keeping room for the corrections that followed it.",
+      "paths": [
+        "crates/kepik-core/src/engine.rs",
+        "crates/kepik-core/src/engine/folderless_context.rs",
+        "crates/kepik-core/src/engine/context_pipeline.rs",
+        "crates/kepik-core/src/context_budget.rs",
+        "crates/kepik-core/src/memory/quoted_history.rs",
+        "crates/kepik-core/src/engine/tests.rs"
+      ],
+      "tests": [
+        "engine::tests::folderless_switch_bounds_the_wire_retries_and_can_recover_the_original_dialogue",
+        "engine::folderless_context::tests::folderless_play_keeps_linked_steering_a_whole_tool_batch_and_current_media",
+        "engine::folderless_context::tests::folderless_doc_reference_never_guesses_an_ambiguous_revision_or_expands_files",
+        "engine::folderless_context::tests::folderless_named_paste_is_complete_scoped_and_repriced",
+        "engine::tests::folderless_image_pressure_keeps_the_correction_and_replays_originals_after_resize",
+        "engine::folderless_context::tests::folderless_question_about_the_opening_recovers_its_next_user_reply_once",
+        "engine::folderless_context::tests::folderless_recovered_first_document_precedes_the_next_user_correction"
+      ],
+      "negative_control": "Reuse the entire transcript on a smaller model, reinsert an ambiguous file, drop the latest correction, replay a draft or permanently replace an image in a small request. Move the earliest pasted message below its correction or lose the next message after quoting an opening topic. Reserve the full quote allowance and a named document that nearly fits is left out.",
+      "cost": "M",
+      "removal_condition": "Retire when every request path can present the same bounded dialogue without granting any project, tool or scratch capability."
+    },
+    {
+      "id": "daemon.turn_admission",
+      "owner": "kepik-core + kepik-daemon",
+      "contract": "Recover and validate a direct turn from the same current journal used to choose the next action. Recheck scope, model, restore state and quota. Preserve the final valid prefix when a flat journal has a torn line.",
+      "paths": [
+        "crates/kepik-daemon/src/actor.rs",
+        "crates/kepik-daemon/src/daemon.rs",
+        "crates/kepik-daemon/src/daemon/tests.rs",
+        "crates/kepik-core/src/engine.rs",
+        "crates/kepik-core/src/storage/journal.rs"
+      ],
+      "tests": [
+        "storage::journal::tests::flat_reload_tracks_exact_prefix_through_unterminated_and_invalid_rows",
+        "engine::projection_tests::play_borrows_both_journals_and_keeps_the_owned_projection_and_guards",
+        "daemon::tests::direct_admission_binds_play_and_usage_limit_to_the_latest_terminal",
+        "daemon::tests::direct_admission_checks_model_before_recovery_and_never_ignores_scope_or_restore"
+      ],
+      "cost": "S",
+      "removal_condition": "Retire when all engines atomically expose the same verified admission snapshot for new input, Play and queued promotion.",
+      "negative_control": "Reuse an earlier terminal event, skip a pending restore, admit a changed route or count an invalid journal row."
+    },
+    {
+      "id": "context.model_handoff",
+      "owner": "kepik-core + kepik-daemon + kepik-desktop",
+      "contract": "Under context pressure, let the active model choose which original exchanges stay visible. It ranks up to 12 journal records, or writes up to eight notes that each quote text it was shown, and must recheck a draft before accepting it. The journal is never changed. A card is reused only while the digest of its source prefix still matches, including after a restart, fork or undo. The first review needs two completed turns or one long source, later ones six more completed turns with new material. A review sends no tools, runs at most three requests within 45 seconds, keeps one request for the answer, stops at once on Stop, drops its choice when a new message is waiting between requests, and is charged to the turn. A failed, late, deferred or oversized review leaves the local view in place. Subagents and turns with a token cap never start one. Desktop enables it unless the user turns it off. The standalone daemon and the terminal need KEPIK_MODEL_COMPACTION=1. Keep the active query across tool-loop folds, Play continuations, mid-turn steering and legacy pre-turn_start user rows. Long replies newer than the reused card take turns with its ranking, up to half of the remaining room stays reserved for ranked user messages, and a user message the request already quotes whole is not repeated. Look up each message on its own so a correction, a paste or a list number cannot hide the topic. A bare typed continuation keeps the previous request of the same objective. Never take it from another turn otherwise. Locate the open turn by its ID, never by an event number. Number a new event after the last one, even in a journal with gaps. Preserve a failed open-turn review attempt across recovery so reopening an open turn never repeats it while a new or linked turn may review again. Separate source excerpts from closing qualifications. Allow placement at a generated omission notice and preserve steering when sharing the quote budget. Reclaim only the unspent replay allowance after projection. Re-evaluate the space shared by prior quotes after a tool call evicts the user message. Use up to 8 KiB of otherwise free input for several long findings, with a 4 KiB ceiling on simpler history.",
+      "paths": [
+        "crates/kepik-core/src/engine/compaction/mod.rs",
+        "crates/kepik-core/src/engine/compaction/source.rs",
+        "crates/kepik-core/src/engine/compaction/invoke.rs",
+        "crates/kepik-core/src/engine/compaction/citations.rs",
+        "crates/kepik-core/src/engine.rs",
+        "crates/kepik-core/src/provider.rs",
+        "crates/kepik-core/src/engine/tests/compaction_loop.rs",
+        "crates/kepik-daemon/src/config.rs",
+        "crates/kepik-daemon/src/desktop_admin.rs",
+        "crates/kepik-desktop/src/bridge.rs",
+        "crates/kepik-desktop/src/preferences.rs",
+        "crates/kepik-core/src/engine/context_pipeline.rs",
+        "crates/kepik-core/src/engine/tests_reasoning.rs",
+        "crates/kepik-core/src/memory/context_assembly.rs"
+      ],
+      "tests": [
+        "engine::tests::compaction_loop::model_handoff_reaches_the_answer_and_a_restart_reuses_it_without_another_review",
+        "engine::tests::compaction_loop::project_handoff_survives_a_tool_loop_with_one_review",
+        "engine::tests::compaction_loop::failed_handoff_keeps_the_local_view_and_still_answers",
+        "engine::tests::compaction_loop::model_handoff_never_spends_the_request_reserved_for_the_answer",
+        "engine::tests::compaction_loop::model_handoff_off_sends_only_the_task_request",
+        "engine::compaction::tests::only_the_verified_prefix_replays_after_reopen_fork_or_undo",
+        "engine::compaction::tests::draft_needs_a_second_decision_and_a_real_quote_for_each_note",
+        "engine::compaction::tests::a_note_cannot_quote_a_redaction_that_replay_would_reject",
+        "engine::compaction::tests::repeated_pastes_with_short_exact_answers_do_not_trigger_paid_reviews",
+        "engine::compaction::invoke::tests::either_stop_drops_an_in_flight_stream_but_keeps_reported_usage",
+        "engine::compaction::invoke::tests::only_budget_capable_routes_receive_a_limit_and_none_receive_tools",
+        "provider::tests::only_a_verified_context_review_gets_the_small_chat_budget",
+        "preferences::tests::model_compaction_preferences_round_trip_and_relaunch_even_with_permission_changes",
+        "engine::compaction::tests::active_query_still_targets_history_after_the_fold_passes_its_user_row",
+        "engine::compaction::tests::active_query_survives_play_continuations_steering_and_legacy_turn_order",
+        "engine::tests::compaction_loop::resumed_open_turn_keeps_its_failed_review_but_a_new_turn_can_review",
+        "engine::tests::compaction_loop::sparse_event_numbers_keep_the_resumed_turn_and_its_spent_review",
+        "engine::tests::compaction_loop::sparse_event_numbers_keep_a_document_named_before_a_steering_note",
+        "engine::tests::compaction_loop::sparse_event_numbers_keep_the_tool_results_of_a_new_project_turn",
+        "storage::journal::tests::a_new_event_never_sorts_before_the_rows_of_a_sparse_journal",
+        "engine::compaction::tests::a_long_original_request_never_disables_the_lookup_for_a_short_correction",
+        "engine::compaction::tests::each_message_of_a_turn_is_looked_up_on_its_own",
+        "engine::compaction::tests::a_typed_continue_keeps_the_request_it_continues",
+        "engine::compaction::tests::replies_newer_than_a_review_share_the_room_with_its_ranking",
+        "engine::compaction::tests::a_ranked_user_message_is_repeated_only_when_the_request_does_not_quote_it",
+        "storage::journal::tests::a_chat_continued_in_a_project_keeps_the_request_its_corrections_refine",
+        "engine::compaction::tests::active_request_follows_play_but_never_borrows_another_turns_words",
+        "engine::tests_reasoning::handoff_reclaims_only_unspent_replay_inside_both_limits",
+        "engine::compaction::tests::findings_keep_an_exception_separate_from_the_main_result",
+        "memory::context_assembly::tests::handoff_uses_the_generated_banner_only_when_the_index_is_missing",
+        "memory::context_assembly::tests::sharing_the_quote_budget_releases_room_for_answers_without_losing_steering",
+        "engine::compaction::tests::spare_input_preserves_qualifications_across_multiple_long_findings"
+      ],
+      "negative_control": "Accept a quote or a record number the model was never shown, replay a card after its source changed, treat an unchecked draft as final, start a review with the last two requests of a turn, or review again after a restart. Disabling the option must send exactly one request. Reset handoff_attempted on open-turn recovery or stop active_query at a steering/Play boundary and the regression tests fail. Ignore replies newer than the card, drop the room reserved for ranked user messages, or treat a partial or assistant copy as a quote. Join two incomplete clauses, admit an untrusted omission notice, displace a correction, or spend input reserved for surviving batches or output. Retain the pre-fold placement decision or force a single fixed excerpt length despite spare input.",
+      "cost": "M",
+      "removal_condition": "Remove if paired real-model trials on long conversations show no gain in retained decisions over the local selection at equal request cost, or if every supported route offers an equivalent verified handoff."
+    },
+    {
+      "id": "storage.journal_identity",
+      "owner": "kepik-core",
+      "contract": "On Windows, distinguish journal replacements by volume and file index even when size and modification time match. Parse a changed native suffix only after validating identity and the old prefix. In staged native restore, reconcile local drive spellings, keep evidence keys portable, reject aliases and ambiguous checkpoint steps, and retain a writable handle until the restored attributes are synced. Recognize both local and canonical references in a read-only retention inventory. Keep active leases and read-only copies intact.",
+      "paths": [
+        "crates/kepik-core/src/storage/journal.rs",
+        "crates/kepik-core/src/storage/native_journal.rs",
+        "crates/kepik-core/src/storage/native_journal/restore_plan.rs",
+        "crates/kepik-core/src/storage/native_journal/restore_plan/restore.rs",
+        "crates/kepik-core/src/storage/native_journal/restore_plan/receipt_undo.rs",
+        "crates/kepik-core/src/tools/mod.rs",
+        "crates/kepik-core/src/tools/windows_exec.rs",
+        "crates/kepik-core/src/storage/native_journal/retention.rs"
+      ],
+      "tests": [
+        "storage::journal::tests::flat_refresh_detects_a_replacement_with_the_same_length_and_modification_time",
+        "storage::native_journal::tests::native_refresh_detects_a_replacement_with_the_same_length_and_modification_time",
+        "storage::native_journal::tests::native_refresh_parses_only_foreign_suffix_and_skips_unchanged_files",
+        "storage::native_journal::tests::native_refresh_detects_prefix_edit_even_when_file_grows_in_place",
+        "storage::native_journal::tests::native_refresh_retries_torn_suffix_and_append_clears_repair_warnings",
+        "storage::native_journal::restore_plan::tests::windows_restore_unifies_drive_forms_and_pins_portable_evidence",
+        "storage::native_journal::restore_plan::tests::windows_restore_accepts_an_old_drive_key_but_rejects_a_conflicting_alias",
+        "storage::native_journal::restore_plan::tests::windows_restore_refuses_ambiguous_drive_and_device_names",
+        "storage::native_journal::restore_plan::tests::windows_restore_refuses_hard_links_and_junctions_after_checkpoint",
+        "storage::native_journal::restore_plan::restore::tests::windows_restore_refuses_aliased_storage_and_duplicate_targets",
+        "storage::native_journal::restore_plan::restore::tests::restored_file_syncs_after_setting_the_readonly_attribute",
+        "storage::native_journal::restore_plan::restore::tests::exact_receipt_recovery_refuses_corrupt_inverse_blob_and_preserves_journal",
+        "storage::native_journal::retention::tests::retention_protects_local_and_canonical_references_without_matching_by_filename",
+        "storage::native_journal::retention::tests::retention_refuses_active_lease_pending_restore_and_open_turns_without_lock_creation",
+        "storage::native_journal::tests::root_conversion_syncs_readonly_copies_without_changing_the_source",
+        "storage::native_journal::tests::imported_windows_paths_match_only_safe_local_drive_spellings"
+      ],
+      "cost": "M",
+      "removal_condition": "Retire when all journal adapters expose verified identities, durable restoration and an equivalent checked checkpoint schedule through one shared storage implementation.",
+      "negative_control": "Ignore file identity, drop the verified prefix check, compare only one drive spelling, allow a hard link or duplicate target, use platform-specific evidence separators, or flush the restored file through a read-only handle. Ignore the lock contention code or drop either spelling of an artifact reference."
+    },
+    {
+      "id": "context.session_file_keys",
+      "owner": "kepik-core",
+      "contract": "Unify local Windows held files and receipt paths across snapshots and cache tails. Preserve foreign POSIX paths without binding them to a local drive. Replay the journal when a private cache uses different path rules.",
+      "paths": [
+        "crates/kepik-core/src/memory/workstate_projection.rs",
+        "crates/kepik-core/src/memory/project_reader.rs"
+      ],
+      "tests": [
+        "memory::workstate_projection::tests::held_relative_path_keys_by_canonical_session_cwd",
+        "memory::workstate_projection::tests::windows_held_snapshot_and_receipts_keep_one_key_across_creation_and_cache_tail",
+        "memory::workstate_projection::tests::current_cache_loader_refuses_previous_owners_and_rehydrates_from_journal",
+        "memory::project_reader::tests::namespace_resolver_matches_python_slug_and_is_read_only",
+        "memory::workstate_projection::tests::windows_replay_preserves_foreign_file_keys_and_distinct_drives"
+      ],
+      "cost": "L",
+      "removal_condition": "Retire once all adapters carry stable platform-independent file identities with explicit origin and cached prefixes enforce that identity.",
+      "negative_control": "Reuse a previous Windows cache, compare the raw directory with a canonical receipt, retain a raw snapshot key, or resolve an imported POSIX key on a Windows drive."
+    },
+    {
+      "id": "storage.capability_profile",
+      "owner": "kepik-core",
+      "contract": "Flush a sibling temporary profile before publishing it. On Windows request a write-through rename, surface genuine replacement errors, and leave the previous document untouched if the rename is refused.",
+      "paths": [
+        "crates/kepik-core/src/caps.rs",
+        "crates/kepik-core/src/engine/tests_notes.rs"
+      ],
+      "tests": [
+        "caps::tests::windows_profile_lock_preserves_existing_bytes_and_retry_replaces_once",
+        "caps::tests::unknown_keys_preserved_on_atomic_write",
+        "engine::tests_notes::measured_capability_stamp_records_measured_and_start_stays_silent"
+      ],
+      "cost": "L",
+      "removal_condition": "Retire when the capability store uses a shared atomic file publisher with equivalent Windows replacement and error guarantees.",
+      "negative_control": "Treat the Windows directory as a regular file, drop replacement support or ignore a failed rename."
     }
   ]
 }

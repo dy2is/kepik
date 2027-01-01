@@ -28,9 +28,9 @@ permissions:
   contents: read
 
 env:
-  # Reserve four original manual builds and the locally distributed Preview 25.
+  # Reserve four original manual builds and the locally distributed Previews 25 and 84.
   # GitHub keeps the same run number when a workflow is retried.
-  PREVIEW_BUILD_OFFSET: '5'
+  PREVIEW_BUILD_OFFSET: '6'
 
 concurrency:
   # A retry cannot replace a different push waiting for a runner.

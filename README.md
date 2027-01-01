@@ -25,7 +25,7 @@
 - **Bring any model or provider.** Built-in support for OpenAI, Anthropic, Google Gemini, and custom OpenAI-compatible gateways or local proxies, with automatic model discovery and context tracking.
 - **Clear permission modes.** Pick `Ask`, `Auto`, or `Full access` per conversation. Approve individual actions, allow similar commands for the session, or run isolated in a sandbox.
 - **MCP and skills without context bloat.** Connect external MCP servers in `~/.kepik/mcp.json` and add custom skills in `~/.kepik/skills/`. Tools and skills load on demand instead of filling up every prompt.
-- **Built to stay reliable.** Every session is saved locally as an append-only journal, edits are verified before applying, and sub-agents can run tasks in parallel without losing track of state.
+- **Built to stay reliable.** Every session is saved locally as an append-only journal, edits are verified before applying, and sub-agents can run tasks in parallel without losing track of state. They are on in the desktop app. In the terminal, set `KEPIK_SUBAGENTS=on` before you run `kepik`.
 
 ## Install
 

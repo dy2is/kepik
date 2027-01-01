@@ -30,6 +30,32 @@ kepik launch
   └─ spawns kepik-tui (WS client only -> ProjectionReducer -> M3E Render)
 ```
 
+### Conversation replies
+
+Clients can set `reply_parts: true` on `attach`, `state`, `history` and
+`subagent_thread`. Small replies and older clients keep one response.
+Above 4 MiB the daemon sends successive responses with the original IDs.
+Each result contains `_kepik_part` (UTF-8 byte offset from zero),
+`total_bytes` and `data` (up to 4 MiB of the serialized result).
+Join one result per socket, in order, and parse it once at the exact
+length. Discard incomplete replies on disconnect. The limit is 256 MiB.
+The daemon takes one snapshot and queues it before live events.
+
+During a turn, `provider_retry` announces waits of at least one second.
+It carries the turn ID, `class`, optional `status`, `attempt` and `delay_ms`.
+`attempt` counts the retries of the current request, not of the whole turn.
+The next request ends the wait. Terminal errors use `http_status` and
+a known `provider_code` when available. Neither field controls retries.
+
+## Direct Gemini route
+
+A Google API key uses `streamGenerateContent` with the same tools as the other routes ([gemini.rs](../crates/kepik-core/src/provider/gemini.rs)).
+
+- Every part of a reply with calls, signatures included, goes back unchanged for the rest of the turn, to the same account and model only. It lives in memory and is never journaled. The signature of a final reply is not kept.
+- In the running turn, a call without a signature, for example after a restart, carries Google's documented skip value. This applies only to the model IDs in the level table.
+- Reasoning levels come from Google's table by exact model ID. The person can set others for one model. An ID outside the table gets no `thinkingConfig` unless the person picks a level.
+- No output limit is sent unless the person sets one, because thinking counts against it. The input budget still leaves room for the output limit in Google's catalog.
+
 ## Project instructions
 
 The default engine embeds [project_instructions.md](../crates/kepik-core/src/engine/project_instructions.md) at compile time. Edit that file to adjust the wording, rebuild and replace the daemon, then restart it. For a native build run `cargo build --release --locked -p kepik-daemon`. Desktop starts its own daemon when it opens a project.
@@ -48,7 +74,7 @@ Run `cargo test --locked -p kepik-core --test completion_honesty` to check the i
 | `KEPIK_EXEC_NET` | `isolated` | Sandbox exec network ceiling: `isolated` or `full` (`allow` is refused — no enforcement backend). Settable in Desktop Settings → Project and tools. |
 | `KEPIK_EXEC_ROOT` | `project` | `machine` requires `KEPIK_EFFECTS=machine` and Windows MXC. Commands start in the project in either mode. This grant never changes networking. |
 | `KEPIK_TOOLS` | `read` | Tool availability (`read`, `off`). |
-| `KEPIK_SUBAGENTS` | `off` | Enables model-facing `spawn` tool and child turn execution. |
+| `KEPIK_SUBAGENTS` | `off` | Enables background `spawn` and `wait_agent` for model-driven child turns. |
 | `KEPIK_CONTEXT_SPINE` | `on` | Context & memory spine (enabled by default). |
 | `KEPIK_REVIEW` | `off` | Optional post-turn completion review. |
 | `KEPIK_DAEMON_BIND` / `KEPIK_DAEMON_ENDPOINT` | `127.0.0.1:8791` / `ws://127.0.0.1:8791` | Local daemon loopback bind and client WebSocket endpoint. |
@@ -56,6 +82,22 @@ Run `cargo test --locked -p kepik-core --test completion_honesty` to check the i
 | `KEPIK_TUI_PREFS` | `~/.config/kepik/tui.json` | TUI preferences file path. |
 
 See [Workspace and command access](decisions/006-workspace-access.md) for the launch checks, exclusions, evidence boundaries and platform limits.
+
+### Background child turns
+
+With subagents enabled, `spawn({"objective":"Inspect the client"})` returns a turn-local ID such as `sub_1`. Its successful receipt confirms launch only. Use separate calls for independent work. Adjacent readers can also exchange peer messages. The parent keeps every tool while they work: it can plan, edit, run commands, call MCP or request another model response. The main conversation can run any number of children at once. A child that delegates further may have four running. A leading `/solo` removes both tools for that turn.
+
+| Call | What the next model request receives |
+| --- | --- |
+| `wait_agent({"id":"sub_1"})` | One report, including any failure or cancellation |
+| `wait_agent({"ids":["sub_2","sub_1"]})` | Both reports in the requested order |
+| `wait_agent({})` | Every report the parent has not collected yet |
+| `wait_agent({"timeout_ms":5000})` | Ready reports and pending IDs after at most five seconds of waiting |
+
+The model can briefly describe its reason for waiting in the same response. A timeout or a new message from the user returns early and keeps the pending children alive. Completed reports remain selectable by ID. One call returns about 80,000 characters at most and lists the remaining finished IDs in `more`. If the parent tries to finish early, the engine collects unclaimed reports for synthesis subject to the turn budget. Provider attempts share the root request allowance across children, retries and later batches. The root keeps a final response slot.
+
+Omitted mode resolves to `ro` even with full file access. Explicit `rw` requires the existing approval-free project or machine file grant. Writers run beside their siblings and their parent. Every edit checks the text it replaces, so a conflicting change is refused instead of overwritten. A command that ran while a writing child was active is not recorded as a quality check, and the parent is told to run it again. A child's shell remains disabled. The engine owns child futures and journals progress and terminal usage separately from launch receipts. Stop settles the running children. Play can continue validated interrupted readers in their existing sessions and still delivers reports that finished before the stop. It never automatically repeats a writer. After a crash, recovery records the lost children as aborted.
+
 
 ## Build & Contract Files
 

@@ -2,6 +2,84 @@
 
 All notable changes to Kepik are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/).
 
+## Unreleased
+
+## [Windows Preview 0.6.0.85](https://github.com/dy2is/kepik/releases/tag/preview-0.6.0.85)
+
+Build 84 was only distributed locally. This release includes its changes.
+
+### Added
+
+- Start as many sub-agents as the task needs at the same time and keep talking to Kepik while they work. Kepik waits only when it asks for named sub-agents, and your message ends that wait without stopping them.
+- Use workspace tools, visible reasoning and documented reasoning levels with a direct Google Gemini API key. This route was checked against recorded replies, not yet against a live Google account.
+- Say why a reply is waiting. Kepik shows a lost connection, a busy service or too many requests, with the delay before the next attempt.
+- Expand a reasoning card in Desktop, the terminal or Android. Choose automatic folding, keep cards open or folded, or hide them. Kepik remembers the messages you opened or closed yourself.
+- In the terminal, use `/effort` to change the current conversation, F6 to inspect a model in Accounts and Alt+W to open or close the nearest reasoning card.
+- Choose a reasoning level on compatible connections that report support. Review model capabilities when adding a provider or edit them later. Return any field to Auto to use the service's information again.
+- Send audio clips, videos and PDFs on supported connections. The composer explains when only a file's name and size will reach the model.
+- Let the active model choose what a long conversation carries forward. It reads excerpts of the original messages, ranks the useful ones and can check a passage before deciding. Kepik copies the chosen passages from the journal, reuses them after a restart and falls back to its own selection if the review fails. Desktop turns this on by default. Change it under **Settings → Conversation → Long conversations**. Reviews can use up to three extra requests.
+- Start a message with `/solo` to make Kepik work alone on it. Sub-agents can now receive a working method suited to the task, such as tracing evidence or testing a competing explanation.
+- See the tokens used by the open conversation from its **…** menu, including context reviews and sub-agents.
+- Apply `KEPIK_MAX_TURN_REQUESTS` to a whole turn, sub-agents and retries included, and make sub-agents and context reviews leave one request for the main reply.
+
+### Changed
+
+- Make long replies easier to read in Desktop, Android and the terminal. Lines have a comfortable width and height, headings and lists stand apart, inline code sits on its line and French punctuation stays with its word.
+- Shorten Kepik's writing instructions and put the answer first, in short paragraphs and everyday words.
+- Keep the reasoning items a provider needs between tool calls in the same turn. Kepik checks the model and account before sending them back. A new turn starts without the previous turn's private reasoning.
+- Keep more of a long conversation visible when the next model has less room. Kepik folds older exchanges together, keeps tool calls with their results and checks the size of the rebuilt request. The current request takes priority over repeated context. Chats without a folder now use the same model limits and can restore a named pasted document that fits.
+- Preserve corrections across large pasted documents, tool calls and Play. Archived notes identify quoted documents, changed files, failed checks and later observations. Searching an archive can return multiple passages from the same long message, each with a reading position.
+- When you return to an earlier topic by name, include its next correction if both messages fit. Keep a restored document before the messages that corrected it. Keep links to archived results usable when a long tool result has to be shortened.
+- Reduce preparation time in long chats by reusing complete spans of events. When an older tool result has been stored under another name, find matching files in one directory scan per request and verify their contents before reuse.
+- Avoid repeatedly wrapping the entire conversation as the sidebar or an agent panel opens. Desktop can reuse the previous layout when returning to the same width. In narrow windows, the agent view and the main chat take turns on screen during the transition.
+- Load older Android messages in pages without downloading the rest of the chat again on updated daemons. Join replies and tool results split across pages while keeping new messages and the current draft.
+- Use the selected account's reported input, output and shared limits independently. Refresh a catalog without losing your search. The picker identifies stale and partial results, and clears cached choices after an access refusal. Enabling automatic account switching preserves the current account’s limits until a switch occurs.
+- Ask for direct answers in everyday conversations, respect the requested length and number of drafts, and use the chat for personal questions. The writing and mathematics guidance now distinguishes creative work from factual claims and respects requests to work without commands.
+
+### Fixed
+
+- Keep a running conversation in the sidebar until its reply ends.
+- Survive a lost connection of several seconds. Kepik tries again after 1, 2, 4, 8 and 8 seconds instead of giving up in under half a second. Stop still works during the wait.
+- Show service errors as a clear sentence and keep the technical details one click away. Keys never appear in these messages. A rejected Google key and a model your account cannot use each have their own explanation.
+- Reload the conversation on screen when opening another one fails just after a reconnection. Keep the name and address typed for a custom provider, and ask only for the key again. If the connection drops while you save it, Kepik refreshes the list and says that it may already be there.
+- Open very long conversations. Large histories now travel in parts of 4 MiB. Update the daemon and its clients together to use this.
+- Stop telling the model that it still holds a file after Kepik removed that file from the context.
+- Keep every word when you open a conversation while its reply is being written. Some could go missing or appear twice.
+- On Android, sending a message again after a lost connection no longer runs it twice.
+- Say why a reply stopped when Kepik cannot write the conversation to disk.
+- Keep a typed key, still masked, when saving it fails.
+- In the terminal, wrap at words, keep the full text of tables and show code inside numbered steps as code. Very long replies no longer slow down the display.
+- On Android, show code such as `Vec<u8>` unchanged, number lists correctly, name the conversation in notifications and notify you when Kepik needs an approval or an answer.
+- When the Windows sandbox cannot start, give the cause and do not suggest more access. Name the hard-linked file that blocks a command, and ignore files that disappear during the check.
+- Distinguish a successful file change from a failed retry in the model's work summary. A retry no longer makes the earlier change look like a second failure.
+- Keep short answers and corrections available during long tool runs. Mark separate passages clearly when an earlier finding and its exception cannot fit together.
+- Let the model know when it has spent several rounds exploring. When you set a limit, the reminder accounts for the final reply and leaves the last tool call available. Auto no longer describes repeated work as a nearly exhausted step budget.
+- Pass the completion reviewer's suggestions to the next attempt once. Keep old suggestions out of unrelated requests, including after a restart.
+- Recognize local Windows drives when checking temporary folders and reject protected paths even when their spelling or case changes.
+- Count attached images separately from text. When the request cannot carry all the images, drop older images first and mark the affected message in Desktop, Android and the terminal, even if a clarification arrives first. When the selection is certain, the notice tells you which images were left out. A larger context can recover the originals on Play.
+- Wrap sent attachments inside narrow messages so the next reply stays aligned. Keep each preview tied to the right file even when several share a name. On Android, preserve any text and attachments added while a previous send is waiting for confirmation.
+- Keep Stop available next to Send during a reply. Recover a failed follow-up into the right draft without sending twice. Retain the expanded editor, selection and attachments when returning to a chat. Keep the queue and editor usable in a small window. Warn before a folder switch would interrupt other chats. Delay changes that need a worker restart while another reply is running.
+- Remove interrupted text when a provider retries a reply. Keep completed passages on the right side of each tool result, including when a chat reconnects or the final answer is empty. Preserve repeated text when you reopen the terminal or Android app.
+- Keep the original line breaks and indentation when using Play. Avoid sending duplicate copies of a question after an interruption. Keep background activity checks from cancelling a slow Desktop search. Report failures to save a pinned conversation.
+- Keep the access choice with its draft and wait for the daemon to confirm it. If the text or files change in the meantime, require a new Send. Show the current chat’s confirmed mode in project settings. Offer Admin only where the current chat can use it. A saved preference still requires Windows consent for a new elevated process.
+- Report when the selected connection cannot use workspace tools, including an inherited default. Keep model information separate across accounts and endpoints. Entering a manual name no longer extends the lifetime of an older catalog.
+- Keep command errors visible across Play and reconnects. Distinguish cancellation, denied access, timeouts and lost supervision. Check the Windows command length in UTF-16 before requesting approval. Preserve PowerShell status checks after redirected output. An optional lookup no longer inherits an earlier program’s failure. Report when a short pipeline can hide an exit code.
+- Let Windows programs finish when they print warnings. A redirected warning inside a function, a loop, a condition, parentheses or another script file could stop the script and end the program halfway. A failed cmdlet, a missing command or an exception still stops it. Statements such as `[void]$list.Add(1)`, retry loops that test `$LASTEXITCODE`, checks in `else` branches and checks placed after `Pop-Location` no longer cut the script short. Listings cut short with `Select-Object -First`, even after a filter, no longer count as failures. Setting `$ErrorActionPreference = 'Stop'` at the top of a script no longer brings the problem back. Error excerpts show only your own command.
+- Keep the topic of the original question when you add a message during a reply or press Play, so earlier passages about it still come back. Typing “continue” or moving the chat into a project keeps it too. A message sent during a reply no longer resets the limit on repeated connection attempts.
+- Keep conclusions reached since the last context review visible in a long conversation. An older ranking no longer takes all the room, and a message of yours already quoted in the request is no longer repeated in their place.
+- Resume imported conversations whose event numbers have gaps without losing the current question or repeating a context review, and number new events after the old ones so the model still sees the results of its tools.
+- When the daemon refuses the saved default permissions, say so in Settings and under the composer. A chat with its own confirmed access keeps working. A connection lost during that change no longer leaves the default marked as confirmed, and reconnecting no longer leaves a working chat on **Checking access**.
+- When a long task nears its step limit, ask the model to write the requested file or answer first and check it afterwards.
+- Bring back a pasted document you mention by name even when little room is left, along with the corrections that followed it.
+- Keep earlier corrections when you send an image or a file without text in a long project conversation.
+- Keep the verified limits of the current model when automatic account switching is turned on or off. Reopening a custom provider during an outage keeps its saved accounts and models in the terminal.
+- Refuse `/etc/file`, `\folder` and `C:file` paths before approval on Windows. The file tools already blocked them, but the receipt said that the call had run and failed.
+- Honor network isolation for Windows machine commands. Full access with networking uses the host shell. An isolated command needs the Windows sandbox. Release temporary Windows file locks after concurrent writes and process exits.
+- Resume a stopped reader with its original project and read-only access. Refresh a reopened agent thread and return the final answer instead of progress text.
+- Detect Windows journal replacements even when the new file has the same size and timestamp. Fix Windows path handling and file synchronization in the internal checkpoint restoration code.
+- Reconnect file references across Windows session snapshots and preserve paths from Linux conversations during replay. Rebuild stale file indexes from the journal.
+- Save model capability profiles on Windows without reporting a spurious access error. If a reader blocks replacement, preserve the previous profile and report the failure.
+
 ## [Windows Preview 0.6.0.83](https://github.com/dy2is/kepik/releases/tag/preview-0.6.0.83)
 
 This release includes the changes from the unpublished build 82. Desktop also releases the preferences lock when a save finishes.

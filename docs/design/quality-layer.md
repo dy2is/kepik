@@ -5,12 +5,26 @@ the reference for the rest. It maps the verified anti-slop corpus and the
 user's decisions to the smallest correct change set and does not claim any
 effect size for Kepik.
 
+## Current prompt contract
+
+Version 12 follows the requested format, length and count. Personal plans and
+lists stay in the reply. File and command guidance applies when the task needs
+those tools. When someone wants to be heard, the reply skips unrequested advice
+and guesses about their motives. The `conversation_guidance` tests inspect
+the prompt and tool descriptions sent to a loopback provider. They do not measure
+how often a model follows those instructions.
+
+A folderless trial on 2026-12-30 compared the current honesty rules with three
+rewrites and a placebo (330 replies, DeepSeek V4.1 Flash only). No rewrite
+beat the current text, and the placebo scored as well, so the rules stay as
+they are. The trial does not show that the rules themselves change behaviour.
+
 ## Implementation status (2026-12-24)
 
 | Slice | State | Evidence |
 |---|---|---|
-| Composed, versioned prompt | **Merged** (PR #14, updated through v6) | `quality/prompt.rs`, `PROMPT_VERSION = 6`, <=900 estimated tokens across project/folderless/subagent (`mcp.md`, `mcp_folderless.md`, `clarification_folderless.md`); mutation proofs for anti-sycophancy, clarification and the spine-off fallback |
-| Anti-sycophancy procedure | **Merged** (PR #14) | reframe → evidence → verdict, hold-your-ground, no praise openers; asserted by `anti_sycophancy_is_a_procedure_not_a_prohibition` |
+| Composed, versioned prompt | **Merged** (PR #14, updated through v12) | `quality/prompt.rs`, `PROMPT_VERSION = 12`, <=1,100 estimated tokens across project/folderless/subagent (`mcp.md`, `mcp_folderless.md`, `clarification_folderless.md`); mutation proofs for anti-sycophancy, clarification and the spine-off fallback |
+| Honesty rules | **Merged** (PR #14, rewritten since) | truth over agreement, one re-check under pushback, change only on evidence; wording asserted by `anti_sycophancy_is_natural_and_free_of_robotic_audit_tags` |
 | Clarification gate | **Merged** (PR #17) | `QuestionBroker` + `ask` tool + real `ask_request` gate; unattended default, 3/turn budget, timeout, dropped-waiter resolution; mutation proofs |
 | Session titles / theme RPC | **Merged** (PRs #13, #15) | first user line as title, 72-char bound; read-only `theme` RPC for PC accent sync |
 | Prompt-version journaling | Open | the version and hashes exist; the journal row is a later slice |

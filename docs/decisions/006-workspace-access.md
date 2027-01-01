@@ -12,15 +12,17 @@ grant must never select a volume root as the project.
 
 * The standalone daemon starts with effects off. The launcher defaults to
   `project`. A paired Desktop read-only window uses an effects-off daemon
-  bound to the selected project. It offers read, list, glob and grep only.
-  No folder means no tools.
+  bound to the selected project. Its local file tools can read, list and
+  search. It can ask a question and, when enabled, track a plan and load
+  skills. A folderless conversation has no workspace tools.
 * `KEPIK_EFFECTS=machine` adds file operations by local absolute path.
   They still use the rooted file walkers, edit preconditions and receipts.
   Reject parent traversal, device paths, link escapes, protected user state
   and absolute requests under a territory lease. Windows uses local fixed
   drives. Linux excludes the standard process and device trees.
-* `KEPIK_EXEC_ROOT=machine` requires machine file access and Windows MXC.
-  Refuse this combination on other platforms. Mounting the host filesystem
+* `KEPIK_EXEC_ROOT=machine` requires machine file access and Windows.
+  The network grant determines the Windows execution backend as described
+  below. Other platforms keep project commands. Mounting the host filesystem
   over Bubblewrap's private mounts would expose daemon state.
 * `KEPIK_EXEC_NET=full` separately authorizes network access from commands.
   The default is isolated. Refuse `allow` until an allowlist is enforceable.
@@ -31,6 +33,30 @@ grant must never select a volume root as the project.
   folderless window always sets isolated networking and disables commands.
 
 ## Windows policy
+
+The original MXC-only rule predates direct Windows execution. The current
+contract uses the same decision for tool discovery, session capabilities,
+process planning and Desktop's check of the paired daemon.
+
+| File access | Command root | Network | Windows command backend |
+| --- | --- | --- | --- |
+| Project or machine | Project | Isolated or full | MXC with project files |
+| Machine | Machine | Isolated or unset | MXC with eligible local folders |
+| Machine | Machine | Full | Direct PowerShell with the daemon account's rights |
+
+Full access in Desktop selects the last row. Admin uses that same command
+scope in a separate elevated process for one conversation. Windows decides
+whether to grant elevation. The permission selector cannot create a token.
+A direct command can read private files and use host services permitted to
+the account. File-tool exclusions and output evidence checks still apply to
+their respective operations. They cannot restrict arbitrary host programs.
+
+An isolated machine command requires MXC. If the selected backend is
+unavailable, the file grant may still work. Never substitute the direct
+backend for a missing or failed sandbox. An isolated request cannot be
+fulfilled by a direct host plan.
+
+### MXC file policy
 
 The [MXC filesystem policy](https://learn.microsoft.com/en-us/windows/apps/develop/mxc/policy)
 keeps the project writable and its Git metadata read-only. For wider
@@ -54,8 +80,9 @@ and sensitive material outside the protected paths may be readable or
 writable. Use project mode for untrusted tasks. Shell output evidence
 collected through `cited_paths` follows the command grant. Relative paths
 stay in the project. Only machine commands can cite absolute files outside
-it, within writable local folders in the actual MXC plan. File access alone
-never grants command access. Omit citations for read-only commands.
+it. Each cited output must satisfy the local file grant and, under MXC,
+the writable paths of the actual plan. File access alone never grants
+command access. Omit citations for read-only commands.
 
 ## Reconnection and evidence
 

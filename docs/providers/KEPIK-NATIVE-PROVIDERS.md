@@ -8,7 +8,38 @@ optional; shared launch and verification paths must not depend on the pilot's
 gateway. The existing pilot fallback `gemini-4-neon` remains unchanged, not a
 default to assume on a new first-party route.
 
-## What exists at `4c7c208`
+## Current tool-loop behavior
+
+The explicit Chat Completions adapter can return the service's own reasoning
+fields with the corresponding tool exchange. Anthropic Messages preserves
+ordered signed and redacted blocks. Stateless Responses uses its own bound
+output items. Native Gemini preserves signed parts in order and returns
+parallel results together. Generic text-only Responses has no tool loop.
+A Google signature returned through a Chat gateway
+belongs to that gateway's original call. A model setting cannot add a wire
+format to an adapter.
+
+Chat, Gemini and Messages replay lives in memory for the active turn. Each batch
+requires its original route, account, model, ordered calls and paired results.
+An interrupted client can recover the public transcript without recreating
+private provider state. A new turn starts without these batches. The 16 MiB
+limit stops retention for that turn. Before compaction, Kepik reserves up
+to a quarter of the input allowance for replay. It checks the size again
+against the calls that actually reach the model. If the remaining batch
+cannot fit, the tool exchange takes priority and optional replay stops.
+A legacy project with no input estimate keeps a half-window cutoff on
+the actual replay batch.
+Only a specific provider rejection can trigger a compatibility retry.
+
+See [model settings](../SETTINGS.md#model-capabilities-and-reasoning) for
+supported inputs, effort fields and the meaning of Auto.
+
+Native Gemini rows and reasoning replies carry `reasoning_protocol: "gemini"`.
+The [Google catalog](https://aistudio.google.com/api-reference/models) can
+report a `thinking` flag. Only the [documented model IDs](https://aistudio.google.com/docs/thinking?generate-content=true)
+or a list supplied by the user establish the available levels.
+
+## Historical snapshot at `4c7c208`
 
 | Provider | Native streaming adapter in `kern-core` | What is still open |
 | --- | --- | --- |

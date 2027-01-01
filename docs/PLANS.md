@@ -38,11 +38,13 @@ decides access on the first request. For OpenCode Go, Kepik retrieves the
 public model catalog without the key. It sends its own user agent and a stable
 opaque session identifier to Go for inference.
 
-The [MiniMax Chat Completions API](https://platform.minimax.io/docs/api-reference/text-openai-api)
-recommends replaying private reasoning fields for multi-step tool calls. Kepik
-does not replay private Chat Completions reasoning. Models requiring that
-history may reject follow-up requests or lose continuity. Live inference, tool
-compatibility and quota deductions require testing with an eligible account.
+During a tool loop Kepik can return the provider's own reasoning fields with
+the assistant message that requested the tools. It keeps these items tied to
+the original model, account and turn. A new user turn starts without the
+preceding turn's reasoning. Some providers return only a summary or an
+opaque item. Kepik cannot recover content that a provider does not send.
+See [model settings](SETTINGS.md#model-capabilities-and-reasoning) for the
+difference between effort, display and request history.
 
 ## Credentials and older connections
 
