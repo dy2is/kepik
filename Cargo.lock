@@ -2142,7 +2142,7 @@ dependencies = [
 name = "kepik-daemon"
 version = "0.6.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "futures-util",
  "jsonwebtoken",
  "kepik-core",
