@@ -22,7 +22,15 @@
 /// tool rules, and conversational folderless task/planning modules.
 /// Version 9 puts conversational intent before workspace instructions and
 /// scopes file inspection to requests that depend on local content.
-pub const PROMPT_VERSION: u32 = 9;
+/// Version 10 separates writing and personal decisions from file work,
+/// respects requested output limits and scopes planning to available tools.
+/// Version 11 keeps everyday plans in chat, respects line breaks and avoids
+/// unsolicited advice or attributing motives when the user wants a listener.
+/// Version 12 restores the cooperation rules shortened out of version 11.
+/// Version 13 says how a reply should read: the answer first, short paragraphs,
+/// everyday words. It drops rules that other lines already state.
+/// Version 14 restores workspace ownership and the blocker report.
+pub const PROMPT_VERSION: u32 = 14;
 
 /// Which composition a call site needs. All variants share the same modules
 /// except for the one that names their access limits or question policy.
@@ -49,10 +57,10 @@ pub const PROJECT: &str = compose_prompt!(
     "prompt/trust.md",
     "prompt/task.md",
     "prompt/mcp.md",
-    "prompt/style.md",
     "prompt/anti_sycophancy.md",
     "prompt/clarification.md",
     "prompt/planning.md",
+    "prompt/style.md",
 );
 
 /// The folderless prompt: the shared modules with no-folder limits.
@@ -62,10 +70,10 @@ pub const FOLDERLESS: &str = compose_prompt!(
     "prompt/trust.md",
     "prompt/task_folderless.md",
     "prompt/mcp_folderless.md",
-    "prompt/style.md",
     "prompt/anti_sycophancy.md",
     "prompt/clarification_folderless.md",
     "prompt/planning_folderless.md",
+    "prompt/style.md",
 );
 
 /// The subagent prompt: the shared modules with a never-ask policy.
@@ -75,10 +83,10 @@ pub const SUBAGENT: &str = compose_prompt!(
     "prompt/trust.md",
     "prompt/task.md",
     "prompt/mcp.md",
-    "prompt/style.md",
     "prompt/anti_sycophancy.md",
     "prompt/clarification_subagent.md",
     "prompt/planning.md",
+    "prompt/style.md",
 );
 
 /// Return the composed prompt for `mode`.
@@ -101,10 +109,10 @@ mod tests {
         include_str!("prompt/trust.md"),
         include_str!("prompt/task.md"),
         include_str!("prompt/mcp.md"),
-        include_str!("prompt/style.md"),
         include_str!("prompt/anti_sycophancy.md"),
         include_str!("prompt/clarification.md"),
         include_str!("prompt/planning.md"),
+        include_str!("prompt/style.md"),
     ];
 
     const FOLDERLESS_MODULES: [&str; 9] = [
@@ -113,10 +121,10 @@ mod tests {
         include_str!("prompt/trust.md"),
         include_str!("prompt/task_folderless.md"),
         include_str!("prompt/mcp_folderless.md"),
-        include_str!("prompt/style.md"),
         include_str!("prompt/anti_sycophancy.md"),
         include_str!("prompt/clarification_folderless.md"),
         include_str!("prompt/planning_folderless.md"),
+        include_str!("prompt/style.md"),
     ];
 
     const SUBAGENT_MODULES: [&str; 9] = [
@@ -125,10 +133,10 @@ mod tests {
         include_str!("prompt/trust.md"),
         include_str!("prompt/task.md"),
         include_str!("prompt/mcp.md"),
-        include_str!("prompt/style.md"),
         include_str!("prompt/anti_sycophancy.md"),
         include_str!("prompt/clarification_subagent.md"),
         include_str!("prompt/planning.md"),
+        include_str!("prompt/style.md"),
     ];
 
     fn sha256_hex(text: &str) -> String {
@@ -160,18 +168,18 @@ mod tests {
     fn prompt_version_is_stable_and_rule_changes_bump_it() {
         // Changing a rule changes a digest. Bump PROMPT_VERSION and update
         // these three digests in the same commit; never edit a digest alone.
-        assert_eq!(PROMPT_VERSION, 9);
+        assert_eq!(PROMPT_VERSION, 14);
         assert_eq!(
             sha256_hex(PROJECT),
-            "36ff235bac8de50983eebefc041aafd5abc19e6876775e6038f5dd6a3f6a91f4"
+            "163e8d7744b87089be8c172bb40e2ca340c370555d982b9f5ddd068e8000aeb3"
         );
         assert_eq!(
             sha256_hex(FOLDERLESS),
-            "634861e74c3170f2504451f4af7e24a65a21044af04479fdd39f79eb92d25cbd"
+            "97bf09dce160886c2362e5a8231c5f3f831713a44dd8bc664ee351880b16f1c4"
         );
         assert_eq!(
             sha256_hex(SUBAGENT),
-            "8448e0baad42a88b00a2244700c66e687dfcf2021797b758d5a6929d1240dfa0"
+            "93adb97a673b6f93577ec907e7a2b1ffe5b041ce0bf2d8f4740cc107c08013ea"
         );
     }
 
@@ -197,6 +205,35 @@ mod tests {
         }
         assert!(PROJECT.contains("Only inspect files when the request depends on them"));
         assert!(PROJECT.contains("use tools before guessing"));
+    }
+
+    #[test]
+    fn conversation_guidance_respects_requested_output_and_separates_file_work() {
+        for prompt in [PROJECT, FOLDERLESS, SUBAGENT] {
+            assert!(prompt.contains("give only the requested text in the intended voice"));
+            assert!(prompt.contains("missing personal detail only with a clear lead"));
+            assert!(prompt.contains("Otherwise say you don't know"));
+            assert!(prompt.contains("Do not search files or run commands for clues"));
+            assert!(prompt.contains("Give one version unless asked"));
+            assert!(prompt.contains("Match the requested format, length and count exactly"));
+            assert!(prompt.contains("Stop when the request is satisfied"));
+            assert!(prompt.contains("Invent details only for creative work"));
+            assert!(prompt.contains("Never invent real commitments"));
+            assert!(!prompt.contains("Investigate the repo and external facts first"));
+        }
+        for prompt in [PROJECT, SUBAGENT] {
+            assert!(prompt.contains("For personal decisions"));
+            assert!(prompt.contains("For file work, inspect relevant files"));
+            assert!(prompt.contains("Run commands only for relevant checks or actions"));
+            assert!(prompt.contains("No commands means no `exec`, even for reads"));
+            assert!(prompt.contains("Respect each tool's path limits"));
+            assert!(!prompt.contains("Stay in the workspace root"));
+            assert!(prompt.contains("Only if needed, use advertised `mcp_search`"));
+            assert!(prompt.contains("direct HTTP fallback only when allowed"));
+            assert!(prompt.contains("Give a requested plan in the reply"));
+            assert!(prompt.contains("`update_plan` if advertised"));
+            assert!(prompt.contains("Work autonomously to verified completion"));
+        }
     }
 
     #[test]
@@ -245,6 +282,22 @@ mod tests {
         assert!(PROJECT.contains("Unattended run: never ask"));
         assert!(PROJECT.contains("record the assumption"));
         assert!(PROJECT.contains("Never invent an API, path, schema, or criterion."));
+    }
+
+    #[test]
+    fn everyday_plans_and_copy_ready_text_stay_in_chat() {
+        for prompt in [PROJECT, FOLDERLESS, SUBAGENT] {
+            assert!(prompt.contains("Keep personal plans and lists in chat without tools"));
+            assert!(prompt.contains("Use actual line breaks. Omit framing and extra notes."));
+            assert!(
+                prompt.contains("skip unsolicited advice and guesses about motives or feelings")
+            );
+            assert!(prompt.contains("use [placeholders] for missing fields"));
+            assert!(prompt.contains("Check units and totals"));
+        }
+        for prompt in [PROJECT, SUBAGENT] {
+            assert!(prompt.contains("Multi-step/mutating work with tools requires `update_plan`"));
+        }
     }
 
     #[test]
@@ -325,7 +378,9 @@ mod tests {
     #[test]
     fn folderless_prompt_is_conversational_and_never_claims_file_access() {
         assert!(FOLDERLESS.contains("no folder"));
-        assert!(FOLDERLESS.contains("folder icon"));
+        assert!(FOLDERLESS.contains("+ then Open a project (folder icon)"));
+        assert!(FOLDERLESS.contains("+ then Continue with tools"));
+        assert!(!FOLDERLESS.contains("Add folder"));
         assert!(FOLDERLESS.contains("Never claim to have opened, read, or changed a local file"));
         assert!(FOLDERLESS
             .contains("Call `load_skill` (if advertised) only when a listed skill genuinely fits"));

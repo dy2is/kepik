@@ -16,6 +16,8 @@ mod contract {
 }
 
 pub mod command;
+mod reply_parts;
+pub use reply_parts::{ReplyParts, MAX_REPLY_BYTES, REPLY_PART_BYTES};
 pub mod search;
 mod subagent_name;
 pub mod subagents;
@@ -25,6 +27,16 @@ pub mod subagents;
 /// by this prefix, so a new `quality_*` kind can never leak into the model
 /// context or a lifecycle comparison.
 pub const QUALITY_KIND_PREFIX: &str = "quality_";
+
+/// The same wait must read the same way live and after reconnecting.
+pub fn provider_retry_class(class: &str, status: Option<u16>) -> &'static str {
+    match (class, status) {
+        ("stall" | "timeout", _) | ("server", Some(504 | 524)) => "timeout",
+        ("transport", _) => "transport",
+        ("rate_limit", _) => "rate_limit",
+        _ => "server",
+    }
+}
 
 /// A fixed account destination. Error messages never supply navigation URLs.
 pub const CHATGPT_USAGE_URL: &str = "https://chatgpt.com/settings/usage";
@@ -848,6 +860,26 @@ where
     Ok(data)
 }
 
+/// The first `omitted` images of an image-only submission were left out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct InputImageOmission {
+    pub omitted: u64,
+    pub total: u64,
+}
+
+impl InputImageOmission {
+    pub fn new(omitted: u64, total: u64) -> Option<Self> {
+        (omitted > 0 && omitted <= total).then_some(Self { omitted, total })
+    }
+
+    pub fn parse(value: &Value) -> Option<Self> {
+        Self::new(
+            value.get("omitted")?.as_u64()?,
+            value.get("total")?.as_u64()?,
+        )
+    }
+}
+
 /// Provider-reported usage of one completed request. `input_tokens` is the
 /// full prompt count on inclusive routes (OpenAI and Gemini). On Anthropic
 /// it is the uncached count; the two disjoint cache counters are additive.
@@ -996,6 +1028,28 @@ fn take_u64(object: &mut Map<String, Value>, key: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_image_omission_requires_a_positive_bounded_prefix() {
+        use serde_json::json;
+        for (omitted, total) in [(1, 1), (2, 4)] {
+            let counts = InputImageOmission::new(omitted, total).unwrap();
+            let value = json!({"omitted":omitted, "total":total});
+            assert_eq!(json!(counts), value);
+            assert_eq!(InputImageOmission::parse(&value), Some(counts));
+        }
+        for invalid in [
+            Value::Null,
+            json!({"omitted":1}),
+            json!({"omitted":0,"total":4}),
+            json!({"omitted":5,"total":4}),
+            json!({"omitted":"2","total":4}),
+            json!({"omitted":2,"total":4.0}),
+            json!({"omitted":-1,"total":4}),
+        ] {
+            assert_eq!(InputImageOmission::parse(&invalid), None);
+        }
+    }
 
     #[test]
     fn provider_artifact_json_is_deterministic_and_unknown_fields_round_trip() {

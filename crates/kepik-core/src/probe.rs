@@ -373,7 +373,10 @@ async fn consume_once<T: ProbeTransport + ?Sized>(
     }
     // Catalog limits land WITHOUT any extra request: the caller-supplied
     // slice is the one cheap no-model-call source (design §6.2).
-    let entry = catalog_entry(catalog, model);
+    let limits = catalog_entry(catalog, model)
+        .map(ModelEntry::limits)
+        .unwrap_or_default();
+    let context_length = limits.window();
     ProbeOutcome::Measured(Box::new(CapabilityProfile {
         model: model.to_string(),
         ok: true,
@@ -385,10 +388,10 @@ async fn consume_once<T: ProbeTransport + ?Sized>(
         native_tools: Some(native_tools),
         py_repl: None,
         vision: None,
-        context_length: entry.and_then(|entry| entry.context_length),
-        max_output_tokens: entry.and_then(|entry| entry.max_output_tokens),
-        limits_source: entry
-            .filter(|entry| entry.context_length.is_some() || entry.max_output_tokens.is_some())
+        context_length,
+        max_output_tokens: limits.max_output_tokens,
+        limits_source: context_length
+            .or(limits.max_output_tokens)
             .map(|_| "provider catalog".to_string()),
         calibration: None,
         suspected_ts: None,
@@ -702,11 +705,13 @@ mod tests {
             ModelEntry {
                 id: "test-model".to_string(),
                 context_length: Some(128000),
+                max_input_tokens: None,
                 max_output_tokens: Some(16384),
             },
             ModelEntry {
                 id: "unrelated".to_string(),
                 context_length: Some(1),
+                max_input_tokens: None,
                 max_output_tokens: Some(2),
             },
         ];

@@ -109,8 +109,10 @@ async fn discovery_keeps_one_exact_origin_and_prefix_across_pages_and_chat() {
     .await;
     let client =
         ProviderClient::with_chat_base(&format!("{base}/gateway/v4/"), "fake-private").unwrap();
+    // These fixtures serve only list pages. Declare the detail endpoint
+    // unsupported so a closed listener cannot masquerade as a partial page.
     let list = client
-        .discover_chat_models(CatalogSource::Standard, &[])
+        .discover_chat_models_cached(CatalogSource::Standard, &[], true)
         .await
         .unwrap();
     assert_eq!(
@@ -128,6 +130,7 @@ async fn discovery_keeps_one_exact_origin_and_prefix_across_pages_and_chat() {
         ]
     );
     let requests = server.await.unwrap();
+    assert_eq!(requests.len(), 3);
     for r in &requests {
         assert!(r.starts_with("GET /gateway/v4/models"));
         assert!(r
@@ -146,7 +149,7 @@ async fn discovery_never_follows_upstream_links_or_echoes_keys_and_reports_parti
     }))]).await;
     let list = ProviderClient::with_chat_base(&base, "fake-private")
         .unwrap()
-        .discover_chat_models(CatalogSource::Standard, &[])
+        .discover_chat_models_cached(CatalogSource::Standard, &[], true)
         .await
         .unwrap();
     assert_eq!(list.models, vec![json!({"id":"ok"})]);
@@ -154,6 +157,11 @@ async fn discovery_never_follows_upstream_links_or_echoes_keys_and_reports_parti
     assert_eq!(server.await.unwrap().len(), 1);
     let origin = reqwest::Url::parse(&base).unwrap();
     assert!(next_page(&origin, &json!({"next":"https://unrelated.invalid"})).is_err());
+    // Same path, scheme, port and valid pagination query. Only the host differs.
+    let mut other = origin.clone();
+    other.set_host(Some("unrelated.invalid")).unwrap();
+    other.set_query(Some("cursor=x"));
+    assert!(next_page(&origin, &json!({"links":{"next":other.as_str()}})).is_err());
     let (base, srv) = self::server(vec![
         "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
     ]).await;
@@ -179,7 +187,7 @@ async fn discovery_reports_cycles_limits_and_malformed_pages_without_losing_vali
     .await;
     let list = ProviderClient::with_chat_base(&base, "")
         .unwrap()
-        .discover_chat_models(CatalogSource::Standard, &[])
+        .discover_chat_models_cached(CatalogSource::Standard, &[], true)
         .await
         .unwrap();
     assert!(list.partial);
@@ -191,12 +199,12 @@ async fn discovery_reports_cycles_limits_and_malformed_pages_without_losing_vali
     .await;
     let list = ProviderClient::with_chat_base(&base, "")
         .unwrap()
-        .discover_chat_models(CatalogSource::Standard, &[])
+        .discover_chat_models_cached(CatalogSource::Standard, &[], true)
         .await
         .unwrap();
     assert!(list.partial);
     assert_eq!(list.models.len(), MAX_MODELS);
-    server.await.unwrap();
+    assert_eq!(server.await.unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -480,13 +488,67 @@ fn discovery_broadens_limits_capabilities_modalities_types_and_labels_safely() {
 }
 
 #[tokio::test]
+async fn discovery_retries_transient_details_without_poisoning_the_endpoint_cache() {
+    let rows = ok(json!({"data":[{"id":"a"},{"id":"b"},{"id":"c"},{"id":"d"}]}));
+    let offline = "HTTP/1.1 503 Offline\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let (base, srv) = server(vec![
+        rows,
+        offline.into(),
+        offline.into(),
+        offline.into(),
+        ok(json!({"data":[{"id":"a"},{"id":"b"}]})),
+        ok(json!({"id":"a","context_length":4096})),
+        offline.into(),
+        ok(json!({"data":[{"id":"a"},{"id":"b"}]})),
+        ok(json!({"id":"b","context_length":8192})),
+        ok(json!({"data":[{"id":"a","detail_transient":true}]})),
+        "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+    ])
+    .await;
+    let client = ProviderClient::with_chat_base(&format!("{base}/v1"), "k").unwrap();
+    let mut list = DiscoveredModels::default();
+    for pass in 0..3 {
+        list = client
+            .discover_chat_models_cached(
+                CatalogSource::Standard,
+                &list.models,
+                list.detail_endpoint_unsupported,
+            )
+            .await
+            .unwrap();
+        assert_eq!(list.partial, pass < 2);
+        assert!(!list.detail_endpoint_unsupported);
+        if pass == 0 {
+            assert!(list.models[..3]
+                .iter()
+                .all(|m| m["detail_transient"] == true));
+            assert!(list.models[3]["detail_transient"].is_null());
+        } else {
+            assert_eq!(list.models[0]["context_length"], 4096);
+            assert_eq!(list.models[1]["detail_transient"] == true, pass == 1);
+        }
+    }
+    assert_eq!(list.models[1]["context_length"], 8192);
+    let denied = client
+        .discover_chat_models(CatalogSource::Standard, &[])
+        .await
+        .unwrap();
+    assert!(denied.models[0]["detail_transient"].is_null());
+    assert_eq!(srv.await.unwrap().len(), 11);
+}
+
+#[tokio::test]
 async fn discovery_standard_enrichment_short_circuits_on_404_without_partial_and_respects_cache_hint(
 ) {
     // 1) Server returns 404 on first GET /models/{id}: must stop after 1 detail request,
     //    leave `partial == false`, and report `detail_endpoint_unsupported == true`.
+    //    Bare rows are then looked up once on each native list route.
     let (base, srv) = server(vec![
         ok(json!({"data":[{"id":"m1"},{"id":"m2"},{"id":"m3"}]})),
-        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+        NOT_FOUND.into(),
+        NOT_FOUND.into(),
+        NOT_FOUND.into(),
+        NOT_FOUND.into(),
         ok(json!({"data":[{"id":"m1"},{"id":"m2"},{"id":"m3"}]})),
     ])
     .await;
@@ -511,10 +573,18 @@ async fn discovery_standard_enrichment_short_circuits_on_404_without_partial_and
     assert!(!second.partial);
     assert!(second.detail_endpoint_unsupported);
     let reqs = srv.await.unwrap();
-    assert_eq!(reqs.len(), 3);
-    assert!(reqs[0].starts_with("GET /v1/models "));
-    assert!(reqs[1].starts_with("GET /v1/models/m1 "));
-    assert!(reqs[2].starts_with("GET /v1/models "));
+    let paths = [
+        "/v1/models",
+        "/v1/models/m1",
+        "/model_group/info",
+        "/api/v1/models",
+        "/api/tags",
+        "/v1/models",
+    ];
+    assert_eq!(reqs.len(), paths.len());
+    for (request, path) in reqs.iter().zip(paths) {
+        assert!(request.starts_with(&format!("GET {path} ")), "{request}");
+    }
 
     // 3) Standard mode enriches automatically when supported, and capping at MAX_DETAILS
     //    never sets `partial = true`.
@@ -538,4 +608,139 @@ async fn discovery_standard_enrichment_short_circuits_on_404_without_partial_and
     assert_eq!(enriched.models[0]["context_length"], 65536);
     assert!(enriched.models[MAX_DETAILS]["context_length"].is_null());
     assert_eq!(srv.await.unwrap().len(), 1 + MAX_DETAILS);
+}
+
+const NOT_FOUND: &str = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+#[tokio::test]
+async fn bare_standard_lists_get_their_facts_from_the_servers_own_route_once() {
+    let bare = |id: &str| ok(json!({"data":[{"id":id,"object":"model","owned_by":"library"}]}));
+    // https://docs.litellm.ai/docs/completion/vision
+    let litellm = ok(json!({"data":[{"model_group":"m","providers":["openai"],
+        "max_input_tokens":922000,"max_output_tokens":128000,"mode":"chat",
+        "supports_vision":true,"supports_function_calling":true}]}));
+    // https://lmstudio.ai/docs/developer/rest/list
+    let lmstudio = ok(
+        json!({"models":[{"type":"llm","key":"m","max_context_length":262144,
+        "loaded_instances":[{"id":"m","config":{"context_length":8192}},
+                            {"id":"m:2","config":{"context_length":4096}}],
+        "capabilities":{"vision":true,"trained_for_tool_use":true,
+                        "reasoning":{"allowed_options":["low","high"],"default":"low"}}}]}),
+    );
+    // https://docs.ollama.com/api-reference/show-model-details
+    let tags = ok(json!({"models":[{"name":"m","model":"m","digest":"a".repeat(64)}]}));
+    let show = ok(json!({"capabilities":["completion","thinking","vision"],
+        "thinking":{"values":["low","medium","high"],"default":"medium"},
+        "model_info":{"general.architecture":"f","f.context_length":131072}}));
+    let missing = || NOT_FOUND.to_owned();
+    for (replies, window, levels) in [
+        (vec![litellm], json!(null), json!(null)),
+        (
+            vec![missing(), lmstudio],
+            json!(4096),
+            json!(["low", "high"]),
+        ),
+        (
+            vec![missing(), missing(), tags, show],
+            json!(131072),
+            json!(["low", "medium", "high"]),
+        ),
+    ] {
+        let count = replies.len();
+        let mut all = vec![bare("m"), missing()];
+        all.extend(replies);
+        all.push(bare("m"));
+        let (base, srv) = server(all).await;
+        let client = ProviderClient::with_chat_base(&format!("{base}/v1"), "k").unwrap();
+        let first = client
+            .discover_chat_models(CatalogSource::Standard, &[])
+            .await
+            .unwrap();
+        assert_eq!(first.models[0]["context_length"], window);
+        assert_eq!(first.models[0]["reasoning_levels"], levels);
+        assert_eq!(first.models[0]["vision"], true);
+        assert!(!first.partial);
+        // An automatic refresh reads the list alone and keeps the facts.
+        let second = client
+            .discover_chat_models_cached(CatalogSource::Standard, &first.models, true)
+            .await
+            .unwrap();
+        assert_eq!(second.models[0]["reasoning_levels"], levels);
+        assert_eq!(second.models[0]["vision"], true);
+        assert_eq!(srv.await.unwrap().len(), 3 + count);
+    }
+}
+
+#[tokio::test]
+async fn native_routes_are_asked_only_at_the_root_of_an_address_with_a_bare_list() {
+    for (prefix, row) in [
+        ("/gateway/v1", json!({"id":"m"})),
+        ("/v1", json!({"id":"m","max_model_len":4096})),
+    ] {
+        let facts = ok(json!({"data":[{"model_group":"m","supports_vision":true}]}));
+        let list = ok(json!({"data":[row]}));
+        let (base, srv) = server(vec![list, NOT_FOUND.into(), facts]).await;
+        let list = ProviderClient::with_chat_base(&format!("{base}{prefix}"), "k")
+            .unwrap()
+            .discover_chat_models(CatalogSource::Standard, &[])
+            .await
+            .unwrap();
+        assert!(list.models[0]["vision"].is_null());
+        srv.abort();
+    }
+}
+
+#[test]
+fn the_window_a_server_was_started_with_beats_the_trained_one() {
+    let d = |raw| describe("m", &raw, "", CatalogSource::Standard);
+    // https://github.com/ggml-org/llama.cpp/blob/master/tools/server/server-context.cpp
+    let llama = json!({"id":"m","meta":{"n_ctx":8192,"n_ctx_train":131072}});
+    assert_eq!(d(llama)["context_length"], 8192);
+    assert_eq!(
+        d(json!({"capabilities":["Vision","Tools"]}))["vision"],
+        true
+    );
+}
+
+#[test]
+fn discovery_reports_levels_files_and_newer_names() {
+    let row = |v| describe("m", &v, "", CatalogSource::Standard);
+    // The shape Experiential Labs returned on 2026-12-30.
+    let m = row(json!({"id":"m","supports_reasoning":true,
+        "supported_reasoning_efforts":["none","low","high","max"],
+        "supports_image_input":false,"supports_pdf_input":false,
+        "context_window_tokens":1000,"maximum_output_tokens":100}));
+    assert_eq!(m["reasoning_levels"], json!(["none", "low", "high", "max"]));
+    assert_eq!(m["reasoning_origin"], "reported");
+    assert_eq!(m["file"], false);
+    assert_eq!(m["context_length"], 1000);
+    assert_eq!(m["max_output_tokens"], 100);
+    let m =
+        row(json!({"supports_image_in":true,"supports_video_in":true,"supports_reasoning":true}));
+    assert_eq!((&m["vision"], &m["video"]), (&json!(true), &json!(true)));
+    assert_eq!(m["reasoning_origin"], "standard");
+    assert_eq!(
+        row(json!({"input_modalities":["text","pdf"]}))["file"],
+        true
+    );
+    assert_eq!(row(json!({"input_modalities":["text"]}))["file"], false);
+    assert!(row(json!({"id":"m"})).get("file").is_none());
+    assert_eq!(
+        row(json!({"supported_features":["reasoning"]}))["reasoning"],
+        true
+    );
+}
+
+#[test]
+fn listed_levels_replace_assumed_ones_as_a_whole() {
+    let row = |v| describe("m", &v, "", CatalogSource::Standard);
+    let assumed = row(json!({"supports_reasoning":true}));
+    let listed = row(json!({"reasoning":{"supported_efforts":["high"],"default_effort":"high"}}));
+    let mut merged = assumed.clone();
+    merge_missing(&mut merged, &listed);
+    assert_eq!(merged["reasoning_levels"], json!(["high"]));
+    assert_eq!(merged["reasoning_origin"], "reported");
+    let mut kept = listed.clone();
+    merge_missing(&mut kept, &assumed);
+    assert_eq!(kept, listed);
 }

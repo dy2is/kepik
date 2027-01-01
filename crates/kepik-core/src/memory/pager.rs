@@ -128,6 +128,10 @@ pub struct PagerMessage {
     /// carry role `user`). Skipped on the wire.
     #[serde(skip)]
     pub user_row: bool,
+    /// Journal boundary of an actual user or assistant message. Never
+    /// derive a cut from the text of synthetic seats or wire call IDs.
+    #[serde(skip)]
+    pub event_n: Option<u64>,
 }
 
 impl PagerMessage {
@@ -1519,6 +1523,7 @@ struct SpillPreview<'a> {
     slot: usize,
     body: &'a str,
     compact: String,
+    folded: bool,
 }
 
 /// A short pointer cannot replace file evidence or the directions for
@@ -1562,10 +1567,11 @@ fn restore_small_results(
         p.body.clone_into(text);
         false
     });
-    // Keep the richer previews unless a whole receipt actually fits.
+    // Keep the richer previews unless a whole receipt fits or the
+    // folded history needs room. A compact cue still opens the original.
     for p in previews.into_iter().rev() {
-        if needed == 0 {
-            break;
+        if needed == 0 && !p.folded {
+            continue;
         }
         let text = &mut messages[p.slot].text;
         needed = needed.saturating_sub(text.len() - p.compact.len());
@@ -1583,6 +1589,16 @@ pub fn materialize(
     scratch: &dyn ScratchWriter,
     tool_budget: Option<u64>,
     inputs: &MaterializeInputs<'_>,
+) -> Vec<PagerMessage> {
+    materialize_with_history(events, scratch, tool_budget, inputs, false)
+}
+
+pub(super) fn materialize_with_history(
+    events: &[Value],
+    scratch: &dyn ScratchWriter,
+    tool_budget: Option<u64>,
+    inputs: &MaterializeInputs<'_>,
+    reserve_history: bool,
 ) -> Vec<PagerMessage> {
     // ---- cutoff derivation (1042-1050), shared with the evidence seat ----
     let episodes: Vec<&Value> = events.iter().filter(|e| kind(e) == "episode").collect();
@@ -1714,13 +1730,21 @@ pub fn materialize(
         let mut block_lines: Vec<String> = Vec::new();
         if let Some(ep) = ranked.first() {
             let body = truncate_head_tail_chars(&episode_prose(text_of(ep)), EPISODE_INLINE_CAP);
-            block_lines.push(format!(
-                "[{}:{}] {} [source: {}]",
+            let source = py_display(ep.get("source"));
+            let span = format!(
+                "[{}:{}]",
                 py_display(ep.get("start")),
-                py_display(ep.get("end")),
-                body,
-                py_display(ep.get("source"))
-            ));
+                py_display(ep.get("end"))
+            );
+            // On a native fold, the last body floor may retain only the
+            // first 120 characters. Keep the direct link to the original
+            // rows ahead of the digest, even when the digest itself spills.
+            // Legacy transcripts have a byte-stable, path-last rendering.
+            if source.starts_with("kepik-scratch://episode-") {
+                block_lines.push(format!("[source: {source}] {span} {body}"));
+            } else {
+                block_lines.push(format!("{span} {body} [source: {source}]"));
+            }
         }
         msgs.push(PagerMessage::user(format!(
             "<historical-episodes index=\"(journal)\">\n{}\nepisode-index ({} episodes): {}\nThese are historical navigation notes from past slices, not new requests or active tasks; current tasks and next steps live in the active <work-state> block.</historical-episodes>",
@@ -1760,6 +1784,7 @@ pub fn materialize(
                         .unwrap_or_else(|| text_of(ev)),
                 );
                 m.user_row = true;
+                m.event_n = Some(n);
                 if let Some(media) = ev.get("media").filter(|v| py_truthy(v)) {
                     m.media = Some(media.clone());
                 }
@@ -1768,6 +1793,7 @@ pub fn materialize(
             "assistant" => {
                 let mut m = PagerMessage {
                     role: "assistant".into(),
+                    event_n: Some(n),
                     text: text_of(ev).to_owned(),
                     ..Default::default()
                 };
@@ -1953,19 +1979,26 @@ pub fn materialize(
                             ));
                             if let Some(cov) = ev.get("coverage").filter(|v| py_truthy(v)) {
                                 cleared.push_str(&format!("\n[{}]", py_display(Some(cov))));
-                            } else if !plan.newest_guard_applied
-                                && remaining_chars > STALE_MIN
-                                && plain_success(ev, text)
-                            {
+                            } else if plain_success(ev, text) {
+                                // Only this branch has both the native receipt and a verified
+                                // spill. Never infer a recovery handle from free-form text.
+                                let folded = reserve_history
+                                    && ev["executed"] == true
+                                    && (ev["exit_code"].is_null() || ev["exit_code"] == 0);
                                 let compact = format!(
                                     "[old tool result cleared: success. read(path='{path}')]"
                                 );
                                 if compact.len() < cleared.len() {
-                                    previews.push(SpillPreview {
-                                        slot: msgs.len(),
-                                        body: text,
-                                        compact,
-                                    });
+                                    if !plan.newest_guard_applied && remaining_chars > STALE_MIN {
+                                        previews.push(SpillPreview {
+                                            slot: msgs.len(),
+                                            body: text,
+                                            compact,
+                                            folded,
+                                        });
+                                    } else if folded {
+                                        cleared = compact;
+                                    }
                                 }
                             }
                             msgs.push(PagerMessage::tool(cid, cleared));
@@ -2004,7 +2037,13 @@ pub fn materialize(
                         })
                         .unwrap_or_default(),
                 };
-                if note_text.is_empty() {
+                // Completion feedback is delivered once by the turn loop. Its
+                // journal copy is for audit, including older untagged entries.
+                if note_text.is_empty()
+                    || ev.get("completion_review").and_then(Value::as_bool) == Some(true)
+                    || (ev.get("turn_id").and_then(Value::as_str).is_some()
+                        && note_text.starts_with("Completion review: "))
+                {
                     continue;
                 }
                 msgs.push(PagerMessage::user(format!(
@@ -2253,6 +2292,53 @@ mod tests {
             .is_none());
         events[1]["meta"]["capability_id"] = "project".into();
         assert!(scratch_page(&events[1], &Source).is_none());
+    }
+
+    #[test]
+    fn folding_keeps_one_verified_hop_to_an_old_success_and_preserves_warnings() {
+        let mut events = Vec::new();
+        for n in (1..=15).step_by(2) {
+            events.extend(native_exchange(
+                n,
+                "read",
+                &format!("old result {n}\n{}", "α".repeat(2200)),
+            ));
+            events.last_mut().unwrap()["executed"] = true.into();
+        }
+        events[3]["status"] = "failed".into();
+        events[5]["meta"] = serde_json::json!({"path_evidence":[{"changed":true}]});
+        events[7]["coverage"] = "partial".into();
+        events[9]["exit_code"] = 7.into();
+        events[11]["executed"] = false.into();
+        events[13]["meta"] = serde_json::json!({"output_truncated":true});
+        let scratch = MemoryScratch::new();
+        let inputs = MaterializeInputs::default();
+        let budget = Some(2500);
+        let full = tool_texts(&materialize(&events, &scratch, budget, &inputs));
+        let folded = tool_texts(&materialize_with_history(
+            &events, &scratch, budget, &inputs, true,
+        ));
+        assert_eq!(folded.len(), 8);
+        assert!(full[0].contains("Head:"));
+        assert!(!folded[0].contains("Head:") && folded[0].len() < full[0].len());
+        let target = folded[0]
+            .split_once("read(path='")
+            .unwrap()
+            .1
+            .split_once('\'')
+            .unwrap()
+            .0;
+        assert_eq!(scratch.files.borrow()[target], text_of(&events[1]));
+        assert_eq!(folded[1..], full[1..]);
+        assert_eq!(folded[7], text_of(&events[15]));
+        let blocked = tool_texts(&materialize_with_history(
+            &events,
+            &FailingScratch,
+            budget,
+            &inputs,
+            true,
+        ));
+        assert_eq!(blocked[0], text_of(&events[1]));
     }
 
     #[test]
@@ -3145,7 +3231,7 @@ mod tests {
             scratch: &shrink_scratch,
             available: base.saturating_sub(1),
             chars_per_token: 3.0,
-            image_token_estimate: 8192,
+            media_tokens: Default::default(),
             objective: &objective,
             pin_texts: &pin_texts,
             constraints: &constraints,
@@ -3171,6 +3257,26 @@ mod tests {
             }
         }
         assert!(shrink_paths > 0, "the shrink format resolves too");
+    }
+
+    #[test]
+    fn completion_notes_stay_in_the_audit_log_across_turns() {
+        let events = vec![
+            serde_json::json!({"n":0,"kind":"user","text":"old task"}),
+            serde_json::json!({"n":1,"kind":"note","turn_id":"a","text":"Completion review: old instruction"}),
+            serde_json::json!({"n":2,"kind":"note","turn_id":"a","text":"tagged instruction","completion_review":true}),
+            serde_json::json!({"n":3,"kind":"note","turn_id":"a","text":"ordinary status"}),
+            serde_json::json!({"n":4,"kind":"user","text":"Completion review: user text"}),
+        ];
+        let view = materialize(
+            &events,
+            &MemoryScratch::new(),
+            None,
+            &MaterializeInputs::default(),
+        );
+        assert!(!view.iter().any(|m| m.text.contains("instruction")));
+        assert!(view.iter().any(|m| m.text.contains("ordinary status")));
+        assert!(view.iter().any(|m| m.text.contains("user text")));
     }
 
     #[test]

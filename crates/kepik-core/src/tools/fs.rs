@@ -572,8 +572,7 @@ impl FsTool {
     ) -> io::Result<EditResult> {
         let resolved = resolve_windows_parent(&self.workspace_root, path)?;
         self.check_path(&resolved.parent_dir.join(&resolved.name))?;
-        let lock = windows_open_lock(&resolved)?;
-        lock.lock_exclusive()?;
+        let lock = windows_publication_lock(&self.workspace_root, &resolved)?;
 
         let (old, existed) = match open_windows_regular_read(&resolved) {
             Ok(mut file) => {
@@ -1725,39 +1724,123 @@ fn open_windows_regular_read(resolved: &WindowsResolvedParent) -> io::Result<fs:
 }
 
 #[cfg(windows)]
-fn windows_open_lock(resolved: &WindowsResolvedParent) -> io::Result<fs::File> {
-    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+fn windows_publication_lock(
+    workspace_root: &Path,
+    resolved: &WindowsResolvedParent,
+) -> io::Result<fs::File> {
+    use std::time::{Duration, Instant};
 
-    let lock_path = resolved
+    let start = Instant::now();
+    let file = windows_open_lock(workspace_root, resolved)?;
+    loop {
+        match FileExt::try_lock_exclusive(&file) {
+            Ok(()) => {
+                // Both opening a newly-created file and locking an existing
+                // sibling can involve waiting for a different process.
+                ensure_windows_parent_contained(workspace_root, &resolved.parent_dir)?;
+                super::machine::check_file(&file)?;
+                return Ok(file);
+            }
+            Err(err)
+                if err.raw_os_error() == fs2::lock_contended_error().raw_os_error()
+                    && start.elapsed() < Duration::from_secs(5) =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn windows_open_lock(
+    workspace_root: &Path,
+    resolved: &WindowsResolvedParent,
+) -> io::Result<fs::File> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::{
+        Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION},
+        Storage::FileSystem::{FILE_FLAG_DELETE_ON_CLOSE, FILE_SHARE_READ, FILE_SHARE_WRITE},
+    };
+
+    let path = resolved
         .parent_dir
         .join(format!(".{}.kepik.lock", resolved.name));
-    if let Ok(meta) = fs::symlink_metadata(&lock_path) {
-        if meta.file_type().is_symlink()
+    let flags = windows_containment::FILE_FLAG_OPEN_REPARSE_POINT;
+    let open = || {
+        let mut options = fs::OpenOptions::new();
+        // Pin this name until the handle closes. Other writers using the
+        // old, persistent sibling lock still coordinate via lock_exclusive.
+        options
+            .read(true)
+            .write(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+        options
+    };
+    let start = Instant::now();
+    let mut denied = 0;
+    loop {
+        // Only the creator may request OS cleanup, on that exact handle.
+        // Never unlink by name or infer ownership from an empty file.
+        let result = open()
+            .create_new(true)
+            .custom_flags(flags | FILE_FLAG_DELETE_ON_CLOSE)
+            .open(&path);
+        let result = match result {
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                // OPEN_EXISTING cannot recreate a persistent lock after the
+                // other writer closed and Windows removed its temporary one.
+                if let Ok(meta) = fs::symlink_metadata(&path) {
+                    if !meta.is_file()
+                        || meta.file_type().is_symlink()
+                        || windows_containment::is_reparse_point(meta.file_attributes())
+                    {
+                        return Err(io::Error::new(
+                            ErrorKind::PermissionDenied,
+                            "refusing to open non-regular Windows lock file",
+                        ));
+                    }
+                }
+                open().custom_flags(flags).open(&path)
+            }
+            result => result,
+        };
+        let file = match result {
+            Ok(file) => file,
+            Err(err) => {
+                // A delete-pending name can briefly return ACCESS_DENIED
+                // instead of SHARING_VIOLATION on NTFS. Bound that retry
+                // separately so an actual ACL denial still fails promptly.
+                let transient = match err.raw_os_error().map(|code| code as u32) {
+                    Some(ERROR_ACCESS_DENIED) => {
+                        denied += 1;
+                        denied <= 12
+                    }
+                    Some(ERROR_SHARING_VIOLATION) => true,
+                    _ => err.kind() == ErrorKind::NotFound,
+                };
+                if !transient || start.elapsed() >= Duration::from_secs(5) {
+                    return Err(err);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+                ensure_windows_parent_contained(workspace_root, &resolved.parent_dir)?;
+                continue;
+            }
+        };
+        let meta = file.metadata()?;
+        if !meta.is_file()
+            || meta.file_type().is_symlink()
             || windows_containment::is_reparse_point(meta.file_attributes())
+            || windows_containment::is_device_attribute(meta.file_attributes())
         {
             return Err(io::Error::new(
                 ErrorKind::PermissionDenied,
-                "refusing to open Windows symlink or reparse point lock file",
+                "refusing to use non-regular Windows lock file",
             ));
         }
+        return Ok(file);
     }
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .custom_flags(windows_containment::FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(&lock_path)?;
-    let open_meta = file.metadata()?;
-    if open_meta.file_type().is_symlink()
-        || windows_containment::is_reparse_point(open_meta.file_attributes())
-        || !open_meta.is_file()
-    {
-        return Err(io::Error::new(
-            ErrorKind::PermissionDenied,
-            "refusing to use non-regular Windows lock file",
-        ));
-    }
-    Ok(file)
 }
 
 #[cfg(windows)]
@@ -1994,6 +2077,184 @@ mod tests {
         assert!(result.contains("truncated: file larger than 8388608 bytes"));
         assert!(result.is_char_boundary(result.len()));
         assert!(!result.contains('\u{FFFD}'));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_publication_lock_leaves_no_new_files_and_preserves_existing_names() {
+        let root = tempdir().unwrap();
+        let tool = FsTool::new(root.path()).unwrap();
+        let sidecar = root.path().join(".guide.txt.kepik.lock");
+        tool.edit_file("guide.txt", "", "first").unwrap();
+        assert!(!sidecar.try_exists().unwrap(), "lock survived publication");
+        let err = tool.edit_file("guide.txt", "", "wrong").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        assert!(!sidecar.try_exists().unwrap(), "lock survived refusal");
+        tool.edit_file("guide.txt", "first", "second").unwrap();
+        assert!(!sidecar.try_exists().unwrap());
+
+        // Older versions and users may already have files at this name.
+        // Even a zero-byte file is not ours to unlink.
+        for bytes in ["", "not a Kepik file"] {
+            fs::write(&sidecar, bytes).unwrap();
+            tool.edit_file("guide.txt", "second", "second").unwrap();
+            assert_eq!(fs::read_to_string(&sidecar).unwrap(), bytes);
+        }
+        let other = root.path().join("another-name");
+        fs::hard_link(&sidecar, &other).unwrap();
+        let err = tool.edit_file("guide.txt", "second", "unsafe").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(fs::read_to_string(other).unwrap(), "not a Kepik file");
+        assert_eq!(
+            fs::read_to_string(root.path().join("guide.txt")).unwrap(),
+            "second"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_publication_lock_serializes_both_new_and_legacy_writers() {
+        use std::{sync::Barrier, thread};
+
+        let root = tempdir().unwrap();
+        let target = root.path().join("guide.txt");
+        let sidecar = root.path().join(".guide.txt.kepik.lock");
+        for legacy in [false, true] {
+            if legacy {
+                let old = fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .open(&sidecar)
+                    .unwrap();
+                old.lock_exclusive().unwrap();
+                let resolved =
+                    resolve_windows_parent(&root.path().canonicalize().unwrap(), "guide.txt")
+                        .unwrap();
+                let concurrent =
+                    windows_open_lock(&root.path().canonicalize().unwrap(), &resolved).unwrap();
+                let conflict = FileExt::try_lock_exclusive(&concurrent).unwrap_err();
+                assert_eq!(
+                    conflict.raw_os_error(),
+                    fs2::lock_contended_error().raw_os_error()
+                );
+                FileExt::unlock(&old).unwrap();
+                FileExt::try_lock_exclusive(&concurrent).unwrap();
+            }
+            for round in 0..4 {
+                fs::write(&target, "start").unwrap();
+                let barrier = Arc::new(Barrier::new(5));
+                let writers: Vec<_> = (0..5)
+                    .map(|id| {
+                        let ready = barrier.clone();
+                        let tool = FsTool::new(root.path()).unwrap();
+                        thread::spawn(move || {
+                            ready.wait();
+                            let content = format!("writer {id} round {round}");
+                            match tool.edit_file("guide.txt", "start", &content) {
+                                Ok(_) => Some(content),
+                                Err(err) if err.kind() == ErrorKind::AlreadyExists => None,
+                                Err(err) => {
+                                    panic!("write failed outside precondition check: {err}")
+                                }
+                            }
+                        })
+                    })
+                    .collect();
+                let winners: Vec<_> = writers
+                    .into_iter()
+                    .filter_map(|w| w.join().unwrap())
+                    .collect();
+                assert_eq!(winners.len(), 1);
+                assert_eq!(fs::read_to_string(&target).unwrap(), winners[0]);
+                assert_eq!(sidecar.try_exists().unwrap(), legacy);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_publication_lock_stays_exclusive_for_an_older_peer() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = tempdir().unwrap();
+        let cwd = root.path().canonicalize().unwrap();
+        let sidecar = cwd.join(".guide.txt.kepik.lock");
+        let resolved = resolve_windows_parent(&cwd, "guide.txt").unwrap();
+        let owner = windows_publication_lock(&cwd, &resolved).unwrap();
+        let old = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .custom_flags(windows_containment::FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&sidecar)
+            .unwrap();
+        let conflict = FileExt::try_lock_exclusive(&old).unwrap_err();
+        assert_eq!(
+            conflict.raw_os_error(),
+            fs2::lock_contended_error().raw_os_error()
+        );
+        drop(owner);
+        FileExt::try_lock_exclusive(&old).unwrap();
+        drop(old);
+        assert!(!sidecar.try_exists().unwrap());
+        fs::create_dir(&sidecar).unwrap();
+        assert!(windows_publication_lock(&cwd, &resolved).is_err());
+        assert!(sidecar.is_dir());
+        assert!(!cwd.join("guide.txt").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_publication_lock_is_released_when_a_process_dies() {
+        use std::os::windows::process::CommandExt;
+        const FIXTURE: &str = "KEPIK_TEST_LOCK_CHILD";
+        if let Some(dir) = std::env::var_os(FIXTURE) {
+            let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+            assert_eq!(cwd, PathBuf::from(dir));
+            let resolved = resolve_windows_parent(&cwd, "guide.txt").unwrap();
+            let lock = windows_publication_lock(&cwd, &resolved).unwrap();
+            fs::File::create_new(cwd.join("ready")).unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            drop(lock);
+            panic!("test parent did not terminate the fixture");
+        }
+        let root = tempdir().unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let mut child = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "tools::fs::tests::windows_publication_lock_is_released_when_a_process_dies",
+            ])
+            .env(FIXTURE, root.path().canonicalize().unwrap())
+            .current_dir(root.path())
+            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let started = std::time::Instant::now();
+        let ready = root.path().join("ready");
+        while !ready.exists() && started.elapsed() < std::time::Duration::from_secs(10) {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("fixture exited before securing lock: {status}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(
+            ready.exists(),
+            "lock child did not reach precondition check"
+        );
+        assert!(!root
+            .path()
+            .join(".guide.txt.kepik.lock")
+            .try_exists()
+            .unwrap());
+        FsTool::new(root.path())
+            .unwrap()
+            .edit_file("guide.txt", "", "saved")
+            .unwrap();
     }
 
     #[test]

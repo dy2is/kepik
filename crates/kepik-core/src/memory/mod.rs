@@ -27,6 +27,7 @@ pub mod pager;
 pub mod project_reader;
 pub mod project_writer;
 pub mod promotion;
+pub(crate) mod quoted_history;
 pub mod recall;
 pub mod slate_legacy;
 mod tool_observations;

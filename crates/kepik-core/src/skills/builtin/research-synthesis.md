@@ -10,7 +10,7 @@ description: Verify dates and primary sources, compare claims and explain uncert
 - Never rely on vague memory for fast-changing facts, APIs, prices, versions, or dates when tools can verify them.
 
 ## 2. Anchor Exact Dates, Versions & Scope
-- Record exact version numbers, commit hashes, publication/effective dates, and scope qualifiers for every technical or factual claim.
+- Include dates, versions and scope when they affect the answer. Use commit IDs only when tracing specific source changes.
 - Distinguish current behavior from deprecated, draft, or platform-specific behavior.
 
 ## 3. Cross-Check Contradictions

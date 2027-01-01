@@ -261,6 +261,96 @@ fn credits() -> Response {
 }
 
 #[tokio::test]
+async fn account_switch_reprices_only_the_changed_account_and_keeps_the_request() {
+    struct Switch {
+        sibling: bool,
+    }
+
+    impl AccountSelector for Switch {
+        fn resolve(&self, current: u32, _: &str, reason: Option<AccountLimit>) -> AccountChoice {
+            if current == 1 && (self.sibling || reason == Some(AccountLimit::CreditBalance)) {
+                AccountChoice::Use {
+                    number: 2,
+                    api_key: "synthetic-account-2".into(),
+                }
+            } else {
+                AccountChoice::Keep
+            }
+        }
+    }
+
+    let ok = || {
+        Response::sse([
+        frame(json!({"type":"message_start","message":{"usage":{"input_tokens":2,"output_tokens":0}}})),
+        frame(json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"done"}})),
+        frame(json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}})),
+        frame(json!({"type":"message_stop"})),
+    ].concat())
+    };
+    for sibling in [false, true] {
+        // A sibling may have already switched before the first dispatch.
+        // Otherwise the first transport retry must keep the original limit,
+        // and only the confirmed refusal can switch the account.
+        let (responses, accounts, expected) = if sibling {
+            (vec![ok(), ok()], vec![2, 2], vec![3100, 3100])
+        } else {
+            (
+                vec![Response::http_error(503, "busy"), credits(), ok(), ok()],
+                vec![1, 1, 2, 2],
+                vec![733, 733, 3100, 3100],
+            )
+        };
+        let provider = ScriptedProvider::expect_accounts(responses, accounts).await;
+        let protocol = ProviderProtocol::Anthropic;
+        let mut h = Harness::with_protocol(&provider, protocol);
+        enable_test_spine(&mut h);
+        std::fs::write(
+            h.home.path().join("settings.json"),
+            json!({"KEPIK_MAX_OUTPUT_TOKENS": 3100}).to_string(),
+        )
+        .unwrap();
+        h.engine.client =
+            ProviderClient::with_direct_protocol(&provider.url, "synthetic-account-1", protocol)
+                .unwrap()
+                .with_account_selector(1, Arc::new(Switch { sibling }));
+        h.engine = h
+            .engine
+            .with_settings_home(h.home.path())
+            .with_model_limits(ModelLimits {
+                context_length: Some(65536),
+                max_input_tokens: Some(32768),
+                max_output_tokens: Some(733),
+                ..Default::default()
+            });
+        h.run().await.0.unwrap();
+        h.run().await.0.unwrap();
+        let requests = provider.finish().await;
+        let rows = h.events();
+        let attempts: Vec<_> = rows
+            .iter()
+            .filter(|row| row.kind() == Some("provider_request"))
+            .collect();
+        assert_eq!(requests.len(), expected.len());
+        assert_eq!(attempts.len(), expected.len());
+        for ((request, row), cap) in requests.iter().zip(attempts).zip(expected) {
+            assert_eq!(request["max_tokens"], cap);
+            assert_eq!(row.get("max_output_tokens"), Some(&json!(cap)));
+        }
+        if !sibling {
+            assert_eq!(requests[0], requests[1]);
+            assert_eq!(requests[1]["messages"], requests[2]["messages"]);
+        }
+        assert_eq!(
+            h.engine.model_limits,
+            ModelLimits {
+                fallback_window: Some(32768),
+                ..Default::default()
+            }
+        );
+    }
+}
+
+#[tokio::test]
 async fn account_switch_continues_long_turn_once_without_replaying_tools() {
     let mut replies: Vec<_> = BATCHES
         .iter()
@@ -451,6 +541,39 @@ async fn account_switch_does_not_repeat_partial_or_ambiguous_responses() {
 }
 
 #[tokio::test]
+async fn reasoning_switch_discards_only_the_previous_accounts_batches() {
+    let reply = |label: &str| {
+        let call = tool(label, "read", json!({"label":label}));
+        Response::sse(
+            frame(json!({"choices":[{"delta":{"reasoning_content":label}}]}))
+                + &tool_stream(vec![call], "tool_calls", true),
+        )
+    };
+    let provider = ScriptedProvider::expect_accounts(
+        vec![reply("r0"), credits(), reply("r1"), answer("Done.")],
+        vec![1, 1, 2, 2],
+    )
+    .await;
+    let (mut h, selector) = linked(&provider, false, false);
+    enable_test_spine(&mut h);
+    h.run().await.0.unwrap();
+    let requests = provider.finish().await;
+    let returned: Vec<Vec<_>> = requests
+        .iter()
+        .map(|request| {
+            request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|m| m["reasoning_content"].as_str())
+                .collect()
+        })
+        .collect();
+    assert_eq!(returned, [vec![], vec!["r0"], vec![], vec!["r1"]]);
+    assert_eq!(selector.refusals.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn account_switch_on_openrouter_credits_keeps_the_chat_route() {
     let refusal = Response::http_error(
         402,
@@ -506,6 +629,174 @@ async fn account_switch_remembers_unpublished_output_across_responses_retries() 
         assert_eq!(rows.iter().filter(|e| e.kind() == Some("retry")).count(), 1);
         assert!(!rows.iter().any(|e| e.kind() == Some("action")));
     }
+}
+
+#[tokio::test]
+async fn partial_retry_replaces_failed_text_usage_and_finish_metadata() {
+    let failed = || {
+        Response::sse(
+            [
+                frame(json!({"choices":[{"delta":{"content":"Unfinished 🦔"}}]})),
+                frame(json!({"choices":[{"delta":{},"finish_reason":"length"}]})),
+                frame(json!({"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}})),
+                frame(json!({"error":{"message":"stream fault"}})),
+            ]
+            .concat(),
+        )
+    };
+    // Chat Completions also permits a successful [DONE] without a choice
+    // carrying finish_reason. The failed attempt's length is not its reason.
+    let recovered = || {
+        Response::sse(
+            frame(json!({"choices":[{"delta":{"content":"Final."}}]})) + "data: [DONE]\n\n",
+        )
+    };
+    let provider =
+        ScriptedProvider::start(vec![failed(), recovered(), failed(), recovered()]).await;
+    let mut h = Harness::new(&provider);
+    let (result, live) = h.run().await;
+    result.unwrap();
+    assert!(live
+        .iter()
+        .any(|e| matches!(e, EngineEvent::AssistantDelta { text } if text == "Unfinished 🦔")));
+    assert!(live.iter().any(|e| matches!(e, EngineEvent::Provider(ProviderEvent::FinishMetadata(m)) if m["finish_reason"] == "length")));
+    assert_eq!(
+        live.iter()
+            .filter_map(|e| match e {
+                EngineEvent::AssistantCommitted { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        ["Final."]
+    );
+    assert_eq!(h.engine.chat("next").await.unwrap(), "Final.");
+    let requests = provider.finish().await;
+    assert_eq!(requests.len(), 4);
+    let history = requests[2]["messages"].to_string();
+    assert!(history.contains("Final.") && !history.contains("Unfinished"));
+    let rows = h.events();
+    let assistants: Vec<_> = rows
+        .iter()
+        .filter(|e| e.kind() == Some("assistant"))
+        .collect();
+    assert_eq!(assistants.len(), 2);
+    for row in assistants {
+        assert_eq!(row.get("text"), Some(&json!("Final.")));
+        assert_eq!(row.get("usage"), Some(&Value::Null));
+        assert_eq!(row.get("finish_metadata"), Some(&Value::Null));
+    }
+}
+
+#[tokio::test]
+async fn partial_retry_keeps_prior_tool_narration_and_never_repeats_the_receipt() {
+    // Let the engine observe partial prose before dropping the second HTTP
+    // body short of its declared length. No timer decides the failure point.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let seen = Arc::new(tokio::sync::Notify::new());
+    let signal = seen.clone();
+    let task = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        let replies = [
+            frame(json!({"choices":[{"delta":{"reasoning_details":[
+                {"type":"reasoning.encrypted","data":"opaque-transport-marker"}
+            ]}}]}))
+                + &text_tool_stream(
+                    "Checking… ",
+                    vec![tool("read-1", "read", json!({"label":"r1"}))],
+                ),
+            frame(
+                json!({"choices":[{"delta":{"content":"obsolete","reasoning_content":"stale-plan"}}]}),
+            ),
+            answer("Done.").body,
+        ];
+        for (i, body) in replies.into_iter().enumerate() {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            requests.push(read_request(&mut socket).await);
+            let length = body.len() + usize::from(i == 1);
+            let reply = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}");
+            socket.write_all(reply.as_bytes()).await.unwrap();
+            if i == 1 {
+                signal.notified().await;
+            }
+            let _ = socket.shutdown().await;
+        }
+        requests
+    });
+    let provider = ScriptedProvider {
+        url,
+        task: Some(task),
+        paused: Default::default(),
+    };
+    let mut h = Harness::with_host(&provider, |_| Box::<FixtureHost>::default());
+    let mut commits = Vec::new();
+    timeout(
+        DEADLINE,
+        h.engine.chat_events("inspect", |event| match event {
+            EngineEvent::AssistantDelta { text } if text == "obsolete" => seen.notify_one(),
+            EngineEvent::AssistantCommitted { text } => commits.push(text),
+            _ => {}
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(commits, ["Checking… Done."]);
+    let requests = provider.finish().await;
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[1], requests[2]);
+    assert!(requests[1].to_string().contains("opaque-transport-marker"));
+    assert!(!requests[2].to_string().contains("stale-plan"));
+    assert!(requests[2]["messages"]
+        .to_string()
+        .contains("observation r1"));
+    let rows = h.events();
+    for kind in ["action", "tool_result", "retry"] {
+        assert_eq!(
+            rows.iter().filter(|e| e.kind() == Some(kind)).count(),
+            1,
+            "{kind}"
+        );
+    }
+    let durable: Vec<_> = rows
+        .iter()
+        .filter(|e| e.kind() == Some("assistant"))
+        .map(|e| e.get("text").unwrap().as_str().unwrap())
+        .collect();
+    assert_eq!(durable, ["Checking… ", "Done."]);
+}
+
+#[tokio::test]
+async fn partial_retry_empty_completion_clears_the_failed_prefix_for_both_callers() {
+    let failed = || {
+        Response::sse(
+            frame(
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"old"}}),
+            ) + &frame(json!({"type":"error","error":{"message":"stream fault"}})),
+        )
+    };
+    let empty = || {
+        Response::sse(
+            frame(json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}))
+                + &frame(json!({"type":"message_stop"})),
+        )
+    };
+    let provider = ScriptedProvider::start(vec![failed(), empty(), failed(), empty()]).await;
+    let mut h = Harness::with_protocol(&provider, ProviderProtocol::Anthropic);
+    assert_eq!(h.engine.chat("inspect").await.unwrap(), "");
+    let mut deltas = String::new();
+    let final_text = h
+        .engine
+        .chat_stream("next", |event| {
+            if let ProviderEvent::Text(text) = event {
+                deltas.push_str(&text);
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(deltas, "old");
+    assert_eq!(final_text, "");
+    assert_eq!(provider.finish().await.len(), 4);
 }
 
 #[tokio::test]

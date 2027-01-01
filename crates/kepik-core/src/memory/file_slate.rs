@@ -81,7 +81,16 @@ impl Entry {
         if self.slices.len() > MAX_SLICES_PER_ENTRY {
             let excess = self.slices.len() - MAX_SLICES_PER_ENTRY;
             self.slices.drain(0..excess);
+            self.retain_covered_lines();
         }
+    }
+
+    fn retain_covered_lines(&mut self) {
+        self.lines.retain(|line, _| {
+            self.slices
+                .iter()
+                .any(|slice| *line >= slice.start_line && *line <= slice.end_line)
+        });
     }
 }
 #[derive(Debug, Clone, Default)]
@@ -452,12 +461,7 @@ impl FileSlate {
             if entry.slices.is_empty() {
                 empty_paths.push(path.clone());
             } else {
-                let surviving = &entry.slices;
-                entry.lines.retain(|line, _| {
-                    surviving
-                        .iter()
-                        .any(|slice| *line >= slice.start_line && *line <= slice.end_line)
-                });
+                entry.retain_covered_lines();
             }
         }
         for path in empty_paths {
@@ -546,6 +550,26 @@ impl FileSlate {
         }
         format!("{header}:\n{}", lines.join("\n"))
     }
+    /// A summary line combines all ranges for one path. Do not send that
+    /// line if assembly removed any of its sources on this request.
+    pub(crate) fn affected_paths(&self, evicted: &BTreeSet<String>) -> BTreeSet<String> {
+        if evicted.is_empty() {
+            return BTreeSet::new();
+        }
+        self.entries
+            .iter()
+            .filter(|(_, entry)| {
+                entry.slices.iter().any(|slice| {
+                    slice
+                        .call_id
+                        .as_ref()
+                        .is_some_and(|id| evicted.contains(id))
+                })
+            })
+            .map(|(p, _)| p.strip_prefix(&self.cwd).unwrap_or(p).display().to_string())
+            .collect()
+    }
+
     pub fn held_paths(&self) -> Vec<String> {
         let mut paths = self
             .entries
@@ -802,6 +826,25 @@ mod tests {
             .covered_slice_receipt(Path::new("sample.rs"), 1, 2)
             .is_none());
     }
+    #[test]
+    fn dropping_the_oldest_receipt_removes_only_its_exclusive_lines() {
+        let mut entry = Entry::new(None);
+        for start in 1..=MAX_SLICES_PER_ENTRY + 1 {
+            entry.lines.insert(start, format!("line {start}"));
+            entry.lines.insert(start + 1, format!("line {}", start + 1));
+            entry.push_slice(HeldSlice {
+                start_line: start,
+                end_line: start + 1,
+                call_id: Some(format!("read-{start}")),
+                receipt_n: Some(start as u64),
+            });
+        }
+        assert_eq!(entry.slices.len(), MAX_SLICES_PER_ENTRY);
+        assert!(!entry.lines.contains_key(&1));
+        assert_eq!(entry.lines[&2], "line 2");
+        assert_eq!(entry.lines.len(), MAX_SLICES_PER_ENTRY + 1);
+    }
+
     #[test]
     fn evict_call_ids_removes_evicted_ranges_and_preserves_surviving_ranges() {
         let root = tempdir().unwrap();

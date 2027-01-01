@@ -456,24 +456,21 @@ async fn projected_validation_matches_legacy_refusals() {
         )
         .await;
     }
-    // Native tool schemas refused on Responses + Gemini (legacy parity).
-    let schema = serde_json::json!({"type": "object", "properties": {}});
-    for protocol in [ProviderProtocol::OpenAiResponses, ProviderProtocol::Gemini] {
-        assert_projected_options_refused_before_http(
-            protocol,
-            RequestOptions {
-                tools: vec![ToolSchema {
-                    name: "read_paths".into(),
-                    description: "Read paths".into(),
-                    input_schema: schema.clone(),
-                }],
-                max_output_tokens: None,
-                reasoning: None,
-            },
-        )
-        .await;
-    }
-    // Staged media refused on the projected path BEFORE transport, exactly like
+    // Native tool schemas refused on Responses without a stateless history
+    // (legacy parity).
+    assert_projected_options_refused_before_http(
+        ProviderProtocol::OpenAiResponses,
+        RequestOptions {
+            tools: vec![ToolSchema {
+                name: "read_paths".into(),
+                description: "Read paths".into(),
+                input_schema: serde_json::json!({"type": "object", "properties": {}}),
+            }],
+            max_output_tokens: None,
+            reasoning: None,
+        },
+    )
+    .await;    // Staged media refused on the projected path BEFORE transport, exactly like
     // the legacy path (a hand-built request the mapper would never produce).
     use crate::context_pipeline::fixture::scenario_projected;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -529,8 +526,19 @@ async fn legacy_layout_is_byte_identical_when_off() {
             ProviderProtocol::Anthropic => "anthropic_off",
             ProviderProtocol::Gemini => "gemini_off",
         };
+        let mut expected = golden["legacy_off"][key].clone();
+        if protocol == ProviderProtocol::Gemini {
+            // The golden predates tools on this route. Google wants the
+            // declared function name on a result, and Kepik no longer sends
+            // an output limit nobody asked for.
+            assert_eq!(expected["generationConfig"]["maxOutputTokens"], 8192);
+            expected.as_object_mut().unwrap().remove("generationConfig");
+            let result = &mut expected["contents"][3]["parts"][0]["functionResponse"];
+            assert_eq!(result["name"], "call_9");
+            result["name"] = serde_json::json!("read");
+        }
         assert_eq!(
-            body, golden["legacy_off"][key],
+            body, expected,
             "legacy OFF bytes drifted for {protocol:?}"
         );
         assert!(

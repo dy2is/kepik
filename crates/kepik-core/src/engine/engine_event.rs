@@ -123,8 +123,11 @@ pub enum EngineEvent {
         context_boundary_n: u64,
     },
     Phase(PhaseObservation),
-    /// Live HTTP 524 backoff for the current request, never transcript content.
+    /// Live provider backoff for the current request, never transcript content.
     ProviderRetry {
+        retry_n: u64,
+        class: &'static str,
+        status: Option<u16>,
         attempt: u32,
         delay_ms: u64,
     },
@@ -136,9 +139,14 @@ pub enum EngineEvent {
         event_n: u64,
     },
     Provider(ProviderEvent),
-    ThinkingSummaryDelta {
+    /// Reasoning as the service sends it. `summary` tells its own public
+    /// summary from the raw text of the model.
+    ReasoningDelta {
         request_id: String,
         text: String,
+        summary: bool,
+        /// Since the first reasoning of this request.
+        elapsed_ms: u64,
     },
     /// F6a4 — the request-scoped context observation of the CURRENT attempt,
     /// witness-durable-then-emit like [`EngineEvent::Phase`]: the durable row
@@ -152,6 +160,11 @@ pub enum EngineEvent {
         /// This is an internal freshness watermark, not the TUI transcript
         /// replay cursor; live context frames must never advance that cursor.
         context_n: u64,
+        /// Durable user row whose images could not all fit on first dispatch.
+        /// Only a request can report this, never its completion or a retry.
+        omitted_input_media_n: Option<u64>,
+        /// Exact leading image count when the retained suffix is known.
+        input_image_omission: Option<kepik_types::InputImageOmission>,
         /// The model this attempt dispatched.
         model: String,
         /// The window the boundary froze for this request at dispatch. `None`
@@ -240,6 +253,12 @@ pub enum EngineEvent {
         report_ok: Option<bool>,
         error: Option<String>,
     },
+    /// Reports the engine collected before the final answer, without a
+    /// `wait_agent` call. Their text stays in the journal row.
+    SubagentReports {
+        ids: Vec<String>,
+        names: Vec<String>,
+    },
     /// A bounded public note queued between two live siblings.
     SubagentMessage {
         group_id: String,
@@ -252,6 +271,7 @@ pub enum EngineEvent {
     Error {
         message: String,
         provider_code: Option<String>,
+        http_status: Option<u16>,
         stage: crate::engine_error::ErrorStage,
         classification: crate::engine_error::ErrorClassification,
         /// Same durable identity when the terminal is seen again on attach.

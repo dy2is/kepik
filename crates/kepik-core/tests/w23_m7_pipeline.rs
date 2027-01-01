@@ -58,6 +58,8 @@ fn stats(breakpoints: BreakpointReport) -> ContextStats {
             micro_compact: Default::default(),
             micro_note: None,
             rungs: vec![],
+            omitted_input_media_n: None,
+            input_image_omission: None,
             banner: None,
             anchor_dropped: false,
             pins_survive: true,

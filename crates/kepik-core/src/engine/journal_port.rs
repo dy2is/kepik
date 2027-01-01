@@ -251,10 +251,20 @@ impl SessionJournal {
     /// at the enum wrapper; storage errors (including the arm-specific
     /// invalid-tag vocabulary) propagate unchanged. The context spine's
     /// production scratch writer consumes it for verified spill pointers.
+    #[cfg(test)]
     pub fn offload(&self, tag: &str, content: &str) -> io::Result<PathBuf> {
+        self.offload_with_names(tag, content, None)
+    }
+
+    pub fn offload_with_names(
+        &self,
+        tag: &str,
+        content: &str,
+        names: Option<&mut crate::storage::scratch::ScratchNames>,
+    ) -> io::Result<PathBuf> {
         match self {
-            Self::Flat(journal) => journal.offload(tag, content),
-            Self::Native(journal) => journal.offload(tag, content.as_bytes()),
+            Self::Flat(journal) => journal.offload_with_names(tag, content, names),
+            Self::Native(journal) => journal.offload_with_names(tag, content.as_bytes(), names),
         }
     }
 
@@ -894,6 +904,34 @@ mod tests {
         };
         let cloned = SessionEvent::Native(Box::new(original.clone())).to_native_event(0);
         assert_eq!(cloned, original);
+    }
+
+    #[test]
+    fn scratch_names_remain_session_bound_across_both_journals() {
+        let home = tempdir().unwrap();
+        let flat = SessionJournal::Flat(Journal::new(home.path(), "port").unwrap());
+        let (_native_home, native) = native_home();
+        let native = SessionJournal::Native(native);
+        let mut names = crate::storage::scratch::ScratchNames::default();
+        for (i, journal) in [&flat, &native, &flat].into_iter().enumerate() {
+            let body = "fresh contents";
+            let alias = journal.offload("alpha", body).unwrap();
+            let reused = journal
+                .offload_with_names("beta", body, Some(&mut names))
+                .unwrap();
+            assert_eq!(names.scans, i + 1);
+            assert_eq!(reused, alias);
+            assert_eq!(reused.parent().unwrap(), journal.scratch_dir());
+            assert_eq!(std::fs::read_to_string(&reused).unwrap(), body);
+            std::fs::remove_file(&reused).unwrap();
+            let new = journal
+                .offload_with_names("gamma", body, Some(&mut names))
+                .unwrap();
+            assert_ne!(new, reused);
+            assert_eq!(names.scans, i + 1);
+            assert_eq!(std::fs::read_to_string(&new).unwrap(), body);
+            std::fs::remove_file(&new).unwrap();
+        }
     }
 
     #[test]

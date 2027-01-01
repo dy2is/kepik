@@ -45,7 +45,7 @@ impl NativeJournal {
                 "invalid receipt undo plan schema/state",
             ));
         }
-        let workspace = fs::canonicalize(workspace)?;
+        let workspace = canonical_restore_path(workspace)?;
         if Path::new(&plan.workspace_root) != workspace {
             return Err(io::Error::new(
                 ErrorKind::PermissionDenied,
@@ -74,7 +74,7 @@ impl NativeJournal {
                 "cannot inspect receipt undo from torn native journal",
             ));
         }
-        let workspace = fs::canonicalize(workspace)?;
+        let workspace = canonical_restore_path(workspace)?;
         let workspace_identity = NativeWorkspaceIdentity::capture(&workspace)?;
         let cut = self.events.iter().rposition(|event| event.kind == "user");
         let source_journal_sha256 = native_file_hash(&self.path)?;

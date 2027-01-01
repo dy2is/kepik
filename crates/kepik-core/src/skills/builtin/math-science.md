@@ -9,9 +9,9 @@ description: Derivations, units, edge cases and numerical checks.
 - State definitions, assumptions, domain constraints, coordinate/sign conventions, and physical units upfront.
 - Keep symbols unambiguous and track dimensions/units at every step.
 
-## 2. Mandatory Computational Verification
-- Whenever `exec` is available, verify non-trivial arithmetic, algebra, symbolic transformations, integrals/derivatives, probability/statistics, and numerical edge cases with a short script (e.g., Python, `bc`, or Rust) instead of relying on mental math.
-- Cross-check analytical derivations against numerical evaluation at test points and limiting regimes.
+## 2. Check Results Independently
+- Use a short script to verify nontrivial calculations only when it helps, `exec` is available and the user allows commands. Respect requests for a proof or a solution by hand.
+- Check derivations independently through substitution, a second method, boundary cases or limiting values. Report only checks you performed.
 
 ## 3. Edge Cases & Sanity Checks
 - Check boundary values, singularities, zero/negative/large inputs, normalization, conservation laws, and monotonic limits.

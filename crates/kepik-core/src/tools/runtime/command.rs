@@ -22,9 +22,11 @@ pub(super) struct Request<'a> {
 impl<'a> Request<'a> {
     pub fn parse(call: &'a ToolCallEnvelope) -> Result<Self, String> {
         let command = super::string_argument(call, "cmd")?;
-        if command.trim().is_empty() || command.len() > 256 * 1024 || command.contains('\0') {
-            return Err("exec command is blank, contains NUL or exceeds the 256 KiB limit; no effect was executed".into());
+        if command.trim().is_empty() || command.contains('\0') {
+            return Err("exec command is blank or contains NUL; no effect was executed".into());
         }
+        crate::tools::registry::validate_exec_length(command, cfg!(windows))
+            .map_err(|detail| format!("{detail} No effect was executed."))?;
         let flag = |key: &str| match call.arguments.get(key) {
             None => Ok(false),
             Some(value) => value.as_bool().ok_or_else(|| {
@@ -66,6 +68,26 @@ impl<'a> Request<'a> {
     }
 }
 
+const SECURITY_DIAGNOSTIC: &str = "PowerShell security check failed. Keep the current policy and permissions. No retry, even in a child process. Report the blocked check.";
+
+/// A nested PowerShell reports its own error record instead of throwing
+/// in the outer runner. Use it for advice only, never to change permissions.
+fn child_security_diagnostic(status: ToolStatus, exit: Option<i32>, stderr: &str) -> bool {
+    if status != ToolStatus::Failed || exit != Some(1) {
+        return false;
+    }
+    let mut lines = stderr.trim_end().lines().rev();
+    fn field<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+        let (key, text) = line.trim_start().strip_prefix('+')?.split_once(':')?;
+        (key.trim() == name).then(|| text.trim())
+    }
+    lines.next().and_then(|s| field(s, "FullyQualifiedErrorId")) == Some("UnauthorizedAccess")
+        && lines
+            .next()
+            .and_then(|s| field(s, "CategoryInfo"))
+            .is_some_and(|s| s.ends_with(", PSSecurityException"))
+}
+
 /// PowerShell may merge native stderr into stdout. Only attach advice to
 /// observed failed exits. Never derive a policy decision from console text.
 fn windows_access_hint(
@@ -73,9 +95,24 @@ fn windows_access_hint(
     exit: Option<i32>,
     command: &str,
     output: &str,
+    stderr: &str,
 ) -> Option<WindowsAccessHint> {
     if status != ToolStatus::Failed || matches!(exit, None | Some(0)) {
         return None;
+    }
+    // A PowerShell security exception has its own recovery advice. Its
+    // localized detail can mention access denial, but joining that advice
+    // with an elevation offer would give contradictory next steps. Keep
+    // both lines and the actual failed exit in the process receipt.
+    if exit == Some(1) {
+        let mut lines = stderr.lines().rev();
+        if lines
+            .next()
+            .is_some_and(|s| s.starts_with("[PowerShell runtime, "))
+            && lines.next() == Some(SECURITY_DIAGNOSTIC)
+        {
+            return None;
+        }
     }
     let output = output.to_lowercase();
     if [
@@ -89,6 +126,23 @@ fn windows_access_hint(
     .any(|message| output.contains(message))
     {
         return Some(WindowsAccessHint::ElevationRequired);
+    }
+    // runner.ps1 emits this category on the last stderr line and exits 1.
+    // Its localized detail can put a path between "access" and "denied".
+    // A copy printed on stdout or an earlier diagnostic is not that signal.
+    static DENIED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"^\[PowerShell runtime, (?:line [1-9][0-9]*|location unavailable), PermissionDenied, [A-Za-z][A-Za-z0-9_.]{0,79}\] \S",
+        )
+        .expect("valid PowerShell runtime diagnostic")
+    });
+    if exit == Some(1)
+        && stderr
+            .lines()
+            .next_back()
+            .is_some_and(|s| DENIED.is_match(s))
+    {
+        return Some(WindowsAccessHint::AccessDenied);
     }
     if ![
         "access is denied",
@@ -198,8 +252,21 @@ pub(super) fn foreground(call: &ToolCallEnvelope, run: process::ProcessRun) -> T
         && !run.outcome.cancelled
         && !run.outcome.timed_out;
     let command = call.arguments["cmd"].as_str().unwrap_or_default();
-    let access_hint = if windows_exit {
-        windows_access_hint(status, run.outcome.exit_code, command, &text)
+    let child_denied = windows_exit
+        && !run.output_truncated
+        && child_security_diagnostic(status, run.outcome.exit_code, &run.stderr);
+    let access_hint = if windows_exit && !child_denied {
+        windows_access_hint(
+            status,
+            run.outcome.exit_code,
+            command,
+            &text,
+            if run.output_truncated {
+                ""
+            } else {
+                &run.stderr
+            },
+        )
     } else {
         None
     };
@@ -264,7 +331,10 @@ pub(super) fn foreground(call: &ToolCallEnvelope, run: process::ProcessRun) -> T
                 file.error.is_some(),
             )
         })));
-        if let Some(hint) = access_hint {
+        if child_denied {
+            summary.push(' ');
+            summary.push_str(SECURITY_DIAGNOSTIC);
+        } else if let Some(hint) = access_hint {
             summary.push_str(hint.summary());
         }
         if let Some(hint) = robocopy_hint {
@@ -370,8 +440,12 @@ pub(super) fn scratch_handle(call: &ToolCallEnvelope) -> Option<&str> {
 }
 
 const MAX_WINDOW: usize = 12_000;
+// At most two captured streams, allowing UTF-8 replacement of invalid bytes.
+// One search shares this allowance across the index and all its parts.
+const RETAINED_CAP: u64 = (6 * process::MAX_ARTIFACT_BYTES + 32) as u64;
 const UNAVAILABLE: &str = "No matching retained output for this session. Check the process handle in the original exec result.";
 const SCRATCH_UNAVAILABLE: &str = "No matching retained scratch content for this session. Check the handle in the original tool result.";
+const INDEX_UNAVAILABLE: &str = "Cannot search the complete episode within the retained source limits. Read the index and search its available parts separately.";
 
 struct Retained {
     path: PathBuf,
@@ -425,23 +499,25 @@ fn retained(journal: &Journal, handle: &str) -> Option<Retained> {
     })
 }
 
-fn retained_bytes(file: Retained, unavailable: &'static str) -> Result<Vec<u8>, &'static str> {
-    // At most two captured streams, allowing UTF-8 replacement of invalid bytes.
-    const CAP: u64 = (6 * process::MAX_ARTIFACT_BYTES + 32) as u64;
+fn retained_bytes(
+    file: Retained,
+    unavailable: &'static str,
+    cap: u64,
+) -> Result<Vec<u8>, &'static str> {
     let metadata = file.path.symlink_metadata().map_err(|_| unavailable)?;
-    if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > CAP {
+    if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > cap {
         return Err(unavailable);
     }
     let mut bytes = Vec::new();
     std::fs::File::open(&file.path)
         .map_err(|_| unavailable)?
-        .take(CAP + 1)
+        .take(cap + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| unavailable)?;
     // `sha` may be a full digest (process logs) or a 24-char content-address
     // prefix (scratch handles); a prefix match proves the same bytes.
     let digest = format!("{:x}", Sha256::digest(&bytes));
-    if bytes.len() as u64 > CAP || !digest.starts_with(&file.sha) {
+    if bytes.len() as u64 > cap || !digest.starts_with(&file.sha) {
         return Err(unavailable);
     }
     Ok(bytes)
@@ -451,13 +527,17 @@ fn retained_text(
     file: Retained,
     unavailable: &'static str,
 ) -> Result<(String, bool), &'static str> {
-    let bytes = retained_bytes(file, unavailable)?;
+    let bytes = retained_bytes(file, unavailable, RETAINED_CAP)?;
+    let raw = std::str::from_utf8(&bytes).map_err(|_| unavailable)?;
+    Ok(serving_text(raw))
+}
+
+fn serving_text(raw: &str) -> (String, bool) {
     // Redact the whole stream before slicing so neither page boundary can
     // cut a protected span in half. Only the bounded view leaves this worker.
-    let raw = std::str::from_utf8(&bytes).map_err(|_| unavailable)?;
     let safe = crate::storage::redaction::redact_text_serving(raw);
     let redacted = safe != raw;
-    Ok((safe, redacted))
+    (safe, redacted)
 }
 
 fn log_window(
@@ -542,7 +622,7 @@ fn scratch_file(journal: &Journal, handle: &str) -> Option<Retained> {
 /// still serve that content from this session.
 pub(crate) fn verified_scratch_source(dir: &std::path::Path, handle: &str) -> bool {
     scratch_at(dir, handle)
-        .and_then(|file| retained_bytes(file, SCRATCH_UNAVAILABLE).ok())
+        .and_then(|file| retained_bytes(file, SCRATCH_UNAVAILABLE, RETAINED_CAP).ok())
         .is_some_and(|bytes| std::str::from_utf8(&bytes).is_ok())
 }
 
@@ -651,6 +731,156 @@ pub(super) async fn project_scratch(
     result
 }
 
+/// JournalScratch writes one part for each set bit of the retained row
+/// count. Only the canonical multi-part representation is an index. A
+/// packed JSON array or a handle quoted in ordinary output stays literal.
+fn episode_parts<'a>(handle: &str, body: &'a str) -> Result<Option<Vec<&'a str>>, &'static str> {
+    let span = handle
+        .strip_prefix("episode-")
+        .and_then(|s| s.rsplit_once('-'))
+        .and_then(|(range, _)| range.split_once('-'))
+        .and_then(|(start, end)| Some((start.parse::<u64>().ok()?, end.parse::<u64>().ok()?)));
+    if !matches!(span, Some((start, end)) if start < end && handle.starts_with(&format!("episode-{start}-{end}-")))
+        || !body.starts_with("kepik-scratch://")
+    {
+        return Ok(None);
+    }
+    let mut parts = Vec::new();
+    for uri in body.split('\n') {
+        let name = uri
+            .strip_prefix("kepik-scratch://")
+            .ok_or(INDEX_UNAVAILABLE)?;
+        let digest = name
+            .strip_prefix("episode-part-")
+            .and_then(|s| s.strip_suffix(".txt"))
+            .ok_or(INDEX_UNAVAILABLE)?;
+        if parts.len() == u64::BITS as usize
+            || digest.len() != 24
+            || !digest
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            || parts.contains(&name)
+        {
+            return Err(INDEX_UNAVAILABLE);
+        }
+        parts.push(name);
+    }
+    if parts.len() < 2 {
+        return Err(INDEX_UNAVAILABLE);
+    }
+    Ok(Some(parts))
+}
+
+#[derive(Default)]
+struct ScratchSearch {
+    page: String,
+    matches: usize,
+    files_scanned: usize,
+    truncated: bool,
+    redacted: bool,
+    rescan_bytes: u64,
+}
+
+impl ScratchSearch {
+    fn scan(&mut self, regex: &regex::Regex, max_matches: usize, part: Option<&str>, safe: &str) {
+        self.files_scanned += 1;
+        let mut heading = part.map(|name| format!("[part kepik-scratch://{name}]\n"));
+        let mut offset = 1;
+        for (index, line) in safe.split('\n').enumerate() {
+            let rows = line.chars().count().max(1).div_ceil(process::LOG_ROW_CHARS);
+            // A whole pasted document (or an entire packed episode) can be
+            // one JSON line. Search the original line to preserve ^ and \b,
+            // but show nearby hits only once, in disjoint excerpts.
+            let text = line.strip_suffix('\r').unwrap_or(line);
+            let mut from = 0;
+            let mut chars_before = 0;
+            while let Some(hit) = regex.find_at(text, from) {
+                let before = &line[from..hit.start()];
+                let start = from + before.char_indices().rev().nth(95).map_or(0, |(at, _)| at);
+                let excerpt = &line[start..];
+                let end = excerpt
+                    .char_indices()
+                    .nth(512)
+                    .map_or(excerpt.len(), |(at, _)| at);
+                let left = if start > 0 { "…" } else { "" };
+                let right = if end < excerpt.len() { "…" } else { "" };
+                let hit_char = chars_before + before.chars().count();
+                let cursor = offset + (hit_char / process::LOG_ROW_CHARS).min(rows - 1);
+                let row = format!(
+                    "line {}, read offset {cursor}: {left}{}{right}\n",
+                    index + 1,
+                    &excerpt[..end]
+                );
+                let header = heading.take().unwrap_or_default();
+                if self.matches == max_matches
+                    || self.page.len() + header.len() + row.len() > MAX_WINDOW
+                {
+                    self.truncated = true;
+                    return;
+                }
+                self.page.push_str(&header);
+                self.page.push_str(&row);
+                self.matches += 1;
+
+                // Skip the excerpt even for an empty match, and never
+                // restart inside a match longer than the excerpt.
+                let next = (start + end).max(hit.end());
+                if next >= text.len() {
+                    break;
+                }
+                // Each new regex search may inspect the entire remaining
+                // suffix. Share one extra input budget across all parts.
+                self.rescan_bytes += (text.len() - next) as u64;
+                if self.rescan_bytes > RETAINED_CAP {
+                    self.truncated = true;
+                    return;
+                }
+                chars_before = hit_char + line[hit.start()..next].chars().count();
+                from = next;
+            }
+            offset += rows;
+        }
+    }
+}
+
+fn search_scratch(
+    file: Retained,
+    regex: &regex::Regex,
+    max_matches: usize,
+    cap: u64,
+) -> Result<ScratchSearch, &'static str> {
+    let path = file.path.clone();
+    let handle = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or(SCRATCH_UNAVAILABLE)?;
+    let bytes = retained_bytes(file, SCRATCH_UNAVAILABLE, cap)?;
+    let mut search = ScratchSearch::default();
+    let body = std::str::from_utf8(&bytes).map_err(|_| SCRATCH_UNAVAILABLE)?;
+    if let Some(parts) = episode_parts(handle, body)? {
+        let dir = path.parent().ok_or(INDEX_UNAVAILABLE)?;
+        let mut remaining = cap - bytes.len() as u64;
+        // Verify even the tail after truncation. Never report partial results
+        // as a complete search when a part is missing or has changed.
+        for name in parts {
+            let child = scratch_at(dir, name).ok_or(INDEX_UNAVAILABLE)?;
+            let part = retained_bytes(child, INDEX_UNAVAILABLE, remaining)?;
+            remaining -= part.len() as u64;
+            let raw = std::str::from_utf8(&part).map_err(|_| INDEX_UNAVAILABLE)?;
+            if !search.truncated {
+                let (safe, redacted) = serving_text(raw);
+                search.redacted |= redacted;
+                search.scan(regex, max_matches, Some(name), &safe);
+            }
+        }
+    } else {
+        let (safe, redacted) = serving_text(body);
+        search.redacted = redacted;
+        search.scan(regex, max_matches, None, &safe);
+    }
+    Ok(search)
+}
+
 /// Search the same verified, fully redacted bytes as read. Match physical
 /// lines, including across old wrap boundaries, then report a read cursor
 /// for the row containing each hit. Never search the on-disk journal.
@@ -680,43 +910,17 @@ pub(super) async fn grep_scratch(
         return ToolResult::rejected(call, ToolErrorKind::Input, SCRATCH_UNAVAILABLE);
     };
     let search = tokio::task::spawn_blocking(move || {
-        let (safe, redacted) = retained_text(file, SCRATCH_UNAVAILABLE)?;
-        let mut offset = 1;
-        let mut page = String::new();
-        let mut matches = 0;
-        let mut truncated = false;
-        for (index, line) in safe.split('\n').enumerate() {
-            let rows = line.chars().count().max(1).div_ceil(process::LOG_ROW_CHARS);
-            if let Some(hit) = regex.find(line.strip_suffix('\r').unwrap_or(line)) {
-                let before = &line[..hit.start()];
-                let start = before.char_indices().rev().nth(95).map_or(0, |(at, _)| at);
-                let excerpt = &line[start..];
-                let end = excerpt
-                    .char_indices()
-                    .nth(512)
-                    .map_or(excerpt.len(), |(at, _)| at);
-                let left = if start > 0 { "…" } else { "" };
-                let right = if end < excerpt.len() { "…" } else { "" };
-                let cursor =
-                    offset + (before.chars().count() / process::LOG_ROW_CHARS).min(rows - 1);
-                let row = format!(
-                    "line {}, read offset {cursor}: {left}{}{right}\n",
-                    index + 1,
-                    &excerpt[..end]
-                );
-                if matches == max_matches || page.len() + row.len() > MAX_WINDOW {
-                    truncated = true;
-                    break;
-                }
-                page.push_str(&row);
-                matches += 1;
-            }
-            offset += rows;
-        }
-        Ok::<_, &'static str>((page, matches, truncated, redacted))
+        search_scratch(file, &regex, max_matches, RETAINED_CAP)
     })
     .await;
-    let (mut page, matches, truncated, redacted) = match search {
+    let ScratchSearch {
+        mut page,
+        matches,
+        files_scanned,
+        truncated,
+        redacted,
+        ..
+    } = match search {
         Ok(Ok(view)) => view,
         Ok(Err(reason)) => return ToolResult::rejected(call, ToolErrorKind::Input, reason),
         Err(_) => {
@@ -730,12 +934,12 @@ pub(super) async fn grep_scratch(
     if matches == 0 {
         page.push_str("No matches in the retained text.");
     } else if truncated {
-        page.push_str("[More matches omitted. Narrow the pattern.]");
+        page.push_str("[Search truncated. Narrow the pattern or read at the listed offset.]");
     }
     let notice = if redacted { ", redacted" } else { "" };
     let text = format!("[kepik-scratch://{handle}{notice}]\n{page}");
     let mut result = ToolResult::new(call, ToolStatus::Succeeded, true, text);
-    result.meta = json!({"handle":handle,"scratch":true,"matches":matches,"files_scanned":1,"truncated":truncated,"redacted_view":redacted});
+    result.meta = json!({"handle":handle,"scratch":true,"matches":matches,"files_scanned":files_scanned,"truncated":truncated,"redacted_view":redacted});
     result
 }
 
@@ -745,6 +949,79 @@ mod tests {
     use crate::provider::ToolCall;
     use std::sync::{Arc, Mutex};
 
+    fn exec_request(cmd: &str) -> ToolCall {
+        ToolCall {
+            id: "receipt".into(),
+            name: "exec".into(),
+            arguments: json!({"cmd":cmd}),
+            provider_index: 0,
+            args_repaired: false,
+            error: None,
+            provider_id: None,
+        }
+    }
+
+    fn exec_call(cmd: &str) -> ToolCallEnvelope {
+        ToolCallEnvelope::from_provider(&exec_request(cmd), "session")
+    }
+
+    #[tokio::test]
+    async fn exec_source_limits_reject_oversized_input_before_approval_or_effect() {
+        use crate::tools::{PolicyDecision, RuntimeToolHost, ToolHost};
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let journal = Arc::new(Mutex::new(Journal::new(home.path(), "session").unwrap()));
+        let host = RuntimeToolHost::new(journal.clone(), project.path(), "session")
+            .unwrap()
+            .with_approval_timeout(std::time::Duration::from_millis(100));
+        assert!(matches!(
+            host.decide(&exec_call("echo test")),
+            PolicyDecision::RequireApproval { .. }
+        ));
+        let (mut text, expected) = if cfg!(windows) {
+            ("🦔".repeat(16_374), "32748 UTF-16 code units")
+        } else {
+            ("🦔".repeat(65_536), "262144 UTF-8 bytes")
+        };
+        assert!(Request::parse(&exec_call(&text)).is_ok());
+        text.push('x');
+        let result = host.execute(&exec_request(&text)).await;
+        assert_eq!(result.status, ToolStatus::Rejected);
+        assert_eq!(result.error_kind, Some(ToolErrorKind::Arguments));
+        assert!(!result.executed);
+        assert!(result.text.contains(expected), "{}", result.text);
+        assert!(host.approvals().pending().is_empty());
+        let events = journal.lock().unwrap().read_all().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter_map(|row| row.kind())
+                .collect::<Vec<_>>(),
+            ["action", "tool_result"]
+        );
+        assert_eq!(events[1].get("executed"), Some(&json!(false)));
+    }
+
+    #[test]
+    fn post_spawn_supervision_errors_cannot_claim_no_execution() {
+        let call = exec_call("Get-Date");
+        let cause = || io::Error::new(io::ErrorKind::PermissionDenied, "fixture failure");
+        let launch = supervision_error(&call, cause());
+        assert_eq!(launch.status, ToolStatus::Rejected);
+        assert!(!launch.executed);
+        assert_eq!(launch.error_kind, Some(ToolErrorKind::Environment));
+
+        let result = supervision_error(&call, process::supervision_setup_error(cause()));
+        assert_eq!(result.status, ToolStatus::Uncertain);
+        assert!(result.executed);
+        assert_eq!(result.error_kind, Some(ToolErrorKind::Uncertain));
+        assert_eq!(result.meta["supervision_failed"], true);
+        assert_eq!(result.meta["postcondition"], "unknown");
+        assert!(result.meta.get("exit_code").is_none());
+        assert!(result.text.contains("fixture failure"));
+        assert!(!result.text.contains("no effect was executed"));
+    }
+
     fn simulate_receipt(
         cmd: &str,
         code: i32,
@@ -753,18 +1030,7 @@ mod tests {
         excerpt: &str,
         truncated: bool,
     ) -> ToolResult {
-        let call = ToolCallEnvelope::from_provider(
-            &ToolCall {
-                id: "receipt".into(),
-                name: "exec".into(),
-                arguments: json!({"cmd":cmd}),
-                provider_index: 0,
-                args_repaired: false,
-                error: None,
-                provider_id: None,
-            },
-            "session",
-        );
+        let call = exec_call(cmd);
         foreground(
             &call,
             process::ProcessRun {
@@ -902,7 +1168,7 @@ mod tests {
     #[test]
     fn windows_access_hints_require_a_failed_exit_and_corroborating_output() {
         use WindowsAccessHint::*;
-        let failed = |cmd, text| windows_access_hint(ToolStatus::Failed, Some(1), cmd, text);
+        let failed = |cmd, text| windows_access_hint(ToolStatus::Failed, Some(1), cmd, text, "");
         for output in [
             "tar.exe\nImpossible d’ouvrir le magasin des données de configuration de démarrage.\r\nAccès refusé.",
             "The boot configuration data store could not be opened.\nAccess is denied.",
@@ -910,10 +1176,10 @@ mod tests {
             assert_eq!(failed("Get-Date; BCDEdit.exe /enum", output), Some(BootStoreDenied));
             assert_eq!(failed("Get-Date", output), Some(AccessDenied));
             for status in [ToolStatus::Succeeded, ToolStatus::Uncertain, ToolStatus::Aborted, ToolStatus::BenignNoMatch] {
-                assert_eq!(windows_access_hint(status, Some(1), "bcdedit", output), None);
+                assert_eq!(windows_access_hint(status, Some(1), "bcdedit", output, ""), None);
             }
             for code in [None, Some(0)] {
-                assert_eq!(windows_access_hint(ToolStatus::Failed, code, "bcdedit", output), None);
+                assert_eq!(windows_access_hint(ToolStatus::Failed, code, "bcdedit", output, ""), None);
             }
         }
         assert_eq!(
@@ -940,6 +1206,131 @@ mod tests {
         ] {
             assert_eq!(failed(command, output), None, "{output}");
         }
+    }
+
+    #[test]
+    fn nested_powershell_security_errors_also_warn_against_retrying() {
+        let detail = "Accès refusé.\r\n    + CategoryInfo : Erreur de sécurité : (:) [], PSSecurityException\r\n    + FullyQualifiedErrorId : UnauthorizedAccess\r\n\r\n";
+        let denied =
+            |code, text: &str| child_security_diagnostic(ToolStatus::Failed, Some(code), text);
+        assert!(denied(1, detail));
+        assert!(!denied(0, detail));
+        assert!(!denied(2, detail));
+        assert!(!denied(1, &format!("{detail}later error")));
+        assert!(!denied(1, &detail.replace("CategoryInfo", "Other")));
+        assert!(!denied(1, &detail.replace("PSSecurityException", "Other")));
+        assert!(!denied(
+            1,
+            &detail.replace("UnauthorizedAccess", "NotUnauthorizedAccess")
+        ));
+        #[cfg(windows)]
+        {
+            let receipt = simulate_receipt("powershell", 1, "", detail, detail, false);
+            assert!(receipt.text.contains(SECURITY_DIAGNOSTIC));
+            assert!(receipt.meta.get("windows_access_hint").is_none());
+            assert!(receipt.text.ends_with(detail));
+            assert_eq!(receipt.status, ToolStatus::Failed);
+            let echo = simulate_receipt("powershell", 1, detail, "", detail, false);
+            assert!(!echo.text.contains(SECURITY_DIAGNOSTIC));
+        }
+    }
+
+    #[test]
+    fn windows_access_hint_defers_to_the_runners_final_security_diagnostic() {
+        let warning = SECURITY_DIAGNOSTIC;
+        assert!(warning.contains("No retry, even in a child process."));
+        assert!(include_str!("../windows_exec/runner.ps1").contains(warning));
+        let hint = |exit, output: &str, stderr: &str| {
+            windows_access_hint(
+                ToolStatus::Failed,
+                Some(exit),
+                "Get-Item file",
+                output,
+                stderr,
+            )
+        };
+        for detail in ["Access is denied.", "Accès refusé.", "Requires elevation."] {
+            let line = format!(
+                "[PowerShell runtime, line 1, SecurityError, PSSecurityException] {detail}"
+            );
+            let diagnostic = format!("other output\r\n{warning}\r\n{line}\r\n");
+            assert_eq!(hint(1, &diagnostic, &diagnostic), None);
+            assert!(hint(1, &diagnostic, "").is_some());
+            assert!(hint(1, &line, &line).is_some());
+            assert!(hint(2, &diagnostic, &diagnostic).is_some());
+            let later = format!("{diagnostic}Access is denied.\n");
+            assert!(hint(1, &later, &later).is_some());
+            #[cfg(windows)]
+            {
+                let receipt =
+                    simulate_receipt("Get-Item file", 1, "", &diagnostic, &diagnostic, false);
+                assert_eq!(receipt.status, ToolStatus::Failed);
+                assert_eq!(receipt.meta["exit_code"], 1);
+                assert!(receipt.meta.get("windows_access_hint").is_none());
+                assert!(receipt.text.ends_with(&diagnostic));
+            }
+        }
+    }
+
+    #[test]
+    fn windows_access_hint_recognizes_only_the_final_runner_category_on_stderr() {
+        let cmd = "Get-Content file.txt";
+        let line = "[PowerShell runtime, line 1, PermissionDenied, GetContentReaderUnauthorizedAccessError] Access to the path 'file.txt' is denied.";
+        let unknown = "[PowerShell runtime, location unavailable, PermissionDenied, WriteError] L’accès au chemin 'file.txt' est refusé.";
+        for raw in [line.to_owned(), format!("other output\r\n{unknown}\r\n")] {
+            let hint =
+                |status, exit, stderr: &str| windows_access_hint(status, exit, cmd, &raw, stderr);
+            assert_eq!(
+                hint(ToolStatus::Failed, Some(1), &raw),
+                Some(WindowsAccessHint::AccessDenied)
+            );
+            assert_eq!(hint(ToolStatus::Failed, Some(1), ""), None);
+            for exit in [None, Some(0), Some(2)] {
+                assert_eq!(hint(ToolStatus::Failed, exit, &raw), None);
+            }
+            for status in [
+                ToolStatus::Succeeded,
+                ToolStatus::Uncertain,
+                ToolStatus::Aborted,
+                ToolStatus::Denied,
+                ToolStatus::Rejected,
+            ] {
+                assert_eq!(hint(status, Some(1), &raw), None);
+            }
+        }
+        for other in [
+            format!("quoted: {line}"),
+            format!("{line}\r\nAnother failure"),
+            line.replace("runtime", "parse"),
+            line.replace("line 1", "line 0"),
+            line.replace("PermissionDenied", "ObjectNotFound"),
+            line.replace("GetContentReaderUnauthorizedAccessError", "bad id"),
+            "[PowerShell runtime, line 1, PermissionDenied, Error] ".into(),
+        ] {
+            assert_eq!(
+                windows_access_hint(ToolStatus::Failed, Some(1), cmd, &other, &other),
+                None,
+                "{other}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_access_hint_runner_receipt_keeps_failed_exit_and_console() {
+        let cmd = "Get-Content file.txt";
+        let line = "[PowerShell runtime, line 1, PermissionDenied, ReadError] Access to the path 'file.txt' is denied.";
+        let excerpt = format!("[stderr]\n{line}");
+        let receipt = simulate_receipt(cmd, 1, "", line, &excerpt, false);
+        assert_eq!(receipt.status, ToolStatus::Failed);
+        assert_eq!(receipt.meta["exit_code"], 1);
+        assert_eq!(
+            receipt.meta["windows_access_hint"],
+            json!(WindowsAccessHint::AccessDenied)
+        );
+        assert!(receipt.text.ends_with(&excerpt));
+        let quoted = simulate_receipt(cmd, 1, line, "", line, false);
+        assert!(quoted.meta.get("windows_access_hint").is_none());
     }
 
     fn scratch_fixture() -> (tempfile::TempDir, Arc<Mutex<Journal>>, String, String) {
@@ -1008,5 +1399,137 @@ mod tests {
         std::fs::write(dir.join(&name), "alpha line\nbravo line\nCHARLIE line\n").unwrap();
         let tampered = project_scratch(&call, &journal, &name, 1, 2).await;
         assert_eq!(tampered.status, ToolStatus::Rejected, "{tampered:?}");
+    }
+
+    #[test]
+    fn scratch_grep_long_lines_group_nearby_hits_and_bound_distant_excerpts() {
+        let body = format!(
+            "header\nhit early, hit nearby {}hit late\r\nhit next line",
+            "é".repeat(4_000)
+        );
+        let pattern = regex::Regex::new("hit").unwrap();
+        let mut found = ScratchSearch::default();
+        found.scan(&pattern, 3, Some("part"), &body);
+        assert_eq!(found.matches, 3);
+        assert!(!found.truncated);
+        assert_eq!(found.page.matches("[part ").count(), 1);
+        assert!(found
+            .page
+            .contains("line 2, read offset 2: hit early, hit nearby"));
+        assert!(found.page.contains("line 2, read offset 4:"));
+        assert!(found.page.contains("hit late"));
+        assert!(found.page.contains("line 3, read offset 5: hit next line"));
+
+        let mut limited = ScratchSearch::default();
+        limited.scan(&pattern, 1, None, &body);
+        assert_eq!(limited.matches, 1);
+        assert!(limited.truncated && !limited.page.contains("hit late"));
+
+        let mut exhausted = ScratchSearch {
+            rescan_bytes: RETAINED_CAP,
+            ..Default::default()
+        };
+        exhausted.scan(&pattern, 3, None, &body);
+        assert!(exhausted.truncated);
+        assert_eq!(exhausted.matches, 1);
+    }
+
+    #[test]
+    fn scratch_grep_long_lines_preserve_anchors_and_progress_past_empty_matches() {
+        let body = "界".repeat(32_000);
+        for pattern in ["^", r"\b界", "界+"] {
+            let mut found = ScratchSearch::default();
+            found.scan(&regex::Regex::new(pattern).unwrap(), 100, None, &body);
+            assert_eq!(found.matches, 1, "{pattern}");
+            assert!(!found.truncated);
+        }
+        let mut found = ScratchSearch::default();
+        found.scan(&regex::Regex::new("x*").unwrap(), 100, None, &body);
+        assert!(found.matches > 1 && found.matches < 100);
+        assert!(found.truncated && found.page.len() <= MAX_WINDOW);
+        assert!(found.page.contains("line 1, read offset 2:"));
+    }
+
+    #[test]
+    fn scratch_grep_episode_index_refuses_arbitrary_expansion() {
+        let index = "episode-0-17-000000000000000000000000.txt";
+        let a = "kepik-scratch://episode-part-0123456789abcdef01234567.txt";
+        let b = "kepik-scratch://episode-part-1123456789abcdef01234567.txt";
+        let body = format!("{a}\n{b}");
+        for other in [
+            "t42",
+            "episode-part",
+            "episode-old",
+            "episode-17-0",
+            "episode-00-17",
+        ] {
+            let handle = format!("{other}-000000000000000000000000.txt");
+            assert_eq!(episode_parts(&handle, &body), Ok(None));
+        }
+        assert_eq!(
+            episode_parts(index, r#"[{"text":"kepik-scratch://example"}]"#),
+            Ok(None)
+        );
+        for invalid in [
+            format!("{a}\n{a}"),
+            format!("{a}\n../events.jsonl"),
+            format!("{a}\nkepik-scratch://{index}"),
+            body.replace("episode-part-", "t42-"),
+            body.replace("episode-part-", "episode-part-../"),
+            body.replace("abcdef", "ABCDEF"),
+            (0..65)
+                .map(|i| format!("kepik-scratch://episode-part-{i:024x}.txt"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ] {
+            assert_eq!(episode_parts(index, &invalid), Err(INDEX_UNAVAILABLE));
+        }
+    }
+
+    #[test]
+    fn scratch_grep_episode_index_does_not_follow_deduplicated_nonpart_aliases() {
+        let (_home, journal, name, _) = scratch_fixture();
+        let journal = journal.lock().unwrap();
+        // Offload may reuse an earlier file with identical content. It is
+        // still readable directly but its tag cannot grant index expansion.
+        let alias = journal
+            .offload("episode-part", "alpha line\nbravo line\ncharlie line\n")
+            .unwrap();
+        assert_eq!(alias.file_name().unwrap().to_str(), Some(name.as_str()));
+        let other = journal.offload("episode-part", "another row\n").unwrap();
+        let body = format!(
+            "kepik-scratch://{name}\nkepik-scratch://{}",
+            other.file_name().unwrap().to_str().unwrap()
+        );
+        let index = journal.offload("episode-0-17", &body).unwrap();
+        let re = regex::Regex::new("alpha").unwrap();
+        let search =
+            |name| search_scratch(scratch_file(&journal, name).unwrap(), &re, 2, RETAINED_CAP);
+        assert_eq!(
+            search(index.file_name().unwrap().to_str().unwrap()).err(),
+            Some(INDEX_UNAVAILABLE)
+        );
+        assert_eq!(search(&name).unwrap().matches, 1);
+    }
+
+    #[test]
+    fn scratch_grep_episode_index_shares_one_byte_budget_and_checks_the_tail() {
+        let (_home, journal, _, _) = scratch_fixture();
+        let journal = journal.lock().unwrap();
+        let offload = |tag, body: &str| {
+            let file = journal.offload(tag, body).unwrap();
+            file.file_name().unwrap().to_str().unwrap().to_owned()
+        };
+        let a = offload("episode-part", "start\nstart\n");
+        let b = offload("episode-part", "finish\n");
+        let body = format!("kepik-scratch://{a}\nkepik-scratch://{b}");
+        let index = offload("episode-0-17", &body);
+        let cap = (body.len() + "start\nstart\nfinish\n".len()) as u64;
+        let re = regex::Regex::new("start").unwrap();
+        let search = |cap| search_scratch(scratch_file(&journal, &index).unwrap(), &re, 1, cap);
+        assert!(search(cap).unwrap().truncated);
+        assert_eq!(search(cap - 1).err(), Some(INDEX_UNAVAILABLE));
+        std::fs::remove_file(journal.session_dir().join("scratch").join(b)).unwrap();
+        assert_eq!(search(cap).err(), Some(INDEX_UNAVAILABLE));
     }
 }

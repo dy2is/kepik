@@ -129,7 +129,7 @@ impl ProtectedPathPolicy {
     /// Whether `path` matches a protected test, oracle, CI workflow, or
     /// quality-register surface.
     pub fn is_protected(&self, path: &str) -> bool {
-        let Some(canon) = canonicalize_relative_path(path) else {
+        let Some(canon) = canonical_key(path) else {
             return false;
         };
         if is_default_protected_canonical(&canon) {
@@ -154,13 +154,18 @@ pub fn is_protected_oracle_path(path: &str) -> bool {
 }
 
 fn is_default_protected_canonical(canon: &str) -> bool {
-    if canon == ".github/workflows" || canon.starts_with(".github/workflows/") {
-        return true;
-    }
-    if matches!(
-        canon,
-        "docs/research/slop/mechanism-register.json" | "docs/research/slop/symptom-matrix.json"
-    ) {
+    // An absolute key can name a file of the project. Look for the protected
+    // places below any directory, so that spelling never hides one.
+    let absolute = is_absolute_key(canon);
+    let below = |place: &str| {
+        canon == place
+            || canon.starts_with(&format!("{place}/"))
+            || (absolute && format!("{canon}/").contains(&format!("/{place}/")))
+    };
+    if below(".github/workflows")
+        || below("docs/research/slop/mechanism-register.json")
+        || below("docs/research/slop/symptom-matrix.json")
+    {
         return true;
     }
     let mut segments = canon.split('/');
@@ -208,6 +213,25 @@ pub fn canonicalize_relative_path(raw: &str) -> Option<String> {
         return None;
     }
     Some(segments.join("/"))
+}
+
+/// Identify a changed file. With machine file access a receipt can name a
+/// local absolute path (`C:/notes/a.md`, `/srv/a.md`), which is as certain as
+/// a relative one. Network shares and drive-relative paths stay unidentified.
+fn canonical_key(raw: &str) -> Option<String> {
+    let path = raw.replace('\\', "/");
+    let root = match path.as_bytes() {
+        [b'/', b'/', ..] => return None,
+        [b'/', ..] => 1,
+        [drive, b':', b'/', ..] if drive.is_ascii_alphabetic() => 3,
+        _ => return canonicalize_relative_path(raw),
+    };
+    let rest = canonicalize_relative_path(&path[root..])?;
+    Some(path[..root].to_ascii_uppercase() + &rest)
+}
+
+fn is_absolute_key(key: &str) -> bool {
+    key.starts_with('/') || key.as_bytes().get(1) == Some(&b':')
 }
 
 /// Per-path cumulative mutation entry inside a [`ChangeSet`].
@@ -263,9 +287,7 @@ impl ChangeSet {
                     uncertain_paths.insert(key);
                 }
                 MutationReceiptOutcome::Applied => {
-                    let Some(canon_path) =
-                        receipt.path.as_deref().and_then(canonicalize_relative_path)
-                    else {
+                    let Some(canon_path) = receipt.path.as_deref().and_then(canonical_key) else {
                         let key = uncertain_key(receipt.path.as_deref(), &receipt.call_id);
                         uncertain_paths.insert(key);
                         continue;
@@ -406,7 +428,7 @@ fn fold_mutation_kind(previous: MutationKind, next: MutationKind) -> MutationKin
 }
 
 fn uncertain_key(raw_path: Option<&str>, call_id: &str) -> String {
-    match raw_path.and_then(canonicalize_relative_path) {
+    match raw_path.and_then(canonical_key) {
         Some(canon) => canon,
         None => match raw_path.filter(|path| !path.trim().is_empty()) {
             Some(raw) => raw.to_owned(),
@@ -551,7 +573,7 @@ fn extract_mutation_receipts(events: &[JournalEvent]) -> Vec<MutationReceipt> {
         }
 
         if status == Some("succeeded") && executed == Some(true) && pending.action.is_some() {
-            let Some(canon_path) = path.as_deref().and_then(canonicalize_relative_path) else {
+            let Some(canon_path) = path.as_deref().and_then(canonical_key) else {
                 receipts.push(MutationReceipt::uncertain(pending.call_id, tool_name, path));
                 continue;
             };
@@ -1008,6 +1030,55 @@ mod tests {
                 "tests/new_test.rs",
             ]
         );
+    }
+
+    #[test]
+    fn a_settled_write_outside_the_project_is_certain() {
+        let changes = |path: &str, status: &str| {
+            ChangeSet::from_journal_events(&[
+                journal_event(
+                    "action",
+                    1,
+                    json!({"call_id": "c1", "tool": "write",
+                        "arguments": {"path": path, "content": "x"}}),
+                ),
+                journal_event(
+                    "tool_result",
+                    2,
+                    json!({"call_id": "c1", "tool": "write", "status": status, "executed": true}),
+                ),
+            ])
+        };
+        for (path, key) in [
+            (r"c:\notes\.\new\..\a.md", "C:/notes/a.md"),
+            ("/srv/notes/a.md", "/srv/notes/a.md"),
+        ] {
+            let settled = changes(path, "succeeded");
+            assert!(settled.is_clean(), "{path}");
+            assert_eq!(settled.touched_paths(), [key]);
+            assert!(!settled.has_protected_touches());
+            // The outcome still decides. An unknown one stays unknown.
+            let unknown = changes(path, "uncertain");
+            assert!(unknown.uncertain_paths.contains(key));
+            assert!(unknown.entries.is_empty());
+        }
+        for path in [
+            "C:a.md",
+            "//server/share/a.md",
+            r"\\?\C:\a.md",
+            "/../a.md",
+            "C:/",
+        ] {
+            assert!(changes(path, "succeeded").has_uncertain(), "{path}");
+        }
+        for path in [
+            r"C:\work\kepik\.github\workflows\ci.yml",
+            "/home/me/kepik/docs/research/slop/symptom-matrix.json",
+            "/home/me/kepik/tests/a.rs",
+            "C:/work/kepik/CLAUDE.md",
+        ] {
+            assert!(is_protected_oracle_path(path), "{path}");
+        }
     }
 
     #[test]

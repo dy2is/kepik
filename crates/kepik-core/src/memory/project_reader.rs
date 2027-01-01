@@ -1112,7 +1112,7 @@ mod tests {
     #[test]
     fn namespace_resolver_matches_python_slug_and_is_read_only() {
         let root = tempdir().unwrap();
-        let cwd = root.path().join("workspace/project");
+        let cwd = root.path().join("WorkSpace/Project");
         std::fs::create_dir_all(&cwd).unwrap();
         let home = root.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
@@ -1122,8 +1122,11 @@ mod tests {
             .unwrap()
             .to_string_lossy()
             .to_string();
+        // Windows keys hash a case-folded location, but the display stem keeps its case.
+        #[cfg(windows)]
+        let normalized = normalized.to_lowercase();
         let digest = format!("{:x}", Sha1::digest(normalized.as_bytes()));
-        let basename = "project";
+        let basename = "Project";
         assert_eq!(
             namespace.project_root,
             home.join("memory")

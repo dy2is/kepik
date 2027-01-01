@@ -59,3 +59,5 @@ pub use registry::{
 };
 pub use runtime::{RejectingToolHost, RuntimeToolHost, ToolHost};
 pub use sandbox::{NetworkMode, SandboxConfig, SandboxPlan, SandboxStatus, WindowsExecutionMode};
+#[cfg(windows)]
+pub(crate) use windows_exec::{check_single_link, windows_file_identity};

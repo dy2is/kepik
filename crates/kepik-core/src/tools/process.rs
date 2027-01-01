@@ -334,7 +334,7 @@ impl ProcessSupervisor {
         let (stdout, stderr) = setup.map_err(|error| {
             guard.terminate_sync();
             let _ = child.start_kill();
-            io::Error::other(SupervisionSetupError(error))
+            supervision_setup_error(error)
         })?;
         let process = Arc::new(BackgroundProcess {
             snapshot: Mutex::new(running),
@@ -592,6 +592,11 @@ impl BackgroundProcess {
 #[derive(Debug, thiserror::Error)]
 #[error("process started but supervision failed: {0}")]
 struct SupervisionSetupError(#[source] io::Error);
+
+/// Keep failures after spawn distinct from errors that prevented launch.
+pub(super) fn supervision_setup_error(error: io::Error) -> io::Error {
+    io::Error::other(SupervisionSetupError(error))
+}
 
 pub(super) fn started_before_error(error: &io::Error) -> bool {
     error

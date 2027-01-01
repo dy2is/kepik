@@ -138,9 +138,20 @@ async fn missing_catalog_limits_have_no_provenance() {
     let empty_entry = ModelEntry {
         id: "test-model".into(),
         context_length: None,
+        max_input_tokens: None,
         max_output_tokens: None,
     };
-    let catalogs: [&[ModelEntry]; 2] = [&[], std::slice::from_ref(&empty_entry)];
+    let zero_entry = ModelEntry {
+        id: "test-model".into(),
+        context_length: Some(0),
+        max_input_tokens: Some(0),
+        max_output_tokens: Some(0),
+    };
+    let catalogs: [&[ModelEntry]; 3] = [
+        &[],
+        std::slice::from_ref(&empty_entry),
+        std::slice::from_ref(&zero_entry),
+    ];
     for catalog in catalogs {
         let client = marker_script();
         let ProbeOutcome::Measured(profile) = probe_once(&client, "test-model", catalog).await
@@ -150,6 +161,27 @@ async fn missing_catalog_limits_have_no_provenance() {
         assert_eq!(profile.context_length, None);
         assert_eq!(profile.max_output_tokens, None);
         assert_eq!(profile.limits_source, None);
+        assert_eq!(client.0.requests().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn probe_uses_the_stricter_published_input_bound_without_inventing_output() {
+    for (context_length, max_output_tokens) in [(None, None), (Some(131072), Some(4096))] {
+        let entry = ModelEntry {
+            id: "test-model".into(),
+            context_length,
+            max_input_tokens: Some(8192),
+            max_output_tokens,
+        };
+        let client = marker_script();
+        let ProbeOutcome::Measured(profile) = probe_once(&client, "test-model", &[entry]).await
+        else {
+            panic!("the marker must yield a measured result");
+        };
+        assert_eq!(profile.context_length, Some(8192));
+        assert_eq!(profile.max_output_tokens, max_output_tokens);
+        assert_eq!(profile.limits_source.as_deref(), Some("provider catalog"));
         assert_eq!(client.0.requests().len(), 1);
     }
 }

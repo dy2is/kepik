@@ -947,6 +947,82 @@ async fn review_is_charged_to_turn_request_budget() {
     assert_eq!(events.last().unwrap().get("reason"), Some(&json!("budget")));
 }
 
+#[tokio::test]
+async fn turn_request_budget_guards_primary_retry_and_fresh_reviews() {
+    for (limit, malformed) in [(2, false), (3, true), (3, false)] {
+        let (main, _) = effects_turn("done").await;
+        let replies = match (limit, malformed) {
+            (2, _) => vec![],
+            (_, true) => vec![responses_answer("unreadable")],
+            _ => vec![review_contract(
+                "needs_work",
+                "check the result",
+                "inspect the fixture",
+            )],
+        };
+        let review = ScriptedProvider::start(replies).await;
+        let mut harness = ReviewHarness::new(
+            &main,
+            &review,
+            review::ReviewConfig {
+                fresh_review: true,
+                backoff_scale: 1.0,
+                ..base_config()
+            },
+            Some(TurnBudget {
+                max_steps: None,
+                max_requests: Some(limit),
+                max_seconds: None,
+            }),
+            None,
+            "command completed",
+            0,
+        );
+        harness.engine.set_seam_hook(|seam, _| {
+            assert_ne!(seam, "review_backoff", "an exhausted review cannot retry");
+        });
+        harness.run().await.0.unwrap();
+        assert_eq!(main.finish().await.len(), 2);
+        assert_eq!(review.finish().await.len(), (limit - 2) as usize);
+        let rows = harness.events();
+        assert_eq!(provider_request_count(&rows), 2);
+        let reviews = rows_with_kind(&rows, "review");
+        if limit == 2 {
+            assert!(
+                reviews.is_empty(),
+                "a local refusal never engaged a reviewer"
+            );
+            assert!(rows_with_kind(&rows, "note").iter().any(|row| row
+                .get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.contains("request budget"))));
+            assert_eq!(
+                rows.last().unwrap().get("reason"),
+                Some(&json!("unverified"))
+            );
+        } else {
+            assert_eq!(reviews.len(), 1);
+            assert!(reviews[0].get("fresh_verdict").is_none());
+            if malformed {
+                let error = reviews[0].get("review_error").unwrap().as_str().unwrap();
+                assert!(error.contains("attempt1"));
+                assert!(!error.contains("attempt2"));
+                assert_eq!(
+                    rows.last().unwrap().get("reason"),
+                    Some(&json!("unverified"))
+                );
+            } else {
+                // The primary verdict continues the turn. Even a failed
+                // extra fresh dispatch would increase this recorded count.
+                let budgets = rows_with_kind(&rows, "budget");
+                assert_eq!(budgets.len(), 1);
+                assert_eq!(budgets[0].get("requests"), Some(&json!(3)));
+                assert_eq!(rows.last().unwrap().get("reason"), Some(&json!("budget")));
+            }
+        }
+    }
+}
+
 // ---- 13. the second review in a turn returns static unverified ------------------
 
 #[tokio::test]

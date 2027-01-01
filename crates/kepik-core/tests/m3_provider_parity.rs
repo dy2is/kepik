@@ -147,13 +147,48 @@ async fn gemini_content_block_error_discards_pending_calls_and_is_redacted() {
         }),
         "{events:?}"
     );
-    assert!(events.iter().any(
-        |event| matches!(event, Ok(ProviderEvent::Error(message)) if message.contains("SAFETY"))
-    ));
+    // Error events start a retry before the engine reads a following verdict.
     assert!(matches!(
-        events.last(),
-        Some(Err(ProviderError::Incomplete(message))) if message.contains("reported an error")
+        &events[..],
+        [Err(ProviderError::Protocol(message))] if message.contains("SAFETY")
     ));
+}
+
+#[tokio::test]
+async fn gemini_signed_and_thinking_refusals_are_final() {
+    for (body, expected) in [
+        (
+            "data: {\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\",\"message\":\"Invalid thought_signature private-part\"}}\n\n",
+            "saved thinking",
+        ),
+        (
+            "data: {\"error\":{\"message\":\"Thinking level MINIMAL is not supported for this model\"}}\n\n",
+            "reasoning setting",
+        ),
+        (
+            "data: {\"promptFeedback\":{\"blockReason\":\"private-part\"}}\n\n",
+            "unknown reason",
+        ),
+    ] {
+        let events = collect(ProviderProtocol::Gemini, body).await;
+        assert!(matches!(&events[..], [Err(ProviderError::Protocol(message))]
+            if message.contains(expected) && !message.contains("private-part")));
+    }
+}
+
+#[tokio::test]
+async fn gemini_temporary_stream_errors_keep_the_provider_event() {
+    for body in [
+        "data: {\"error\":{\"code\":503,\"message\":\"thinkingConfig temporarily rejected\"}}\n\n",
+        "data: {\"error\":{\"status\":\"RESOURCE_EXHAUSTED\",\"message\":\"thinkingLevel temporarily rejected\"}}\n\n",
+        "data: {\"error\":{\"message\":\"Timeout checking thinkingLevel\"}}\n\n",
+        "data: {\"error\":{\"message\":\"Try later\"}}\n\n",
+    ] {
+        let events = collect(ProviderProtocol::Gemini, body).await;
+        assert!(matches!(&events[..], [
+            Ok(ProviderEvent::Error(_)), Err(ProviderError::Incomplete(_))
+        ]));
+    }
 }
 
 #[tokio::test]

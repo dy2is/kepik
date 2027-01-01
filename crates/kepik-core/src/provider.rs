@@ -13,19 +13,27 @@ use std::pin::Pin;
 use std::str::CharIndices;
 use std::time::Duration;
 use tokio::time::{timeout, Instant};
+use turn_reasoning::{BlockCollector, Habit, Kept, ReasoningCollector, TurnReasoning};
 
 mod accounts;
+pub mod chat_reasoning;
 pub use accounts::{AccountChoice, AccountLimit, AccountSelector};
 mod discovery;
 pub use discovery::{CatalogSource, DiscoveredModels};
+pub mod gemini;
+mod media;
+pub(crate) use media::MediaNotice;
+pub use media::{InputPolicy, MediaKind};
 mod native_catalog;
 mod plan;
 mod retry_after;
 mod sse;
 mod stateless;
+mod turn_reasoning;
 mod validation;
 pub use retry_after::RetryAfter;
 pub use stateless::ResponseHistory;
+pub use turn_reasoning::LearnedReasoning;
 
 #[cfg(test)]
 mod w134_chatgpt_preview_request_tests;
@@ -47,7 +55,8 @@ pub struct ChatMessage {
     /// Optional multimodal attachments (validated before transport for `role == "user"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media: Option<Vec<MediaPart>>,
-    /// Staged reasoning input. It is not replayed without a bound artifact.
+    /// Staged reasoning input, always refused. The reasoning of the current
+    /// turn is returned from the client's own record of the reply instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<String>,
     /// Staged opaque signature. This type has no issuing-route or block binding;
@@ -104,9 +113,7 @@ impl ReasoningEffort {
 /// Opt-in reasoning request configuration for a single turn. Each variant
 /// maps to a verified provider wire field; a route that cannot express the
 /// variant refuses it before transport rather than silently dropping it.
-/// This requests reasoning for the CURRENT turn only — replaying prior
-/// reasoning stays refused without a bound provider artifact (see
-/// [`validate_staged_message_fields`]); durable replay is a later gated phase.
+/// This requests reasoning for the CURRENT turn only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReasoningConfig {
     /// Discrete effort level: OpenAI Responses `reasoning.effort`; Anthropic
@@ -115,7 +122,13 @@ pub enum ReasoningConfig {
     /// Thinking-token budget: Anthropic `thinking.budget_tokens` (legacy
     /// enabled-thinking models); Gemini `thinkingConfig.thinkingBudget`.
     BudgetTokens(u64),
+    /// Level listed for this exact model on Chat Completions or Gemini (see
+    /// [`chat_reasoning::ReasoningControl`]).
+    ChatLevel(chat_reasoning::ReasoningLevel),
 }
+
+/// Shared by the request serializers, validation and the turn budget.
+pub(crate) const NATIVE_DEFAULT_OUTPUT_TOKENS: u64 = 8192;
 
 /// Per-request options that vary by turn: native tool schemas, the output
 /// token budget, and opt-in reasoning configuration. Defaults preserve the
@@ -155,9 +168,9 @@ pub struct RequestOptions {
 ///
 /// Deliberately unset (pending): legacy Claude budget models (peak budget
 /// needs output-budget planning), `claude-opus-4-5` (pre-4.6 thinking shape),
-/// every Gemini model (3/4 need the unimplemented `thinkingLevel` surface; 2.5
-/// budgets need output-budget planning), the OpenAI Chat route (refuses every
-/// reasoning variant), and all other unverified ids.
+/// the OpenAI Chat route, and all other unverified ids. Gemini levels have their
+/// own table in [`gemini::documented_levels`] and keep the model's default until
+/// the person picks one.
 pub fn verified_peak_reasoning(protocol: ProviderProtocol, model: &str) -> Option<ReasoningConfig> {
     match protocol {
         ProviderProtocol::Anthropic => match model {
@@ -171,9 +184,8 @@ pub fn verified_peak_reasoning(protocol: ProviderProtocol, model: &str) -> Optio
             "gpt-6-astra" | "gpt-6.1-sol" => Some(ReasoningConfig::Effort(ReasoningEffort::High)),
             _ => None,
         },
-        // Chat refuses every reasoning variant (unqualified gateway dialect);
-        // Gemini's verified thinkingLevel surface (3/4) is not implemented and
-        // 2.5 budgets need output-budget planning — both stay unset.
+        // Both send a level only when the person picked it from the model's
+        // own list. Nothing is raised to a peak for them.
         ProviderProtocol::OpenAi | ProviderProtocol::Gemini => None,
     }
 }
@@ -705,11 +717,42 @@ impl fmt::Display for ProviderError {
 
 impl Error for ProviderError {}
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RequestPurpose {
+    Task,
+    ContextReview,
+}
+
+#[derive(Debug, Serialize)]
+struct ReviewLimits {
+    reasoning_effort: &'static str,
+    max_tokens: u32,
+}
+
+impl RequestPurpose {
+    /// Only this exact route has been verified for both wire options.
+    /// A model name alone cannot qualify an arbitrary OpenAI-compatible host.
+    fn review_limits(
+        self,
+        url: &str,
+        model: &str,
+        options: &RequestOptions,
+    ) -> Option<ReviewLimits> {
+        (self == Self::ContextReview
+            && options.tools.is_empty()
+            && url == "https://api.experientiallabs.ai/v1/chat/completions"
+            && model == "deepseek-v4.1-flash-1214-uncensored")
+            .then_some(ReviewLimits {
+                reasoning_effort: "none",
+                max_tokens: 1200,
+            })
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct ChatRequest<'a> {
     model: &'a str,
-    #[serde(serialize_with = "serialize_chat_messages")]
-    messages: &'a [ChatMessage],
+    messages: Vec<Value>,
     stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     stream_options: Option<StreamOptions>,
@@ -722,6 +765,11 @@ struct ChatRequest<'a> {
     /// for every other model.
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_split: Option<bool>,
+    #[serde(flatten)]
+    review: Option<ReviewLimits>,
+    /// The chosen reasoning level under the field this service reads.
+    #[serde(flatten)]
+    reasoning: Map<String, Value>,
 }
 
 /// OpenAI Chat Completions tool declaration (plan §2.3: schemas only when the
@@ -742,15 +790,14 @@ fn openai_tool_schemas(tools: &[ToolSchema]) -> Vec<Value> {
         .collect()
 }
 
-// ChatMessage is Kern's provider-neutral history, not the Chat Completions
+// ChatMessage is the provider-neutral history, not the Chat Completions
 // wire schema. In particular, function arguments must be JSON-encoded text.
-// User media parts serialize as multimodal content blocks; non-user media and
-// staged reasoning fields are refused by validation before transport.
-fn serialize_chat_messages<S>(messages: &[ChatMessage], serializer: S) -> Result<S::Ok, S::Error>
-where
-    S: serde::Serializer,
-{
-    let messages = messages
+// `kept` finds what the service itself left on a reply of this turn.
+fn chat_messages(
+    messages: &[ChatMessage],
+    kept: impl Fn(&[ChatToolCall]) -> Option<std::sync::Arc<Kept>>,
+) -> Vec<Value> {
+    messages
         .iter()
         .map(|message| {
             let content = match &message.media {
@@ -762,14 +809,7 @@ where
                             "text": message.content,
                         }));
                     }
-                    for part in media {
-                        parts.push(serde_json::json!({
-                            "type": "image_url",
-                            "image_url": {
-                                "url": format!("data:{};base64,{}", part.media_type, part.data),
-                            },
-                        }));
-                    }
+                    parts.extend(media.iter().map(MediaPart::chat_part));
                     Value::Array(parts)
                 }
                 _ => Value::String(message.content.clone()),
@@ -794,14 +834,16 @@ where
                         })
                         .collect(),
                 );
+                if let Some(kept) = kept(calls) {
+                    kept.attach(&mut value);
+                }
             }
             if let Some(call_id) = &message.tool_call_id {
                 value["tool_call_id"] = Value::String(call_id.clone());
             }
             value
         })
-        .collect::<Vec<_>>();
-    messages.serialize(serializer)
+        .collect()
 }
 
 #[derive(Debug, Serialize)]
@@ -839,6 +881,30 @@ pub const MAX_MODEL_ID_CHARS: usize = 200;
 /// Upper bound on the catalog response body; a larger body is a protocol error.
 const MAX_MODEL_CATALOG_BYTES: usize = 8 * 1024 * 1024;
 
+/// A shared context window and separate input/output ceilings have different
+/// meanings. An input ceiling alone says nothing about the output allowance.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ModelLimits {
+    pub context_length: Option<u64>,
+    pub max_input_tokens: Option<u64>,
+    pub max_output_tokens: Option<u64>,
+    /// Estimate when there is no verified window. An estimate is neither
+    /// a hard output cap nor proof that input has its own token budget.
+    pub fallback_window: Option<u64>,
+}
+
+impl ModelLimits {
+    /// Upper bound on input before any shared-window output reservation.
+    pub fn window(self) -> Option<u64> {
+        [self.context_length, self.max_input_tokens]
+            .into_iter()
+            .flatten()
+            .filter(|n| *n > 0)
+            .min()
+            .or_else(|| self.fallback_window.filter(|n| *n > 0))
+    }
+}
+
 /// One provider catalog entry. Limits are present only when the provider
 /// reported a positive integer for them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -847,7 +913,20 @@ pub struct ModelEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_length: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u64>,
+}
+
+impl ModelEntry {
+    pub fn limits(&self) -> ModelLimits {
+        ModelLimits {
+            context_length: self.context_length.filter(|n| *n > 0),
+            max_input_tokens: self.max_input_tokens.filter(|n| *n > 0),
+            max_output_tokens: self.max_output_tokens.filter(|n| *n > 0),
+            ..Default::default()
+        }
+    }
 }
 
 /// A model id is an RPC target, not a display label: refuse empty, padded,
@@ -859,13 +938,40 @@ pub fn is_valid_catalog_model_id(id: &str) -> bool {
         && !id.chars().any(char::is_control)
 }
 
+/// Shorter keys are local placeholders, not secrets.
+const SHORT_KEY_BYTES: usize = 6;
+
+/// Short local placeholders often occur inside ordinary model names.
+fn echoes_credential(value: &str, key: &str) -> bool {
+    !key.is_empty() && (value == key || (key.len() >= SHORT_KEY_BYTES && value.contains(key)))
+}
+
+fn check_catalog_strings<'a>(
+    fields: impl IntoIterator<Item = &'a String>,
+    api_key: &str,
+) -> Result<(), ProviderError> {
+    if fields.into_iter().any(|s| echoes_credential(s, api_key)) {
+        return Err(ProviderError::Protocol(
+            "The model catalog repeated a credential. Its contents were withheld.".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn positive_limit(value: Option<&Value>) -> Option<u64> {
     // `as_u64` refuses booleans, floats, strings, and negative numbers,
     // matching Python's `isinstance(value, int) and value > 0` filter.
     value.and_then(Value::as_u64).filter(|value| *value > 0)
 }
 
-fn parse_model_catalog(json: &Value) -> Result<Vec<ModelEntry>, ProviderError> {
+/// Service facts from the same bounded response as the launcher's model list.
+/// Only normalized fields may leave discovery. No raw metadata is retained.
+pub struct ListedModels {
+    pub entries: Vec<ModelEntry>,
+    pub facts: BTreeMap<String, Value>,
+}
+
+fn parse_model_catalog(json: &Value) -> Result<ListedModels, ProviderError> {
     let data = json
         .get("data")
         .and_then(Value::as_array)
@@ -875,6 +981,7 @@ fn parse_model_catalog(json: &Value) -> Result<Vec<ModelEntry>, ProviderError> {
             ProviderError::Protocol("model catalog response has no data array".into())
         })?;
     let mut entries: Vec<ModelEntry> = Vec::new();
+    let mut facts = BTreeMap::new();
     for item in data {
         let Some(id) = item.get("id").and_then(Value::as_str) else {
             continue;
@@ -883,16 +990,38 @@ fn parse_model_catalog(json: &Value) -> Result<Vec<ModelEntry>, ProviderError> {
             continue;
         }
         let limits = discovery::extract_limits(item, false);
+        let mut row = discovery::describe(id, item, "", CatalogSource::Standard);
+        if let Some(fields) = row.as_object_mut() {
+            fields.retain(|name, _| {
+                matches!(
+                    name.as_str(),
+                    "vision"
+                        | "audio"
+                        | "video"
+                        | "file"
+                        | "tools"
+                        | "reasoning"
+                        | "reasoning_levels"
+                        | "reasoning_default"
+                        | "reasoning_field"
+                        | "reasoning_origin"
+                )
+            });
+            if !fields.is_empty() {
+                facts.insert(id.to_owned(), row);
+            }
+        }
         entries.push(ModelEntry {
             id: id.to_owned(),
-            context_length: limits.context_length.or(limits.max_input_tokens),
+            context_length: limits.context_length,
+            max_input_tokens: limits.max_input_tokens,
             max_output_tokens: limits.max_output_tokens,
         });
         if entries.len() == MAX_MODEL_CATALOG_ENTRIES {
             break;
         }
     }
-    Ok(entries)
+    Ok(ListedModels { entries, facts })
 }
 
 fn provider_http_client() -> Client {
@@ -919,10 +1048,15 @@ pub struct ProviderClient {
     exact_chat_base: bool,
     api_key: String,
     protocol: Option<ProviderProtocol>,
+    input_policy: InputPolicy,
     responses_storage_disabled: bool,
     explicit_prompt_cache_disabled: bool,
     responses_history: Option<ResponseHistory>,
     text_history: Option<stateless::TextHistory>,
+    tools_disabled: bool,
+    chat_reasoning: Option<(String, Option<chat_reasoning::ReasoningControl>)>,
+    turn_reasoning: TurnReasoning,
+    learned_reasoning: LearnedReasoning,
     /// Header deadline for streaming requests (D1). Production always uses
     /// [`STREAM_HEADERS_TIMEOUT`]; tests shorten it to prove the bound fires.
     headers_timeout: Duration,
@@ -937,10 +1071,15 @@ impl ProviderClient {
             exact_chat_base: false,
             api_key: api_key.into(),
             protocol: None,
+            input_policy: InputPolicy::default(),
             responses_storage_disabled: false,
             explicit_prompt_cache_disabled: false,
             responses_history: None,
             text_history: None,
+            tools_disabled: false,
+            chat_reasoning: None,
+            turn_reasoning: TurnReasoning::default(),
+            learned_reasoning: LearnedReasoning::default(),
             headers_timeout: STREAM_HEADERS_TIMEOUT,
         }
     }
@@ -957,10 +1096,15 @@ impl ProviderClient {
             exact_chat_base: false,
             api_key: api_key.into(),
             protocol: Some(protocol),
+            input_policy: InputPolicy::default(),
             responses_storage_disabled: false,
             explicit_prompt_cache_disabled: false,
             responses_history: None,
             text_history: None,
+            tools_disabled: false,
+            chat_reasoning: None,
+            turn_reasoning: TurnReasoning::default(),
+            learned_reasoning: LearnedReasoning::default(),
             headers_timeout: STREAM_HEADERS_TIMEOUT,
         }
     }
@@ -989,10 +1133,15 @@ impl ProviderClient {
             exact_chat_base: false,
             api_key,
             protocol: Some(protocol),
+            input_policy: InputPolicy::default(),
             responses_storage_disabled: false,
             explicit_prompt_cache_disabled: false,
             responses_history: None,
             text_history: None,
+            tools_disabled: false,
+            chat_reasoning: None,
+            turn_reasoning: TurnReasoning::default(),
+            learned_reasoning: LearnedReasoning::default(),
             headers_timeout: STREAM_HEADERS_TIMEOUT,
         })
     }
@@ -1004,6 +1153,12 @@ impl ProviderClient {
     /// Send `store: false` on OpenAI Responses requests. By default the field is omitted.
     pub fn with_responses_storage_disabled(mut self) -> Self {
         self.responses_storage_disabled = true;
+        self
+    }
+
+    /// Share what services taught about their reasoning fields across turns.
+    pub fn with_learned_reasoning(mut self, known: LearnedReasoning) -> Self {
+        self.learned_reasoning = known;
         self
     }
 
@@ -1036,15 +1191,19 @@ impl ProviderClient {
         model: &str,
         messages: Vec<ChatMessage>,
     ) -> Result<String, Box<dyn Error>> {
-        validate_staged_message_fields(&messages)?;
+        let messages = self
+            .prepare_media(ProviderProtocol::OpenAi, &messages)?
+            .unwrap_or(messages);
         let url = self.chat_endpoint("chat/completions");
         let body = ChatRequest {
             model,
-            messages: &messages,
+            messages: chat_messages(&messages, |_| None),
             stream: false,
             stream_options: None,
             tools: Vec::new(),
             reasoning_split: None,
+            review: None,
+            reasoning: Map::new(),
         };
         let mut request = self.client.post(url).json(&body);
         if !self.api_key.is_empty() {
@@ -1056,7 +1215,7 @@ impl ProviderClient {
             return Err(format!(
                 "API error status {}: {}",
                 status,
-                diagnostic_body(response).await
+                diagnostic_body(response, &self.api_key).await
             )
             .into());
         }
@@ -1087,6 +1246,11 @@ impl ProviderClient {
     /// so a base URL carrying credentials cannot leak through `Display`; the
     /// API key is only ever sent as a bearer header.
     pub async fn list_models(&self) -> Result<Vec<ModelEntry>, ProviderError> {
+        Ok(self.list_models_with_facts().await?.entries)
+    }
+
+    /// Keep model capabilities without another HTTP request.
+    pub async fn list_models_with_facts(&self) -> Result<ListedModels, ProviderError> {
         // Catalog probes must reject the same deterministic endpoint faults as
         // chat before constructing or dialing a request. The daemon catalog
         // also validates for its RPC-level `network_probed` classification,
@@ -1103,7 +1267,7 @@ impl ProviderClient {
             return Err(ProviderError::Http {
                 retry_after: None,
                 status: status.as_u16(),
-                body: diagnostic_body(response).await,
+                body: diagnostic_body(response, &self.api_key).await,
             });
         }
         if response
@@ -1127,7 +1291,9 @@ impl ProviderClient {
         }
         let json = serde_json::from_slice::<Value>(&body)
             .map_err(|_| ProviderError::Protocol("model catalog response is not JSON".into()))?;
-        parse_model_catalog(&json)
+        let models = parse_model_catalog(&json)?;
+        check_catalog_strings(models.entries.iter().map(|m| &m.id), &self.api_key)?;
+        Ok(models)
     }
 
     pub async fn stream_chat(
@@ -1184,6 +1350,11 @@ impl ProviderClient {
                 }
             }
         }
+    }
+
+    /// Keep the route's URL private when applying the local context target.
+    pub fn is_loopback_endpoint(&self) -> bool {
+        crate::engine::is_loopback_base_url(&self.base_url)
     }
 
     /// The protocol a request for `model` will actually use (explicit override,
@@ -1245,14 +1416,29 @@ impl ProviderClient {
         messages: Vec<ChatMessage>,
         options: &RequestOptions,
     ) -> Result<ProviderStream, ProviderError> {
-        validate_staged_message_fields(&messages)?;
+        self.stream_for_purpose(protocol, model, messages, options, RequestPurpose::Task)
+            .await
+    }
+
+    pub(crate) async fn stream_for_purpose(
+        &self,
+        protocol: ProviderProtocol,
+        model: String,
+        messages: Vec<ChatMessage>,
+        options: &RequestOptions,
+        purpose: RequestPurpose,
+    ) -> Result<ProviderStream, ProviderError> {
+        let messages = self.prepare_media(protocol, &messages)?.unwrap_or(messages);
         self.check_options(protocol, options)?;
         validate_endpoint(&self.base_url, &self.api_key)?;
         match protocol {
-            ProviderProtocol::OpenAi => self.stream_openai(model, messages, options).await,
+            ProviderProtocol::OpenAi => {
+                self.stream_openai(model, messages, options, purpose, None)
+                    .await
+            }
             ProviderProtocol::OpenAiResponses => {
                 validate_responses_tool_correlation(&messages)?;
-                self.stream_openai_responses(model, messages, options, None)
+                self.stream_openai_responses(model, messages, options, None, None)
                     .await
             }
             ProviderProtocol::Anthropic => self.stream_anthropic(model, messages, options).await,
@@ -1276,7 +1462,30 @@ impl ProviderClient {
         projected: &ProjectedRequest,
         options: &RequestOptions,
     ) -> Result<ProviderStream, ProviderError> {
-        validate_staged_message_fields(&projected.messages)?;
+        self.stream_chat_projected_with_notice(protocol, model, projected, options, None)
+            .await
+    }
+
+    pub(crate) async fn stream_chat_projected_with_notice(
+        &self,
+        protocol: ProviderProtocol,
+        model: String,
+        projected: &ProjectedRequest,
+        options: &RequestOptions,
+        notice: Option<&MediaNotice>,
+    ) -> Result<ProviderStream, ProviderError> {
+        let filtered;
+        let projected = if let Some(messages) = self.prepare_media(protocol, &projected.messages)? {
+            filtered = ProjectedRequest {
+                messages,
+                system: projected.system.clone(),
+                cache_breakpoints: projected.cache_breakpoints.clone(),
+            };
+            &filtered
+        } else {
+            projected
+        };
+        let media = notice.and_then(|n| n.watch(&projected.messages));
         self.check_options(protocol, options)?;
         validate_endpoint(&self.base_url, &self.api_key)?;
         match protocol {
@@ -1288,20 +1497,21 @@ impl ProviderClient {
             // roles.
             ProviderProtocol::OpenAi => {
                 let messages = prefixed_with_system(projected);
-                self.stream_openai(model, messages, options).await
+                self.stream_openai(model, messages, options, RequestPurpose::Task, media)
+                    .await
             }
             ProviderProtocol::OpenAiResponses => {
                 validate_responses_tool_correlation(&projected.messages)?;
                 let messages = prefixed_with_system(projected);
-                self.stream_openai_responses(model, messages, options, Some(projected))
+                self.stream_openai_responses(model, messages, options, Some(projected), media)
                     .await
             }
             ProviderProtocol::Anthropic => {
-                self.stream_anthropic_projected(model, projected, options)
+                self.stream_anthropic_projected(model, projected, options, media)
                     .await
             }
             ProviderProtocol::Gemini => {
-                self.stream_gemini_projected(model, projected, options)
+                self.stream_gemini_projected(model, projected, options, media)
                     .await
             }
         }
@@ -1312,41 +1522,90 @@ impl ProviderClient {
         model: String,
         messages: Vec<ChatMessage>,
         options: &RequestOptions,
+        purpose: RequestPurpose,
+        media: Option<media::SentMedia>,
     ) -> Result<ProviderStream, ProviderError> {
-        // Validation refuses every reasoning variant on this route; the guard
-        // keeps a bypassed gate from silently dropping the configuration.
-        if let Some(reasoning) = options.reasoning {
-            return Err(reasoning_route_refusal(ProviderProtocol::OpenAi, reasoning)
-                .expect("OpenAI Chat refuses every reasoning variant"));
-        }
         let url = self.chat_endpoint("chat/completions");
-        let body = ChatRequest {
+        let review = purpose.review_limits(&url, &model, options);
+        let reasoning = match options.reasoning {
+            Some(ReasoningConfig::ChatLevel(level)) if review.is_none() => {
+                self.chat_reasoning_body(&model, level)?
+            }
+            Some(other) => {
+                if let Some(refusal) = reasoning_route_refusal(ProviderProtocol::OpenAi, other) {
+                    return Err(refusal);
+                }
+                Map::new()
+            }
+            None => Map::new(),
+        };
+        let route = self.route_fingerprint(&model);
+        let turn = self.turn_reasoning.clone();
+        turn.clear_pending();
+        let projected = turn.projected(&model, &messages);
+        let mut messages = chat_messages(&messages, |calls| {
+            projected
+                .get(&calls.first()?.id)
+                .map(|(kept, _)| kept.clone())
+        });
+        self.learned_reasoning.apply(&route, &mut messages);
+        let mut body = ChatRequest {
             model: &model,
-            messages: &messages,
+            messages,
             stream: true,
             stream_options: Some(StreamOptions {
                 include_usage: true,
             }),
             tools: openai_tool_schemas(&options.tools),
             reasoning_split: requires_reasoning_split(&model).then_some(true),
+            review,
+            reasoning,
         };
-        let mut request = self.client.post(url).json(&body);
-        if !self.api_key.is_empty() {
-            request = request.bearer_auth(&self.api_key);
-        }
-        let response = self.send_streaming(request).await?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(http_status_error(response).await);
-        }
-        if is_html_response(&response) {
-            return Err(html_api_error(response).await);
-        }
-
+        // A service can refuse a reasoning field or insist on it. Follow its
+        // own words once, and remember them only if that request then works.
+        let mut lesson: Option<(Habit, ProviderError)> = None;
+        let response = loop {
+            let mut request = self.client.post(&url).json(&body);
+            if !self.api_key.is_empty() {
+                request = request.bearer_auth(&self.api_key);
+            }
+            let response = self.send_streaming(request).await?;
+            let status = response.status();
+            if status.is_success() {
+                if is_html_response(&response) {
+                    return Err(turn.protect(html_api_error(response, &self.api_key).await, None));
+                }
+                if let Some((habit, _)) = lesson {
+                    self.learned_reasoning.insert(&route, habit);
+                }
+                break response;
+            }
+            let head = ErrorHead::of(&response);
+            let error_body = read_http_error_body(response, HTTP_ERROR_BODY_TIMEOUT).await;
+            let invalid = matches!(status.as_u16(), 400 | 422) && head.retry_after.is_none();
+            let habit = error_body
+                .as_ref()
+                .ok()
+                .filter(|_| invalid)
+                .and_then(|error| Habit::from_error(&body.messages, error));
+            let error = turn.protect(head.into_error(error_body, &self.api_key), habit);
+            match (lesson.take(), habit) {
+                (Some((_, first)), _) if invalid => return Err(first),
+                (None, Some(habit)) => {
+                    habit.apply(&mut body.messages);
+                    lesson = Some((habit, error));
+                }
+                _ => return Err(error),
+            }
+        };
         let mut body_stream = response.bytes_stream();
+        let api_key = self.api_key.clone();
         let stream = try_stream! {
-            let mut raw_head = String::new();
+            let mut raw_head = Vec::new();
             let mut decoder = SseDecoder::new(requires_reasoning_split(&model));
+            decoder.media = media;
+            decoder.turn = Some(turn);
+            decoder.api_key = api_key;
             let mut saw_content = false;
             let mut last_content = Instant::now();
             loop {
@@ -1364,9 +1623,7 @@ impl ProviderClient {
                     })?;
                 let Some(chunk) = next else { break };
                 let chunk = chunk.map_err(ProviderError::transport)?;
-                if raw_head.len() < 1024 {
-                    raw_head.push_str(&String::from_utf8_lossy(&chunk));
-                }
+                collect_response_head(&mut raw_head, &chunk);
                 let decoded = decoder.feed(&chunk).map_err(ProviderError::Protocol)?;
                 // Any non-comment line sets `activity`; valid SSE comment
                 // heartbeats (`: keepalive`, `: ping`) reset the inactivity
@@ -1396,11 +1653,12 @@ impl ProviderClient {
                 // Python `_stream_openai`: a 200 response carrying an HTML
                 // error page under a mislabeled content-type is an API-layer
                 // error, not a truncated stream.
+                let raw_head = String::from_utf8_lossy(&raw_head);
                 if looks_like_html(&raw_head) {
                     Err(ProviderError::Http {
                         retry_after: None,
                         status: 200,
-                        body: summarize_error_body(&raw_head),
+                        body: turn_reasoning::diagnostic(decoder.turn.as_ref(), &http_diagnostic(&raw_head, &decoder.api_key)),
                     })?;
                 }
                 Err(ProviderError::Incomplete("stream ended without finish or [DONE]".into()))?;
@@ -1455,16 +1713,12 @@ impl ProviderClient {
                     || message.role != "user"
                     || message.media.as_ref().is_none_or(Vec::is_empty)
                 {
-                    content.push(serde_json::json!({"type": "input_text", "text": message.content}));
+                    content
+                        .push(serde_json::json!({"type": "input_text", "text": message.content}));
                 }
                 if message.role == "user" {
                     if let Some(media) = &message.media {
-                        for part in media {
-                            content.push(serde_json::json!({
-                                "type": "input_image",
-                                "image_url": format!("data:{};base64,{}", part.media_type, part.data),
-                            }));
-                        }
+                        content.extend(media.iter().map(MediaPart::responses_part));
                     }
                 }
                 serde_json::json!({
@@ -1522,6 +1776,7 @@ impl ProviderClient {
         messages: Vec<ChatMessage>,
         options: &RequestOptions,
         projected: Option<&ProjectedRequest>,
+        media: Option<media::SentMedia>,
     ) -> Result<ProviderStream, ProviderError> {
         let replay = self.responses_history.clone();
         let mut body = if let Some(history) = &replay {
@@ -1602,7 +1857,7 @@ impl ProviderClient {
         };
         let mut body_stream = response.bytes_stream();
         let stream = try_stream! {
-            let mut decoder = ResponsesSseDecoder{replay,..Default::default()};
+            let mut decoder = ResponsesSseDecoder{replay, media, ..Default::default()};
             let mut saw_content = false;
             let mut last_content = Instant::now();
             loop {
@@ -1645,6 +1900,71 @@ impl ProviderClient {
         Ok(Box::pin(stream))
     }
 
+    /// One assistant reply with its tool calls. The thinking blocks of this
+    /// turn go back exactly where the service put them.
+    fn anthropic_reply(kept: Option<&Kept>, text: &str, calls: &[ChatToolCall]) -> Vec<Value> {
+        let mut content: Vec<_> = calls
+            .iter()
+            .map(|call| {
+                serde_json::json!({
+                    "type": "tool_use",
+                    "id": call.id,
+                    "name": call.name,
+                    "input": call.arguments,
+                })
+            })
+            .collect();
+        if let Some(whole) = kept.and_then(|kept| kept.interleave(text, &content)) {
+            return whole;
+        }
+        if !text.is_empty() {
+            content.insert(0, serde_json::json!({"type": "text", "text": text}));
+        }
+        content
+    }
+
+    async fn send_anthropic(
+        &self,
+        url: &str,
+        mut body: Value,
+    ) -> Result<reqwest::Response, ProviderError> {
+        self.turn_reasoning.clear_pending();
+        let mut first = None;
+        loop {
+            let mut request = self
+                .client
+                .post(url)
+                .header("anthropic-version", "2023-06-01")
+                .json(&body);
+            if !self.api_key.is_empty() {
+                request = request.header("x-api-key", &self.api_key);
+            }
+            let response = self.send_streaming(request).await?;
+            if response.status().is_success() {
+                if first.is_some() {
+                    // Part of a chain is refused too: end it for the turn.
+                    self.turn_reasoning.stop();
+                }
+                return Ok(response);
+            }
+            let head = ErrorHead::of(&response);
+            let error = read_http_error_body(response, HTTP_ERROR_BODY_TIMEOUT).await;
+            let invalid = head.status == 400 && head.retry_after.is_none();
+            let blamed = invalid
+                && error
+                    .as_ref()
+                    .is_ok_and(|error| turn_reasoning::blames_thinking(error));
+            let error = self
+                .turn_reasoning
+                .protect(head.into_error(error, &self.api_key), None);
+            match first.take() {
+                Some(first) if invalid => return Err(first),
+                None if blamed && drop_thinking(&mut body) => first = Some(error),
+                _ => return Err(error),
+            }
+        }
+    }
+
     async fn stream_anthropic(
         &self,
         model: String,
@@ -1654,6 +1974,7 @@ impl ProviderClient {
         let url = format!("{}/v1/messages", self.base_url);
         let mut system = Vec::new();
         let mut converted: Vec<Value> = Vec::new();
+        let replay = self.turn_reasoning.projected(&model, &messages);
         for message in &messages {
             if message.role == "system" {
                 system.push(message.content.clone());
@@ -1671,18 +1992,12 @@ impl ProviderClient {
                     })],
                 );
             } else if let Some(tool_calls) = &message.tool_calls {
-                let mut content = Vec::new();
-                if !message.content.is_empty() {
-                    content.push(serde_json::json!({"type": "text", "text": message.content}));
-                }
-                for call in tool_calls {
-                    content.push(serde_json::json!({
-                        "type": "tool_use",
-                        "id": call.id,
-                        "name": call.name,
-                        "input": call.arguments,
-                    }));
-                }
+                let kept = tool_calls.first().and_then(|c| replay.get(&c.id));
+                let content = Self::anthropic_reply(
+                    kept.map(|(k, _)| k.as_ref()),
+                    &message.content,
+                    tool_calls,
+                );
                 if !content.is_empty() {
                     converted.push(serde_json::json!({"role": "assistant", "content": content}));
                 }
@@ -1704,7 +2019,7 @@ impl ProviderClient {
         }
         let mut body = serde_json::json!({
             "model": model,
-            "max_tokens": options.max_output_tokens.unwrap_or(8192),
+            "max_tokens": options.max_output_tokens.unwrap_or(NATIVE_DEFAULT_OUTPUT_TOKENS),
             "stream": true,
             "messages": converted,
         });
@@ -1732,32 +2047,33 @@ impl ProviderClient {
                 body["thinking"] = serde_json::json!({"type": "enabled", "budget_tokens": budget});
             }
             Some(ReasoningConfig::Effort(effort)) => {
-                body["thinking"] = serde_json::json!({"type": "adaptive"});
+                body["thinking"] = adaptive_thinking();
                 body["output_config"] = serde_json::json!({"effort": effort.wire_name()});
+            }
+            Some(ReasoningConfig::ChatLevel(_)) => {
+                return Err(chat_level_refusal());
             }
         }
 
-        let mut request = self
-            .client
-            .post(url)
-            .header("anthropic-version", "2023-06-01")
-            .json(&body);
-        if !self.api_key.is_empty() {
-            request = request.header("x-api-key", &self.api_key);
-        }
-        let response = self.send_streaming(request).await?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(http_status_error(response).await);
-        }
+        let summarized = body["thinking"]["display"] == "summarized";
+        let response = self.send_anthropic(&url, body).await?;
         if is_html_response(&response) {
-            return Err(html_api_error(response).await);
+            return Err(self
+                .turn_reasoning
+                .protect(html_api_error(response, &self.api_key).await, None));
         }
 
+        let turn = self.turn_reasoning.clone();
         let mut body_stream = response.bytes_stream();
+        let api_key = self.api_key.clone();
         let stream = try_stream! {
-            let mut raw_head = String::new();
-            let mut decoder = AnthropicSseDecoder::default();
+            let mut raw_head = Vec::new();
+            let mut decoder = AnthropicSseDecoder {
+                summarized,
+                turn: Some(turn),
+                api_key,
+                ..Default::default()
+            };
             let mut saw_content = false;
             let mut last_content = Instant::now();
             loop {
@@ -1774,9 +2090,7 @@ impl ProviderClient {
                     })?;
                 let Some(chunk) = next else { break };
                 let chunk = chunk.map_err(ProviderError::transport)?;
-                if raw_head.len() < 1024 {
-                    raw_head.push_str(&String::from_utf8_lossy(&chunk));
-                }
+                collect_response_head(&mut raw_head, &chunk);
                 let decoded = decoder.feed(&chunk).map_err(ProviderError::Protocol)?;
                 let has_activity = decoder.take_activity();
                 let has_heartbeat = decoder.take_heartbeat();
@@ -1794,196 +2108,8 @@ impl ProviderClient {
             for event in decoder.finish().map_err(ProviderError::Protocol)? {
                 yield event;
             }
-            let terminal = decoder.terminal_event(&raw_head)?;
+            let terminal = decoder.terminal_event(&String::from_utf8_lossy(&raw_head))?;
             yield terminal;
-        };
-        Ok(Box::pin(stream))
-    }
-
-    // Both entrypoints validate staged fields before this conversion. The
-    // projected system prompt has already been hoisted, so its remaining
-    // system rows are in-place harness notes and must stay in the transcript.
-    fn gemini_contents(
-        &self,
-        messages: &[ChatMessage],
-        projected: bool,
-    ) -> Result<Vec<Value>, ProviderError> {
-        let mut contents = Vec::new();
-        let messages = self.public_history(messages)?;
-        for message in messages.iter() {
-            if !projected && message.role == "system" {
-                continue;
-            }
-            if message.role == "tool" {
-                let name = message
-                    .tool_name
-                    .as_deref()
-                    .filter(|name| !name.is_empty())
-                    .or(message.tool_call_id.as_deref())
-                    .unwrap_or_default();
-                contents.push(
-                    serde_json::json!({"role":"user","parts":[{"functionResponse":{
-                        "name":name, "response":{"content":message.content}
-                    }}]}),
-                );
-                continue;
-            }
-            let mut parts = Vec::new();
-            let has_user_media = message.role == "user"
-                && message
-                    .media
-                    .as_ref()
-                    .is_some_and(|media| !media.is_empty());
-            if !message.content.is_empty() || (message.tool_calls.is_none() && !has_user_media) {
-                parts.push(serde_json::json!({"text":message.content}));
-            }
-            if has_user_media {
-                if let Some(media) = &message.media {
-                    for part in media {
-                        parts.push(serde_json::json!({
-                            "inlineData": {
-                                "mimeType": part.media_type,
-                                "data": part.data,
-                            }
-                        }));
-                    }
-                }
-            }
-            if let Some(calls) = &message.tool_calls {
-                parts.extend(calls.iter().map(|call| {
-                    serde_json::json!({"functionCall":{"name":call.name,"args":call.arguments}})
-                }));
-            }
-            let role = if message.role == "assistant" || message.tool_calls.is_some() {
-                "model"
-            } else {
-                "user"
-            };
-            contents.push(serde_json::json!({"role":role,"parts":parts}));
-        }
-        Ok(contents)
-    }
-
-    async fn stream_gemini(
-        &self,
-        model: String,
-        messages: Vec<ChatMessage>,
-        options: &RequestOptions,
-    ) -> Result<ProviderStream, ProviderError> {
-        let url = format!(
-            "{}/v1beta/models/{}:streamGenerateContent?alt=sse",
-            self.base_url,
-            urlencoding::encode(&model)
-        );
-        let contents = self.gemini_contents(&messages, false)?;
-        let system = messages
-            .iter()
-            .filter(|message| message.role == "system")
-            .map(|message| serde_json::json!({"text": message.content}))
-            .collect::<Vec<_>>();
-        let mut body = serde_json::json!({
-            "contents": contents,
-            "generationConfig": {"maxOutputTokens": options.max_output_tokens.unwrap_or(8192)},
-        });
-        if !options.tools.is_empty() {
-            body["tools"] = serde_json::json!([{
-                "functionDeclarations": options
-                    .tools
-                    .iter()
-                    .map(|tool| {
-                        serde_json::json!({
-                            "name": tool.name,
-                            "description": tool.description,
-                            "parameters": tool.input_schema,
-                        })
-                    })
-                    .collect::<Vec<_>>(),
-            }]);
-        }
-        if !system.is_empty() {
-            body["systemInstruction"] = serde_json::json!({"parts": system});
-        }
-        match options.reasoning {
-            None => {}
-            Some(ReasoningConfig::BudgetTokens(budget)) => {
-                body["generationConfig"]["thinkingConfig"] =
-                    serde_json::json!({"thinkingBudget": budget});
-            }
-            Some(unsupported) => {
-                return Err(
-                    reasoning_route_refusal(ProviderProtocol::Gemini, unsupported)
-                        .expect("Gemini refuses every non-budget reasoning variant"),
-                );
-            }
-        }
-        let mut request = self.client.post(url).json(&body);
-        if !self.api_key.is_empty() {
-            request = request.header("x-goog-api-key", &self.api_key);
-        }
-        let response = self.send_streaming(request).await?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(http_status_error(response).await);
-        }
-        if is_html_response(&response) {
-            return Err(html_api_error(response).await);
-        }
-
-        let mut body_stream = response.bytes_stream();
-        let stream = try_stream! {
-            let mut decoder = GeminiSseDecoder::default();
-            let mut raw_head = String::new();
-            let mut saw_content = false;
-            let mut last_content = Instant::now();
-            loop {
-                let wait = if saw_content {
-                    NEXT_CONTENT_STALL_TIMEOUT
-                } else {
-                    FIRST_CONTENT_STALL_TIMEOUT
-                };
-                let remaining = wait.saturating_sub(last_content.elapsed());
-                let next = timeout(remaining, body_stream.next()).await
-                    .map_err(|_| ProviderError::Stall {
-                        phase: if saw_content { "next content" } else { "first content" },
-                        seconds: wait.as_secs(),
-                    })?;
-                let Some(chunk) = next else { break };
-                let chunk = chunk.map_err(ProviderError::transport)?;
-                if raw_head.len() < 1024 {
-                    raw_head.push_str(&String::from_utf8_lossy(&chunk));
-                }
-                let decoded = decoder.feed(&chunk).map_err(ProviderError::Protocol)?;
-                let has_activity = decoder.take_activity();
-                let has_heartbeat = decoder.take_heartbeat();
-                if has_activity {
-                    saw_content = true;
-                    last_content = Instant::now();
-                } else if has_heartbeat {
-                    last_content = Instant::now();
-                }
-                for event in decoded { yield event; }
-                if decoder.complete || decoder.failed { break; }
-            }
-            for event in decoder.finish().map_err(ProviderError::Protocol)? { yield event; }
-            if decoder.failed {
-                // The provider reported its own terminal error; the typed
-                // stream error preserves the taxonomy (no fabricated success).
-                Err(ProviderError::Incomplete("Gemini stream reported an error".into()))?;
-            }
-            if !decoder.complete {
-                // An HTML error page under a mislabeled content-type is an
-                // API-layer error, not a truncated stream (same rule as the
-                // OpenAI/Anthropic adapters).
-                if looks_like_html(&raw_head) {
-                    Err(ProviderError::Http {
-                        retry_after: None,
-                        status: 200,
-                        body: summarize_error_body(&raw_head),
-                    })?;
-                }
-                Err(ProviderError::Incomplete("Gemini stream ended without finish reason".into()))?;
-            }
-            yield ProviderEvent::Done;
         };
         Ok(Box::pin(stream))
     }
@@ -2002,6 +2128,7 @@ impl ProviderClient {
         model: String,
         projected: &ProjectedRequest,
         options: &RequestOptions,
+        media: Option<media::SentMedia>,
     ) -> Result<ProviderStream, ProviderError> {
         let url = format!("{}/v1/messages", self.base_url);
         let mut converted: Vec<Value> = Vec::new();
@@ -2015,6 +2142,7 @@ impl ProviderClient {
             .map(|(index, _)| projected.cache_breakpoints.contains(&index))
             .collect();
 
+        let replay = self.turn_reasoning.projected(&model, &projected.messages);
         for (message, seat) in projected.messages.iter().zip(seat_at.iter()) {
             if message.role == "tool" {
                 // append_anthropic_user pushes the tool_result block into an
@@ -2041,18 +2169,12 @@ impl ProviderClient {
                 continue;
             }
             if let Some(tool_calls) = &message.tool_calls {
-                let mut content = Vec::new();
-                if !message.content.is_empty() {
-                    content.push(serde_json::json!({"type": "text", "text": message.content}));
-                }
-                for call in tool_calls {
-                    content.push(serde_json::json!({
-                        "type": "tool_use",
-                        "id": call.id,
-                        "name": call.name,
-                        "input": call.arguments,
-                    }));
-                }
+                let kept = tool_calls.first().and_then(|c| replay.get(&c.id));
+                let content = Self::anthropic_reply(
+                    kept.map(|(k, _)| k.as_ref()),
+                    &message.content,
+                    tool_calls,
+                );
                 if !content.is_empty() {
                     if *seat {
                         seat_marks.push((converted.len(), content.len() - 1));
@@ -2092,7 +2214,7 @@ impl ProviderClient {
 
         let mut body = serde_json::json!({
             "model": model,
-            "max_tokens": options.max_output_tokens.unwrap_or(8192),
+            "max_tokens": options.max_output_tokens.unwrap_or(NATIVE_DEFAULT_OUTPUT_TOKENS),
             "stream": true,
             "messages": converted,
         });
@@ -2138,7 +2260,9 @@ impl ProviderClient {
                 .and_then(Value::as_array_mut)
                 .and_then(|blocks| blocks.get_mut(block_index))
             {
-                block["cache_control"] = serde_json::json!({"type": "ephemeral"});
+                if !turn_reasoning::is_thinking(block) {
+                    block["cache_control"] = serde_json::json!({"type": "ephemeral"});
+                }
             }
         }
         match options.reasoning {
@@ -2147,32 +2271,34 @@ impl ProviderClient {
                 body["thinking"] = serde_json::json!({"type": "enabled", "budget_tokens": budget});
             }
             Some(ReasoningConfig::Effort(effort)) => {
-                body["thinking"] = serde_json::json!({"type": "adaptive"});
+                body["thinking"] = adaptive_thinking();
                 body["output_config"] = serde_json::json!({"effort": effort.wire_name()});
+            }
+            Some(ReasoningConfig::ChatLevel(_)) => {
+                return Err(chat_level_refusal());
             }
         }
 
-        let mut request = self
-            .client
-            .post(url)
-            .header("anthropic-version", "2023-06-01")
-            .json(&body);
-        if !self.api_key.is_empty() {
-            request = request.header("x-api-key", &self.api_key);
-        }
-        let response = self.send_streaming(request).await?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(http_status_error(response).await);
-        }
+        let summarized = body["thinking"]["display"] == "summarized";
+        let response = self.send_anthropic(&url, body).await?;
         if is_html_response(&response) {
-            return Err(html_api_error(response).await);
+            return Err(self
+                .turn_reasoning
+                .protect(html_api_error(response, &self.api_key).await, None));
         }
 
+        let turn = self.turn_reasoning.clone();
         let mut body_stream = response.bytes_stream();
+        let api_key = self.api_key.clone();
         let stream = try_stream! {
-            let mut raw_head = String::new();
-            let mut decoder = AnthropicSseDecoder::default();
+            let mut raw_head = Vec::new();
+            let mut decoder = AnthropicSseDecoder {
+                summarized,
+                media,
+                turn: Some(turn),
+                api_key,
+                ..Default::default()
+            };
             let mut saw_content = false;
             let mut last_content = Instant::now();
             loop {
@@ -2189,9 +2315,7 @@ impl ProviderClient {
                     })?;
                 let Some(chunk) = next else { break };
                 let chunk = chunk.map_err(ProviderError::transport)?;
-                if raw_head.len() < 1024 {
-                    raw_head.push_str(&String::from_utf8_lossy(&chunk));
-                }
+                collect_response_head(&mut raw_head, &chunk);
                 let decoded = decoder.feed(&chunk).map_err(ProviderError::Protocol)?;
                 let has_activity = decoder.take_activity();
                 let has_heartbeat = decoder.take_heartbeat();
@@ -2209,137 +2333,35 @@ impl ProviderClient {
             for event in decoder.finish().map_err(ProviderError::Protocol)? {
                 yield event;
             }
-            let terminal = decoder.terminal_event(&raw_head)?;
+            let terminal = decoder.terminal_event(&String::from_utf8_lossy(&raw_head))?;
             yield terminal;
-        };
-        Ok(Box::pin(stream))
-    }
-
-    /// F6a2 Gemini projected serializer. The genuine system prompt is hoisted
-    /// to `systemInstruction` ONLY; the legacy serializer hoists EVERY
-    /// projection `system` message (`stream_gemini`), and the projected layout
-    /// FILTERS instead: the IR `system`-role harness blocks (tools-text, known,
-    /// recall) flow through `contents` at position as `user` parts except the
-    /// work-state (already `user`), matching the F6-BRIEF role table.
-    async fn stream_gemini_projected(
-        &self,
-        model: String,
-        projected: &ProjectedRequest,
-        options: &RequestOptions,
-    ) -> Result<ProviderStream, ProviderError> {
-        let url = format!(
-            "{}/v1beta/models/{}:streamGenerateContent?alt=sse",
-            self.base_url,
-            urlencoding::encode(&model)
-        );
-        let contents = self.gemini_contents(&projected.messages, true)?;
-        let mut body = serde_json::json!({
-            "contents": contents,
-            "generationConfig": {"maxOutputTokens": options.max_output_tokens.unwrap_or(8192)},
-        });
-        if !options.tools.is_empty() {
-            body["tools"] = serde_json::json!([{
-                "functionDeclarations": options
-                    .tools
-                    .iter()
-                    .map(|tool| {
-                        serde_json::json!({
-                            "name": tool.name,
-                            "description": tool.description,
-                            "parameters": tool.input_schema,
-                        })
-                    })
-                    .collect::<Vec<_>>(),
-            }]);
-        }
-        if !projected.system.is_empty() {
-            body["systemInstruction"] = serde_json::json!({
-                "parts": [{"text": projected.system}]
-            });
-        }
-        match options.reasoning {
-            None => {}
-            Some(ReasoningConfig::BudgetTokens(budget)) => {
-                body["generationConfig"]["thinkingConfig"] =
-                    serde_json::json!({"thinkingBudget": budget});
-            }
-            Some(unsupported) => {
-                return Err(
-                    reasoning_route_refusal(ProviderProtocol::Gemini, unsupported)
-                        .expect("Gemini refuses every non-budget reasoning variant"),
-                );
-            }
-        }
-        let mut request = self.client.post(url).json(&body);
-        if !self.api_key.is_empty() {
-            request = request.header("x-goog-api-key", &self.api_key);
-        }
-        let response = self.send_streaming(request).await?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(http_status_error(response).await);
-        }
-        if is_html_response(&response) {
-            return Err(html_api_error(response).await);
-        }
-
-        let mut body_stream = response.bytes_stream();
-        let stream = try_stream! {
-            let mut decoder = GeminiSseDecoder::default();
-            let mut raw_head = String::new();
-            let mut saw_content = false;
-            let mut last_content = Instant::now();
-            loop {
-                let wait = if saw_content {
-                    NEXT_CONTENT_STALL_TIMEOUT
-                } else {
-                    FIRST_CONTENT_STALL_TIMEOUT
-                };
-                let remaining = wait.saturating_sub(last_content.elapsed());
-                let next = timeout(remaining, body_stream.next()).await
-                    .map_err(|_| ProviderError::Stall {
-                        phase: if saw_content { "next content" } else { "first content" },
-                        seconds: wait.as_secs(),
-                    })?;
-                let Some(chunk) = next else { break };
-                let chunk = chunk.map_err(ProviderError::transport)?;
-                if raw_head.len() < 1024 {
-                    raw_head.push_str(&String::from_utf8_lossy(&chunk));
-                }
-                let decoded = decoder.feed(&chunk).map_err(ProviderError::Protocol)?;
-                let has_activity = decoder.take_activity();
-                let has_heartbeat = decoder.take_heartbeat();
-                if has_activity {
-                    saw_content = true;
-                    last_content = Instant::now();
-                } else if has_heartbeat {
-                    last_content = Instant::now();
-                }
-                for event in decoded { yield event; }
-                if decoder.complete || decoder.failed { break; }
-            }
-            for event in decoder.finish().map_err(ProviderError::Protocol)? { yield event; }
-            if decoder.failed {
-                Err(ProviderError::Incomplete("Gemini stream reported an error".into()))?;
-            }
-            if !decoder.complete {
-                if looks_like_html(&raw_head) {
-                    Err(ProviderError::Http {
-                        retry_after: None,
-                        status: 200,
-                        body: summarize_error_body(&raw_head),
-                    })?;
-                }
-                Err(ProviderError::Incomplete("Gemini stream ended without finish reason".into()))?;
-            }
-            yield ProviderEvent::Done;
         };
         Ok(Box::pin(stream))
     }
 }
 
+/// Without `display`, current Claude models return empty thinking text.
+/// https://platform.claude.com/docs/en/build-with-claude/thinking
+fn adaptive_thinking() -> Value {
+    serde_json::json!({"type": "adaptive", "display": "summarized"})
+}
+
+/// Remove returned thinking blocks. False when there were none.
+fn drop_thinking(body: &mut Value) -> bool {
+    let mut dropped = false;
+    for message in body["messages"].as_array_mut().into_iter().flatten() {
+        if let Some(blocks) = message["content"].as_array_mut() {
+            let before = blocks.len();
+            blocks.retain(|block| !turn_reasoning::is_thinking(block));
+            dropped |= blocks.len() != before;
+        }
+    }
+    dropped
+}
+
 #[derive(Default)]
 struct SseDecoder {
+    media: Option<media::SentMedia>,
     frames: sse::Frames,
     assembler: OpenAiAssembler,
     finish_reason: Option<FinishReason>,
@@ -2347,6 +2369,9 @@ struct SseDecoder {
     refusal: Option<ProviderError>,
     had_candidate: bool,
     complete: bool,
+    /// Where a completed reply leaves the reasoning of its tool calls.
+    turn: Option<TurnReasoning>,
+    api_key: String,
     /// D3/P6: true when any non-blank, non-comment line arrived since the last
     /// `take_activity` — the stall-clock evidence Python's `_lines_with_stall`
     /// counts. `data:` framing (keepalive `data:` frames, empty-delta
@@ -2382,12 +2407,18 @@ enum AnthropicTerminal {
 
 #[derive(Default)]
 struct AnthropicSseDecoder {
+    summarized: bool,
+    media: Option<media::SentMedia>,
     frames: sse::Frames,
     tools: BTreeMap<usize, ToolAccumulator>,
     pending_tools: Vec<ToolCall>,
     finish_reason: Option<FinishReason>,
     conflicting_stop_reason: bool,
     terminal: Option<AnthropicTerminal>,
+    blocks: BlockCollector,
+    /// Where a completed reply leaves the reasoning of its tool calls.
+    turn: Option<TurnReasoning>,
+    api_key: String,
     /// D3/P6: non-comment line arrived since the last `take_activity`.
     activity: bool,
 }
@@ -2442,7 +2473,10 @@ impl AnthropicSseDecoder {
             None if looks_like_html(raw_head) => Err(ProviderError::Http {
                 retry_after: None,
                 status: 200,
-                body: summarize_error_body(raw_head),
+                body: turn_reasoning::diagnostic(
+                    self.turn.as_ref(),
+                    &http_diagnostic(raw_head, &self.api_key),
+                ),
             }),
             None => Err(ProviderError::Incomplete(
                 "Anthropic stream ended without message_stop".into(),
@@ -2456,6 +2490,9 @@ impl AnthropicSseDecoder {
         let Ok(value) = serde_json::from_str::<Value>(data) else {
             return Ok(());
         };
+        if let Some(media) = &self.media {
+            media.observe(&value);
+        }
         match value["type"].as_str().unwrap_or_default() {
             "message_start" => {
                 if let Some(usage) = value["message"].get("usage") {
@@ -2463,13 +2500,14 @@ impl AnthropicSseDecoder {
                         prompt_tokens: usage["input_tokens"].as_u64(),
                         completion_tokens: usage["output_tokens"].as_u64(),
                         total_tokens: None,
-                        raw: usage.clone(),
+                        raw: turn_reasoning::public_metadata(usage),
                     }));
                 }
             }
             "content_block_start" => {
+                let index = value["index"].as_u64().unwrap_or(0) as usize;
+                self.blocks.start(index, &value["content_block"]);
                 if value["content_block"]["type"] == "tool_use" {
-                    let index = value["index"].as_u64().unwrap_or(0) as usize;
                     let tool = &value["content_block"];
                     self.tools.insert(
                         index,
@@ -2484,6 +2522,10 @@ impl AnthropicSseDecoder {
             }
             "content_block_delta" => {
                 let index = value["index"].as_u64().unwrap_or(0) as usize;
+                if self.blocks.redacted(index) {
+                    return Ok(());
+                }
+                self.blocks.delta(index, &value["delta"]);
                 match value["delta"]["type"].as_str().unwrap_or_default() {
                     "text_delta" => {
                         // Python `_stream_anthropic` guards on truthiness
@@ -2501,16 +2543,7 @@ impl AnthropicSseDecoder {
                             output.push(ProviderEvent::Thinking {
                                 text: text.into(),
                                 signature: None,
-                                summary: false,
-                            });
-                        }
-                    }
-                    "signature_delta" => {
-                        if let Some(signature) = value["delta"]["signature"].as_str() {
-                            output.push(ProviderEvent::Thinking {
-                                text: String::new(),
-                                signature: Some(signature.into()),
-                                summary: false,
+                                summary: self.summarized,
                             });
                         }
                     }
@@ -2559,7 +2592,7 @@ impl AnthropicSseDecoder {
                         prompt_tokens: usage.get("input_tokens").and_then(Value::as_u64),
                         completion_tokens: usage.get("output_tokens").and_then(Value::as_u64),
                         total_tokens: None,
-                        raw: Value::Object(usage.clone()),
+                        raw: turn_reasoning::public_metadata(&value["usage"]),
                     }));
                 }
                 if let Some(reason) = value["delta"]["stop_reason"].as_str() {
@@ -2574,7 +2607,9 @@ impl AnthropicSseDecoder {
                         .as_ref()
                         .is_some_and(|previous| previous != &finish);
                     self.finish_reason = Some(finish.clone());
-                    output.push(ProviderEvent::FinishMetadata(value["delta"].clone()));
+                    output.push(ProviderEvent::FinishMetadata(
+                        turn_reasoning::public_metadata(&value["delta"]),
+                    ));
                     output.push(ProviderEvent::Finish(finish));
                 }
             }
@@ -2596,6 +2631,14 @@ impl AnthropicSseDecoder {
                 if !tools.is_empty() {
                     match self.finish_reason.as_ref() {
                         Some(FinishReason::ToolCalls) if !self.conflicting_stop_reason => {
+                            if let Some(turn) = &self.turn {
+                                if tools
+                                    .windows(2)
+                                    .all(|pair| pair[0].provider_index < pair[1].provider_index)
+                                {
+                                    turn.record(self.blocks.finish(), &tools);
+                                }
+                            }
                             output.extend(tools.into_iter().map(ProviderEvent::ToolCall));
                         }
                         // The wire can close after truncation. Preserve Length
@@ -2616,7 +2659,10 @@ impl AnthropicSseDecoder {
                 let message = value["error"]["message"]
                     .as_str()
                     .unwrap_or("Anthropic provider error");
-                output.push(ProviderEvent::Error(provider_error_message(message)));
+                output.push(ProviderEvent::Error(turn_reasoning::diagnostic(
+                    self.turn.as_ref(),
+                    &mask_credential(message, &self.api_key),
+                )));
             }
             _ => {}
         }
@@ -2667,6 +2713,16 @@ impl SseDecoder {
             // turn a partial response into an executable call.
             let finalized = self.assembler.finish_tools();
             let had_tools = !finalized.is_empty();
+            if let Some(turn) = &self.turn {
+                let calls = finalized.iter().filter_map(|event| match event {
+                    ProviderEvent::ToolCall(call) => Some(call),
+                    _ => None,
+                });
+                let indices: Vec<_> = calls.clone().map(|call| call.provider_index).collect();
+                if !indices.is_empty() {
+                    turn.record(self.assembler.reasoning.finish(&indices), calls);
+                }
+            }
             output.extend(finalized);
             if self.finish_reason.is_none() {
                 // Python accepts `[DONE]` as the completion boundary: pending
@@ -2705,6 +2761,9 @@ impl SseDecoder {
         if self.saw_error {
             return Ok(());
         }
+        if let Some(media) = &self.media {
+            media.observe(&value);
+        }
         if let Some(error) = value.get("error") {
             self.saw_error = true;
             self.refusal = usage_refusal(&value, None, self.had_candidate);
@@ -2715,7 +2774,10 @@ impl SseDecoder {
             let message = error["message"]
                 .as_str()
                 .unwrap_or("OpenAI stream reported an error");
-            output.push(ProviderEvent::Error(provider_error_message(message)));
+            output.push(ProviderEvent::Error(turn_reasoning::diagnostic(
+                self.turn.as_ref(),
+                &mask_credential(message, &self.api_key),
+            )));
             return Ok(());
         }
         // Even a provisional tool fragment or filtered control token makes
@@ -2745,6 +2807,7 @@ struct OpenAiAssembler {
     /// Whether any clean text was released this stream (the leaked-only
     /// verdict is `no clean text AND no tool calls`).
     had_text: bool,
+    reasoning: ReasoningCollector,
 }
 
 impl OpenAiAssembler {
@@ -2780,7 +2843,24 @@ impl OpenAiAssembler {
             })
             .unwrap_or(&Value::Null);
         let delta = &choice["delta"];
-        if let Some(text) = delta["content"].as_str().filter(|text| !text.is_empty()) {
+        let mut content = delta["content"].as_str().unwrap_or_default().to_owned();
+        // Some services put their reasoning and their answer in one list.
+        for chunk in delta["content"].as_array().into_iter().flatten() {
+            if chunk["type"] == "thinking" {
+                let text = self.reasoning.chunk(chunk);
+                if !text.is_empty() {
+                    events.push(ProviderEvent::Thinking {
+                        text,
+                        signature: None,
+                        summary: false,
+                    });
+                }
+            } else if chunk["type"] == "text" {
+                content.push_str(chunk["text"].as_str().unwrap_or_default());
+            }
+        }
+        if !content.is_empty() {
+            let text = content.as_str();
             let text = if let Some(minimax) = &mut self.minimax {
                 minimax.feed(text)
             } else {
@@ -2793,8 +2873,17 @@ impl OpenAiAssembler {
                 events.push(ProviderEvent::Text(text));
             }
         }
+        if let Some(details) = delta["reasoning_details"].as_array() {
+            self.reasoning.details(details);
+        }
+        if let Some(blocks) = delta["thinking_blocks"].as_array() {
+            self.reasoning.blocks(blocks);
+        }
+        let mut shown = false;
         for key in ["reasoning_content", "reasoning"] {
             if let Some(text) = delta[key].as_str().filter(|text| !text.is_empty()) {
+                self.reasoning.text(key, text);
+                shown = true;
                 events.push(ProviderEvent::Thinking {
                     text: text.to_owned(),
                     signature: delta
@@ -2807,6 +2896,24 @@ impl OpenAiAssembler {
                 break;
             }
         }
+        if !shown {
+            for entry in delta["reasoning_details"].as_array().into_iter().flatten() {
+                let (text, summary) = match entry["type"].as_str() {
+                    Some("reasoning.text") => (entry["text"].as_str().unwrap_or_default(), false),
+                    Some("reasoning.summary" | "summary") => {
+                        (entry["summary"].as_str().unwrap_or_default(), true)
+                    }
+                    _ => continue,
+                };
+                if !text.is_empty() {
+                    events.push(ProviderEvent::Thinking {
+                        text: text.to_owned(),
+                        signature: None,
+                        summary,
+                    });
+                }
+            }
+        }
         for (index, call) in delta["tool_calls"]
             .as_array()
             .into_iter()
@@ -2814,6 +2921,7 @@ impl OpenAiAssembler {
             .enumerate()
         {
             let provider_index = call["index"].as_u64().unwrap_or(index as u64) as usize;
+            self.reasoning.extra(provider_index, &call["extra_content"]);
             let accumulator = self.tools.entry(provider_index).or_default();
             // P8: a gateway repeating the full id/name per delta must not
             // concatenate it ("call_1call_1"); assign-if-nonempty, exactly
@@ -2832,7 +2940,9 @@ impl OpenAiAssembler {
             }
         }
         if let Some(reason) = choice["finish_reason"].as_str() {
-            events.push(ProviderEvent::FinishMetadata(choice.clone()));
+            events.push(ProviderEvent::FinishMetadata(
+                turn_reasoning::public_metadata(choice),
+            ));
             events.push(ProviderEvent::Finish(match reason {
                 "stop" => FinishReason::Stop,
                 "length" => FinishReason::Length,
@@ -2845,7 +2955,7 @@ impl OpenAiAssembler {
                 prompt_tokens: usage["prompt_tokens"].as_u64(),
                 completion_tokens: usage["completion_tokens"].as_u64(),
                 total_tokens: usage["total_tokens"].as_u64(),
-                raw: usage.clone(),
+                raw: turn_reasoning::public_metadata(usage),
             }));
         }
         events
@@ -2899,6 +3009,7 @@ fn finish_tools_events(tools: &mut BTreeMap<usize, ToolAccumulator>) -> Vec<Prov
 
 #[derive(Default)]
 struct GeminiSseDecoder {
+    media: Option<media::SentMedia>,
     frames: sse::Frames,
     /// Function calls seen so far. Gemini may spread `functionCall` parts over
     /// several chunks, and a truncated stream must never hand an executable
@@ -2906,10 +3017,12 @@ struct GeminiSseDecoder {
     /// route's successful terminal (`finishReason`), exactly like the other
     /// families' completion boundary.
     pending_tools: Vec<ToolCall>,
-    complete: bool,
-    /// The provider itself reported a terminal error (API/content taxonomy);
-    /// no tool call or `Done` may follow it.
-    failed: bool,
+    /// Every part of the reply as received, for the next steps of the turn.
+    parts: Vec<Value>,
+    turn: Option<TurnReasoning>,
+    api_key: String,
+    /// Yield text and usage from the final chunk before reporting its verdict.
+    terminal: Option<Result<(), ProviderError>>,
     /// D3/P6: non-comment line arrived since the last `take_activity`.
     activity: bool,
 }
@@ -2926,6 +3039,7 @@ impl GeminiSseDecoder {
 
 #[derive(Default)]
 struct ResponsesSseDecoder {
+    media: Option<media::SentMedia>,
     replay: Option<ResponseHistory>,
     frames: sse::Frames,
     complete: bool,
@@ -3040,6 +3154,9 @@ impl ResponsesSseDecoder {
             self.account_output = true;
             return Ok(());
         };
+        if let Some(media) = &self.media {
+            media.observe(&value);
+        }
         let frame = value["type"].as_str().unwrap_or_default();
         self.account_output |= !matches!(
             frame,
@@ -3274,53 +3391,103 @@ impl ResponsesSseDecoder {
 impl GeminiSseDecoder {
     fn feed(&mut self, mut bytes: &[u8]) -> Result<Vec<ProviderEvent>, String> {
         let mut output = Vec::new();
-        while let Some(data) = self.frames.next(&mut bytes, &mut self.activity)? {
-            self.consume_data(&data, &mut output)?;
+        while self.terminal.is_none() {
+            match self.frames.next(&mut bytes, &mut self.activity) {
+                Ok(Some(data)) => self.consume_data(&data, &mut output),
+                Ok(None) => break,
+                // Earlier frames in this read still count as text and usage.
+                Err(error) => self.fail(ProviderError::Protocol(error)),
+            }
         }
         Ok(output)
     }
 
     fn finish(&mut self) -> Result<Vec<ProviderEvent>, String> {
         let mut output = Vec::new();
-        if let Some(data) = self.frames.finish()? {
-            self.consume_data(&data, &mut output)?;
+        if self.terminal.is_none() {
+            if let Some(data) = self.frames.finish()? {
+                self.consume_data(&data, &mut output);
+            }
         }
         Ok(output)
     }
 
-    fn consume_data(&mut self, data: &str, output: &mut Vec<ProviderEvent>) -> Result<(), String> {
-        if self.complete || self.failed {
-            return Ok(());
-        }
-        // P6: non-JSON `data:` lines are framing noise, never terminal.
-        let Ok(value) = serde_json::from_str::<Value>(data) else {
-            return Ok(());
+    fn fail(&mut self, error: ProviderError) {
+        self.pending_tools.clear();
+        self.parts.clear();
+        self.terminal = Some(Err(error));
+    }
+
+    fn consume_data(&mut self, data: &str, output: &mut Vec<ProviderEvent>) {
+        // Keep-alive text is noise. A broken JSON container can hide an
+        // error or another call, so a later STOP cannot commit this batch.
+        let Ok(mut value) = serde_json::from_str::<Value>(data) else {
+            if data.trim_start().starts_with(['{', '[']) {
+                self.fail(ProviderError::Protocol(
+                    "Invalid Gemini response object".into(),
+                ));
+            }
+            return;
         };
+        gemini::drop_nulls(&mut value);
+        if let Some(media) = &self.media {
+            media.observe(&value);
+        }
+        // The engine consumes an Error event as a transient failure before
+        // reading any following verdict. A refusal needs a single typed error.
+        if let Some(refusal) = gemini::stream_refusal(&value) {
+            self.fail(ProviderError::Protocol(refusal));
+            return;
+        }
         // API taxonomy: a native Gemini error body is a provider error, never a
         // silent truncation. Surface its message (scrubbed, bounded) and stop:
         // no pending call may become executable after a terminal error.
         if let Some(error) = value.get("error") {
-            self.failed = true;
-            self.pending_tools.clear();
             let message = error["message"]
                 .as_str()
                 .unwrap_or("Gemini stream reported an error");
-            output.push(ProviderEvent::Error(provider_error_message(message)));
-            return Ok(());
-        }
-        // Content taxonomy: a safety block is a terminal content verdict, not a
-        // truncated transport. `promptFeedback.blockReason` replaces candidates.
-        if let Some(reason) = value["promptFeedback"]["blockReason"].as_str() {
-            self.failed = true;
-            self.pending_tools.clear();
-            output.push(ProviderEvent::Error(provider_error_message(&format!(
-                "Gemini content blocked: {reason}"
-            ))));
-            return Ok(());
+            // These parts have not reached STOP, so the turn cache cannot
+            // yet recognize an error that quotes one of their signatures.
+            let message = if self.parts.iter().any(|part| {
+                part["thoughtSignature"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty() && message.contains(s))
+            }) {
+                "Gemini rejected the signed response.".to_owned()
+            } else {
+                gemini::stream_error(self.turn.as_ref(), &mask_credential(message, &self.api_key))
+            };
+            output.push(ProviderEvent::Error(message));
+            self.fail(ProviderError::Incomplete(
+                "Gemini stream reported an error".into(),
+            ));
+            return;
         }
         let candidate = &value["candidates"][0];
-        let content = &candidate["content"];
-        for part in content["parts"].as_array().into_iter().flatten() {
+        // Usage-only frames and a bare STOP are valid. A malformed part
+        // must never look like an empty continuation of the previous batch.
+        let parts = candidate["content"].get("parts");
+        if !value.is_object()
+            || value.get("candidates").is_some_and(|v| !v.is_array())
+            || value["candidates"].get(0).is_some_and(|v| !v.is_object())
+            || candidate.get("content").is_some_and(|v| !v.is_object())
+            || candidate
+                .get("finishReason")
+                .is_some_and(|v| !v.is_string())
+            || parts.is_some_and(|v| {
+                v.as_array()
+                    .is_none_or(|a| !a.iter().all(gemini::valid_part))
+            })
+        {
+            self.fail(ProviderError::Protocol(
+                "Invalid Gemini response structure".into(),
+            ));
+            return;
+        }
+        for part in parts.and_then(Value::as_array).into_iter().flatten() {
+            if self.turn.is_some() {
+                self.parts.push(part.clone());
+            }
             if let Some(text) = part["text"].as_str() {
                 if part["thought"].as_bool().unwrap_or(false) {
                     output.push(ProviderEvent::Thinking {
@@ -3329,20 +3496,34 @@ impl GeminiSseDecoder {
                         // Native Gemini uses thought-marked parts for summaries.
                         summary: true,
                     });
-                } else {
+                } else if !text.is_empty() {
+                    // A signature can arrive alone on an empty text.
                     output.push(ProviderEvent::Text(text.to_owned()));
                 }
             }
             if let Some(call) = part.get("functionCall") {
-                // Preserve the provider identity exactly. Gemini's optional
-                // IDs still need an explicit continuation policy upstream.
+                let Some(name) = call["name"].as_str().filter(|name| !name.trim().is_empty())
+                else {
+                    self.fail(ProviderError::Protocol(
+                        "Gemini returned an unnamed tool call".into(),
+                    ));
+                    return;
+                };
                 let provider_index = self.pending_tools.len();
-                let id = call["id"].as_str().unwrap_or_default().to_owned();
+                // Google's ID is optional and the engine needs one. This one
+                // stays in Kepik: the next request returns the kept part.
+                let id = call["id"]
+                    .as_str()
+                    .filter(|id| !id.trim().is_empty())
+                    .map_or_else(
+                        || format!("local-{}", uuid::Uuid::new_v4().simple()),
+                        str::to_owned,
+                    );
                 let (arguments, args_repaired, error) =
                     normalize_tool_arguments_value(call.get("args"));
                 self.pending_tools.push(ToolCall {
                     id,
-                    name: call["name"].as_str().unwrap_or_default().to_owned(),
+                    name: name.to_owned(),
                     arguments,
                     provider_index,
                     args_repaired,
@@ -3354,34 +3535,57 @@ impl GeminiSseDecoder {
         if let Some(usage) = value.get("usageMetadata") {
             output.push(ProviderEvent::Usage(Usage {
                 prompt_tokens: usage["promptTokenCount"].as_u64(),
-                completion_tokens: usage["candidatesTokenCount"].as_u64(),
+                // Google reports thinking apart from the visible answer. Both
+                // are billed as output, as other services count them.
+                completion_tokens: ["candidatesTokenCount", "thoughtsTokenCount"]
+                    .iter()
+                    .filter_map(|key| usage[*key].as_u64())
+                    .reduce(u64::saturating_add),
                 total_tokens: usage["totalTokenCount"].as_u64(),
-                raw: usage.clone(),
+                raw: turn_reasoning::public_metadata(usage),
             }));
         }
         if let Some(reason) = candidate["finishReason"].as_str() {
-            self.complete = true;
+            // The engine accepts Other with partial text. Only documented
+            // content filters qualify for that policy on this route.
+            let finish = match reason {
+                "" | "FINISH_REASON_UNSPECIFIED" => return,
+                "STOP" if !self.pending_tools.is_empty() => FinishReason::ToolCalls,
+                "STOP" => FinishReason::Stop,
+                "MAX_TOKENS" | "CONTINUATION" => FinishReason::Length,
+                "SAFETY"
+                | "RECITATION"
+                | "LANGUAGE"
+                | "BLOCKLIST"
+                | "PROHIBITED_CONTENT"
+                | "SPII"
+                | "IMAGE_SAFETY"
+                | "IMAGE_PROHIBITED_CONTENT"
+                | "IMAGE_RECITATION"
+                | "ESCALATION" => FinishReason::Other(reason.to_owned()),
+                _ => {
+                    self.fail(ProviderError::Protocol(gemini::finish_error(reason).into()));
+                    return;
+                }
+            };
+            self.terminal = Some(Ok(()));
             // The finish chunk is the successful completion boundary. Gemini
             // reports STOP even when the candidate carries function calls, so
             // calls are committed only on STOP; MAX_TOKENS/safety/etc. discard
             // pending calls and preserve the abnormal finish instead.
-            let had_tools = reason == "STOP" && !self.pending_tools.is_empty();
             let tools = std::mem::take(&mut self.pending_tools);
-            if had_tools {
+            if finish == FinishReason::ToolCalls {
+                if let Some(turn) = &self.turn {
+                    turn.record(Kept::Gemini(std::mem::take(&mut self.parts)), &tools);
+                }
                 output.extend(tools.into_iter().map(ProviderEvent::ToolCall));
             }
             // Keep the raw candidate and its Parts out of portable finish metadata.
             output.push(ProviderEvent::FinishMetadata(
                 serde_json::json!({"finishReason": reason}),
             ));
-            output.push(ProviderEvent::Finish(match reason {
-                "STOP" if had_tools => FinishReason::ToolCalls,
-                "STOP" => FinishReason::Stop,
-                "MAX_TOKENS" => FinishReason::Length,
-                other => FinishReason::Other(other.to_owned()),
-            }));
+            output.push(ProviderEvent::Finish(finish));
         }
-        Ok(())
     }
 }
 
@@ -3420,16 +3624,7 @@ fn anthropic_user_blocks(message: &ChatMessage) -> Vec<Value> {
     }
     if message.role == "user" {
         if let Some(media) = &message.media {
-            for part in media {
-                blocks.push(serde_json::json!({
-                    "type": "image",
-                    "source": {
-                        "type": "base64",
-                        "media_type": part.media_type,
-                        "data": part.data,
-                    }
-                }));
-            }
+            blocks.extend(media.iter().map(MediaPart::anthropic_part));
         }
     }
     blocks
@@ -3445,7 +3640,7 @@ fn last_block_coordinate(converted: &[Value]) -> Option<(usize, usize)> {
     Some((converted.len() - 1, blocks.len().saturating_sub(1)))
 }
 
-/// Preserve user images through the context pipeline. Invalid media stays
+/// Preserve user media through the context pipeline. Invalid media stays
 /// visible to the request validator so it cannot be silently discarded.
 pub(crate) fn media_from_projection_value(v: &Value) -> Vec<MediaPart> {
     let items: &[Value] = match v {
@@ -3491,10 +3686,6 @@ fn prefixed_with_system(projected: &ProjectedRequest) -> Vec<ChatMessage> {
     messages
 }
 
-async fn http_status_error(response: reqwest::Response) -> ProviderError {
-    http_status_error_with_timeout(response, HTTP_ERROR_BODY_TIMEOUT).await
-}
-
 fn usage_refusal(value: &Value, status: Option<u16>, started: bool) -> Option<ProviderError> {
     let evidence = accounts::account_limit(value, status);
     let code = if evidence == Some(AccountLimit::OpenRouterCredits) {
@@ -3509,47 +3700,75 @@ fn usage_refusal(value: &Value, status: Option<u16>, started: bool) -> Option<Pr
     })
 }
 
+#[cfg(test)]
 async fn http_status_error_with_timeout(
     response: reqwest::Response,
     body_timeout: Duration,
 ) -> ProviderError {
-    let status = response.status().as_u16();
-    let origin = response.url().clone();
-    let retry_after = RetryAfter::from_headers(response.headers());
-    let summary = match read_http_error_body(response, body_timeout).await {
-        Ok(body) => {
-            if matches!(status, 402 | 429) && body.len() < MAX_HTTP_ERROR_BODY_BYTES {
-                if let Ok(value) = serde_json::from_slice::<Value>(&body) {
-                    if accounts::vendor_balance(&origin, status, &value) {
-                        return ProviderError::UsageLimit {
-                            status: Some(status),
-                            code: "credit_balance_exhausted",
-                            limit: Some(AccountLimit::CreditBalance),
-                        };
-                    }
-                    if let Some(error) = usage_refusal(&value, Some(status), false) {
-                        return error;
+    let head = ErrorHead::of(&response);
+    head.into_error(read_http_error_body(response, body_timeout).await, "")
+}
+
+/// What an error response says before its body is read.
+struct ErrorHead {
+    status: u16,
+    origin: reqwest::Url,
+    retry_after: Option<RetryAfter>,
+}
+
+impl ErrorHead {
+    fn of(response: &reqwest::Response) -> Self {
+        Self {
+            status: response.status().as_u16(),
+            origin: response.url().clone(),
+            retry_after: RetryAfter::from_headers(response.headers()),
+        }
+    }
+
+    fn into_error(self, body: Result<Vec<u8>, String>, api_key: &str) -> ProviderError {
+        let Self {
+            status,
+            origin,
+            retry_after,
+        } = self;
+        let summary = match body {
+            Ok(body) => {
+                if matches!(status, 402 | 429) && body.len() < MAX_HTTP_ERROR_BODY_BYTES {
+                    if let Ok(value) = serde_json::from_slice::<Value>(&body) {
+                        if accounts::vendor_balance(&origin, status, &value) {
+                            return ProviderError::UsageLimit {
+                                status: Some(status),
+                                code: "credit_balance_exhausted",
+                                limit: Some(AccountLimit::CreditBalance),
+                            };
+                        }
+                        if let Some(error) = usage_refusal(&value, Some(status), false) {
+                            return error;
+                        }
                     }
                 }
+                http_diagnostic(&String::from_utf8_lossy(&body), api_key)
             }
-            summarize_error_body(&String::from_utf8_lossy(&body))
+            Err(summary) => summary,
+        };
+        ProviderError::Http {
+            retry_after,
+            status,
+            body: summary,
         }
-        Err(summary) => summary,
-    };
-    ProviderError::Http {
-        retry_after,
-        status,
-        body: summary,
     }
 }
 
 // Catalog, fallback chat and HTML errors are diagnostics only. A partial
 // response must never be treated as evidence for an account switch.
-async fn diagnostic_body(response: reqwest::Response) -> String {
+async fn diagnostic_body(response: reqwest::Response, api_key: &str) -> String {
     match read_http_error_body(response, HTTP_ERROR_BODY_TIMEOUT).await {
         Ok(body) => {
-            let mut summary = summarize_error_body(&String::from_utf8_lossy(&body));
-            if body.len() == MAX_HTTP_ERROR_BODY_BYTES && !summary.ends_with("[truncated]") {
+            let mut summary = http_diagnostic(&String::from_utf8_lossy(&body), api_key);
+            if api_key.is_empty()
+                && body.len() == MAX_HTTP_ERROR_BODY_BYTES
+                && !summary.ends_with("[truncated]")
+            {
                 summary.push_str(" [read limit reached]");
             }
             summary
@@ -3582,7 +3801,7 @@ async fn read_http_error_body(
     }
 }
 
-fn responses_error_code(envelope: &Value) -> Option<&'static str> {
+pub(crate) fn responses_error_code(envelope: &Value) -> Option<&'static str> {
     // Only constants can reach diagnostics. Messages, parameters and unknown
     // codes can contain echoed user data. Never infer retryability from prose.
     const KNOWN: &[&str] = &[
@@ -3663,11 +3882,11 @@ fn is_html_response(response: &reqwest::Response) -> bool {
 /// Typed API error for a 200 response whose body is an HTML error page: the
 /// status is authoritative, the page gist is bounded and redacted, and no SSE
 /// parser ever sees the markup. Python reports the same as `stage=api`.
-async fn html_api_error(response: reqwest::Response) -> ProviderError {
+async fn html_api_error(response: reqwest::Response, api_key: &str) -> ProviderError {
     ProviderError::Http {
         retry_after: None,
         status: response.status().as_u16(),
-        body: diagnostic_body(response).await,
+        body: diagnostic_body(response, api_key).await,
     }
 }
 
@@ -3675,6 +3894,12 @@ async fn html_api_error(response: reqwest::Response) -> ProviderError {
 /// structured `delta.tool_calls` instead of leaking raw native tool-call
 /// tokens into `delta.content` (Python: `"minimax" in model or "mimo" in
 /// model`, case-insensitive).
+fn chat_level_refusal() -> ProviderError {
+    ProviderError::Configuration(
+        "This reasoning level belongs to Chat Completions and Gemini connections.".into(),
+    )
+}
+
 fn requires_reasoning_split(model: &str) -> bool {
     let model = model.to_ascii_lowercase();
     model.contains("minimax") || model.contains("mimo")
@@ -3910,15 +4135,12 @@ fn is_valid_base64_payload(data: &str) -> bool {
     stripped_len >= 4 && stripped_len.is_multiple_of(4)
 }
 
-pub(crate) fn is_valid_image_media_part(part: &MediaPart) -> bool {
-    matches!(
-        part.media_type.as_str(),
-        "image/png" | "image/jpeg" | "image/webp" | "image/gif"
-    ) && is_valid_base64_payload(&part.data)
+fn is_valid_media_part(part: &MediaPart) -> bool {
+    MediaKind::of(&part.media_type).is_some() && is_valid_base64_payload(&part.data)
 }
 
 /// Refuse staged message fields that no adapter can project losslessly.
-/// User messages may carry validated image `MediaPart`s; non-user media and
+/// User messages may carry validated `MediaPart`s. Non-user media and
 /// invalid/empty payloads are refused before transport without echoing values.
 fn validate_staged_message_fields(messages: &[ChatMessage]) -> Result<(), ProviderError> {
     for message in messages {
@@ -3929,7 +4151,10 @@ fn validate_staged_message_fields(messages: &[ChatMessage]) -> Result<(), Provid
                         .into(),
                 ));
             }
-            if media.is_empty() || !media.iter().all(is_valid_image_media_part) {
+            if media.is_empty()
+                || message.tool_calls.is_some()
+                || !media.iter().all(is_valid_media_part)
+            {
                 return Err(ProviderError::Configuration(
                     "invalid or unsupported media attachments in user message".into(),
                 ));
@@ -3991,8 +4216,9 @@ fn validate_responses_tool_correlation(messages: &[ChatMessage]) -> Result<(), P
 /// Refuse request options whose wire meaning is not verified for the route.
 /// An OpenAI Chat budget would have to choose between `max_tokens` (rejected by
 /// o-series) and `max_completion_tokens` (not accepted by every compatible
-/// gateway); Responses and Gemini tool continuations are not qualified, so
-/// advertising schemas there would promise a workflow the route cannot finish.
+/// gateway); Responses without a stateless history cannot continue a tool
+/// batch, so advertising schemas there would promise a workflow the route
+/// cannot finish.
 /// Reasoning variants follow the same policy (see [`validate_reasoning_config`]).
 fn validate_request_options(
     protocol: ProviderProtocol,
@@ -4009,11 +4235,7 @@ fn validate_request_options(
                 .into(),
         ));
     }
-    if matches!(
-        protocol,
-        ProviderProtocol::OpenAiResponses | ProviderProtocol::Gemini
-    ) && !options.tools.is_empty()
-    {
+    if protocol == ProviderProtocol::OpenAiResponses && !options.tools.is_empty() {
         return Err(ProviderError::Configuration(
             "native tool schemas are unsupported on this provider route until its tool continuation is qualified"
                 .into(),
@@ -4030,13 +4252,19 @@ fn validate_request_options(
 /// serializers so a bypassed validation gate can still never silently drop
 /// the configuration. OpenAI Chat serves arbitrary compatible gateways whose
 /// reasoning dialect is unqualified (the same policy as its output-budget
-/// refusal); Responses has no verified token-budget field; Gemini has no
-/// verified effort field.
+/// refusal); Responses has no verified token-budget field; Gemini takes its own
+/// levels instead of an effort.
 fn reasoning_route_refusal(
     protocol: ProviderProtocol,
     reasoning: ReasoningConfig,
 ) -> Option<ProviderError> {
     match (protocol, reasoning) {
+        // The level is checked against the model's own list when the request
+        // is built.
+        (ProviderProtocol::OpenAi | ProviderProtocol::Gemini, ReasoningConfig::ChatLevel(_)) => {
+            None
+        }
+        (_, ReasoningConfig::ChatLevel(_)) => Some(chat_level_refusal()),
         (ProviderProtocol::OpenAi, _) => Some(ProviderError::Configuration(
             "OpenAI Chat reasoning configuration is unsupported until a route dialect selects its compatible field; leave reasoning unset"
                 .into(),
@@ -4047,10 +4275,7 @@ fn reasoning_route_refusal(
                     .into(),
             ))
         }
-        (ProviderProtocol::Gemini, ReasoningConfig::Effort(_)) => Some(ProviderError::Configuration(
-            "Gemini reasoning effort is unsupported without a verified wire field; use a thinking token budget or leave reasoning unset"
-                .into(),
-        )),
+        (ProviderProtocol::Gemini, ReasoningConfig::Effort(_)) => Some(gemini::effort_refusal()),
         _ => None,
     }
 }
@@ -4082,7 +4307,11 @@ fn validate_reasoning_config(
                 "Anthropic thinking budget_tokens must be at least 1024".into(),
             ));
         }
-        if budget >= options.max_output_tokens.unwrap_or(8192) {
+        if budget
+            >= options
+                .max_output_tokens
+                .unwrap_or(NATIVE_DEFAULT_OUTPUT_TOKENS)
+        {
             return Err(ProviderError::Configuration(
                 "Anthropic thinking budget_tokens must be less than max_tokens; raise max_output_tokens or lower the reasoning budget"
                     .into(),
@@ -4134,17 +4363,94 @@ pub fn validate_endpoint(base_url: &str, api_key: &str) -> Result<(), ProviderEr
     Ok(())
 }
 
-fn summarize_error_body(body: &str) -> String {
+/// Keep bytes until the end of a mislabeled HTML response. A chunk may
+/// split both a UTF-8 character and a credential echoed by a gateway.
+fn collect_response_head(head: &mut Vec<u8>, chunk: &[u8]) {
+    if head.len() >= 1024 && head.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'<') {
+        return;
+    }
+    let remaining = MAX_HTTP_ERROR_BODY_BYTES - head.len();
+    head.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+}
+
+/// Custom credentials need not have a recognizable prefix. Mask them
+/// before HTML extraction or display truncation can split an echo.
+fn mask_credential<'a>(message: &'a str, api_key: &str) -> std::borrow::Cow<'a, str> {
+    use std::borrow::Cow;
+    let mut safe = Cow::Borrowed(message);
+    if !api_key.is_empty() {
+        if api_key.contains(['"', '\\']) {
+            let quoted = serde_json::Value::from(api_key).to_string();
+            safe = Cow::Owned(safe.replace(&quoted[1..quoted.len() - 1], "[REDACTED]"));
+        }
+        if safe.contains(api_key) {
+            safe = Cow::Owned(if api_key.len() < SHORT_KEY_BYTES {
+                mask_word(&safe, api_key)
+            } else {
+                safe.replace(api_key, "[REDACTED]")
+            });
+        }
+    }
+    safe
+}
+
+/// A placeholder such as `x` occurs inside ordinary words and error codes.
+fn mask_word(text: &str, key: &str) -> String {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let (mut safe, mut from) = (String::with_capacity(text.len()), 0);
+    for (at, _) in text.match_indices(key) {
+        let end = at + key.len();
+        if text[..at].chars().next_back().is_some_and(word)
+            || text[end..].chars().next().is_some_and(word)
+        {
+            continue;
+        }
+        safe.push_str(&text[from..at]);
+        safe.push_str("[REDACTED]");
+        from = end;
+    }
+    safe.push_str(&text[from..]);
+    safe
+}
+
+fn http_diagnostic(body: &str, api_key: &str) -> String {
     const MAX_CHARS: usize = 4_000;
+    if !api_key.is_empty() && body.len() >= MAX_HTTP_ERROR_BODY_BYTES {
+        // The read cap may have cut a credential in half.
+        return "Provider error details withheld [read limit reached]".into();
+    }
+    // Normalize JSON escapes in both property names and values. Keep the
+    // error envelope so the retry policy can still read its code.
+    let normalized;
+    let body = if !api_key.is_empty()
+        && body.trim_start().starts_with(['{', '[', '"'])
+        && body.contains('\\')
+    {
+        // A truncated 429 cannot authorize another retry. Decoding escapes
+        // can shorten the body enough to make its code readable again.
+        if body.trim().chars().nth(MAX_CHARS).is_some() {
+            return "Provider error details withheld [truncated]".into();
+        }
+        let Ok(value) = serde_json::from_str::<Value>(body) else {
+            return "Provider error details withheld".into();
+        };
+        normalized = value.to_string();
+        &normalized
+    } else {
+        body
+    };
+    let body = mask_credential(body, api_key);
     let trimmed = body.trim();
     let summary = if looks_like_html(trimmed) {
         let title = between_case_insensitive(trimmed, "<title", "</title>")
             .and_then(|title| title.split_once('>').map(|(_, text)| strip_html_tags(text)))
             .filter(|title| !title.is_empty());
         let text = strip_html_tags(trimmed);
-        title
+        let text = title
             .map(|title| format!("HTML error: {title}; {text}"))
-            .unwrap_or_else(|| format!("HTML error: {text}"))
+            .unwrap_or_else(|| format!("HTML error: {text}"));
+        // Removing tags and collapsing whitespace can rebuild an echo.
+        mask_credential(&text, api_key).into_owned()
     } else {
         trimmed.into()
     };
@@ -4170,6 +4476,11 @@ fn provider_error_message(text: &str) -> String {
 }
 
 fn looks_like_html(text: &str) -> bool {
+    // An incomplete SSE stream can contain markup inside a private delta.
+    // Never use the stream itself as an HTML diagnostic.
+    if !text.trim_start().starts_with('<') {
+        return false;
+    }
     let lower = text
         .get(..text.len().min(512))
         .unwrap_or(text)
@@ -4778,7 +5089,7 @@ pub(crate) mod tests {
         capture_chat_body(path, content_type, body).await
     }
 
-    async fn capture_chat_body(
+    pub(super) async fn capture_chat_body(
         path: &'static str,
         content_type: &'static str,
         body: &'static str,
@@ -4849,7 +5160,6 @@ pub(crate) mod tests {
             }),
             ProviderProtocol::Gemini => serde_json::json!({
                 "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
-                "generationConfig": {"maxOutputTokens": 8192},
             }),
         }
     }
@@ -5020,26 +5330,22 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn responses_and_gemini_tool_schemas_are_refused_before_http() {
-        let schema = serde_json::json!({"type": "object", "properties": {}});
-        for protocol in [ProviderProtocol::OpenAiResponses, ProviderProtocol::Gemini] {
-            assert_options_refused_before_http(
-                protocol,
-                ChatEntrypoint::ProtocolOptions,
-                RequestOptions {
-                    tools: vec![ToolSchema {
-                        name: "read_paths".into(),
-                        description: "Read paths".into(),
-                        input_schema: schema.clone(),
-                    }],
-                    max_output_tokens: None,
-                    reasoning: None,
-                },
-            )
-            .await;
-        }
+    async fn responses_tool_schemas_are_refused_before_http() {
+        assert_options_refused_before_http(
+            ProviderProtocol::OpenAiResponses,
+            ChatEntrypoint::ProtocolOptions,
+            RequestOptions {
+                tools: vec![ToolSchema {
+                    name: "read_paths".into(),
+                    description: "Read paths".into(),
+                    input_schema: serde_json::json!({"type": "object", "properties": {}}),
+                }],
+                max_output_tokens: None,
+                reasoning: None,
+            },
+        )
+        .await;
     }
-
     #[tokio::test]
     async fn supported_tool_schemas_and_output_limits_reach_their_native_wire_shapes() {
         let schema = serde_json::json!({
@@ -5083,7 +5389,7 @@ pub(crate) mod tests {
             (
                 ProviderProtocol::Gemini,
                 RequestOptions {
-                    tools: Vec::new(),
+                    tools: tools.clone(),
                     max_output_tokens: Some(321),
                     reasoning: None,
                 },
@@ -5126,6 +5432,10 @@ pub(crate) mod tests {
                         expected["max_tokens"] = serde_json::json!(321);
                     }
                     ProviderProtocol::Gemini => {
+                        expected["tools"] = serde_json::json!([{"functionDeclarations": [{
+                            "name": "read_paths", "description": description,
+                            "parametersJsonSchema": schema,
+                        }]}]);
                         expected["generationConfig"]["maxOutputTokens"] = serde_json::json!(321);
                     }
                 }
@@ -5254,7 +5564,7 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
                 let mut expected = default_chat_body(ProviderProtocol::Anthropic);
-                expected["thinking"] = serde_json::json!({"type": "adaptive"});
+                expected["thinking"] = adaptive_thinking();
                 expected["output_config"] = serde_json::json!({"effort": wire});
                 assert_eq!(server.await.unwrap(), expected, "{entrypoint:?}/{effort:?}");
             }
@@ -5442,6 +5752,64 @@ pub(crate) mod tests {
                 },
             )
             .await;
+        }
+    }
+
+    #[test]
+    fn only_a_verified_context_review_gets_the_small_chat_budget() {
+        let url = "https://api.experientiallabs.ai/v1/chat/completions";
+        let model = "deepseek-v4.1-flash-1214-uncensored";
+        let plain = RequestOptions::default();
+        let tools = RequestOptions {
+            tools: vec![ToolSchema {
+                name: "read".to_owned(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        use RequestPurpose::{ContextReview, Task};
+        for (purpose, endpoint, slug, options, enabled) in [
+            (ContextReview, url, model, &plain, true),
+            (Task, url, model, &plain, false),
+            (ContextReview, url, model, &tools, false),
+            (
+                ContextReview,
+                url,
+                "deepseek-v4.1-flash-uncensored",
+                &plain,
+                false,
+            ),
+            (
+                ContextReview,
+                "https://example.com/v1/chat/completions",
+                model,
+                &plain,
+                false,
+            ),
+            (
+                ContextReview,
+                "https://api.experientiallabs.ai/other/v1/chat/completions",
+                model,
+                &plain,
+                false,
+            ),
+        ] {
+            let body = ChatRequest {
+                model: slug,
+                messages: vec![],
+                stream: true,
+                stream_options: None,
+                tools: vec![],
+                reasoning_split: None,
+                review: purpose.review_limits(endpoint, slug, options),
+                reasoning: Map::new(),
+            };
+            let mut expected = serde_json::json!({"model":slug,"messages":[],"stream":true});
+            if enabled {
+                expected["max_tokens"] = Value::from(1200);
+                expected["reasoning_effort"] = Value::from("none");
+            }
+            assert_eq!(serde_json::to_value(body).unwrap(), expected);
         }
     }
 
@@ -6270,10 +6638,10 @@ data: [DONE]
             "<html><head><title>Bad gateway</title></head><body>{}</body></html>",
             "x".repeat(10_000)
         );
-        let summary = summarize_error_body(&body);
+        let summary = http_diagnostic(&body, "");
         assert!(summary.starts_with("HTML error: Bad gateway"));
         assert!(summary.len() < 4_100);
-        assert!(!summarize_error_body("Bearer secret-token").contains("secret-token"));
+        assert!(!http_diagnostic("Bearer secret-token", "").contains("secret-token"));
     }
 
     #[test]
@@ -7604,6 +7972,73 @@ data: {"type":"message_stop"}
         (format!("http://{address}/v1/"), server)
     }
 
+    #[test]
+    fn model_limits_keep_shared_input_and_output_distinct() {
+        let rows = parse_model_catalog(&serde_json::json!([
+            {"id":"combined","limit":{"context":131072,"input":8192,"output":4096}},
+            {"id":"input","inputTokenLimit":65536},
+            {"id":"output","outputTokenLimit":1024},
+            {"id":"invalid","context_length":null,"max_input_tokens":"123","max_output_tokens":-1},
+            {"id":"zero","context_length":0,"max_input_tokens":0,"max_output_tokens":0}
+        ]))
+        .unwrap()
+        .entries;
+        assert_eq!(
+            rows[0].limits(),
+            ModelLimits {
+                context_length: Some(131_072),
+                max_input_tokens: Some(8192),
+                max_output_tokens: Some(4096),
+                ..Default::default()
+            }
+        );
+        assert_eq!(rows[0].limits().window(), Some(8192));
+        assert_eq!(rows[1].limits().window(), Some(65_536));
+        assert_eq!(
+            serde_json::to_value(&rows[1]).unwrap(),
+            serde_json::json!({"id":"input","max_input_tokens":65536})
+        );
+        assert_eq!(rows[2].limits().window(), None);
+        assert_eq!(
+            serde_json::to_value(&rows[2]).unwrap(),
+            serde_json::json!({"id":"output","max_output_tokens":1024})
+        );
+        for row in &rows[3..] {
+            assert_eq!(row.limits(), ModelLimits::default());
+        }
+        let mut limits = ModelLimits {
+            context_length: Some(4096),
+            max_input_tokens: Some(8192),
+            max_output_tokens: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(limits.window(), Some(4096));
+        limits.context_length = Some(0);
+        assert_eq!(limits.window(), Some(8192));
+    }
+
+    #[test]
+    fn launcher_catalog_keeps_only_typed_facts_for_the_first_exact_id() {
+        let catalog = parse_model_catalog(&serde_json::json!({"data":[
+            {"id":"a","input_modalities":["text","audio"],"reasoning_efforts":["max","none","low"],
+             "label":"discard","metadata":{"body":"discard"},"arbitrary":"discard"},
+            {"id":"a","vision":true,"reasoning_efforts":["high"]},
+            {"id":"unknown-vision-high"},
+            {"id":" invalid","tools":true}
+        ]}))
+        .unwrap();
+        assert_eq!(catalog.entries.len(), 2);
+        let facts = &catalog.facts["a"];
+        assert_eq!(facts["audio"], true);
+        assert_eq!(facts["vision"], false);
+        assert_eq!(
+            facts["reasoning_levels"],
+            serde_json::json!(["none", "low", "max"])
+        );
+        assert_eq!(catalog.facts.len(), 1);
+        assert!(!facts.to_string().contains("discard"));
+    }
+
     #[tokio::test]
     async fn list_models_parses_catalog_with_bearer_auth_and_limits() {
         let body = serde_json::json!({
@@ -7636,36 +8071,43 @@ data: {"type":"message_stop"}
                 ModelEntry {
                     id: "alpha".into(),
                     context_length: Some(200_000),
+                    max_input_tokens: None,
                     max_output_tokens: Some(64_000),
                 },
                 ModelEntry {
                     id: "beta".into(),
                     context_length: Some(128_000),
+                    max_input_tokens: None,
                     max_output_tokens: Some(8192),
                 },
                 ModelEntry {
                     id: "gamma".into(),
                     context_length: None,
+                    max_input_tokens: None,
                     max_output_tokens: None,
                 },
                 ModelEntry {
                     id: "delta".into(),
                     context_length: Some(1000),
+                    max_input_tokens: None,
                     max_output_tokens: None,
                 },
                 ModelEntry {
                     id: "epsilon".into(),
                     context_length: Some(256_000),
+                    max_input_tokens: None,
                     max_output_tokens: None,
                 },
                 ModelEntry {
                     id: "zeta".into(),
-                    context_length: Some(1_000_000),
+                    context_length: None,
+                    max_input_tokens: Some(1_000_000),
                     max_output_tokens: None,
                 },
                 ModelEntry {
                     id: "eta".into(),
                     context_length: Some(64_000),
+                    max_input_tokens: None,
                     max_output_tokens: None,
                 },
             ]
@@ -7691,16 +8133,19 @@ data: {"type":"message_stop"}
                 ModelEntry {
                     id: "plural-limits".into(),
                     context_length: Some(131_072),
+                    max_input_tokens: None,
                     max_output_tokens: Some(16_384),
                 },
                 ModelEntry {
                     id: "camel".into(),
                     context_length: Some(65_536),
+                    max_input_tokens: None,
                     max_output_tokens: Some(4_096),
                 },
                 ModelEntry {
                     id: "llama".into(),
                     context_length: Some(32_768),
+                    max_input_tokens: None,
                     max_output_tokens: Some(2_048),
                 },
             ]
@@ -7718,6 +8163,7 @@ data: {"type":"message_stop"}
             vec![ModelEntry {
                 id: "bare-model".into(),
                 context_length: Some(200_000),
+                max_input_tokens: None,
                 max_output_tokens: Some(8_192),
             }]
         );
@@ -7764,6 +8210,29 @@ data: {"type":"message_stop"}
     }
 
     #[tokio::test]
+    async fn catalog_rejects_credential_echoes_in_successful_responses() {
+        for (key, id, rejected) in [
+            ("QzLocalFixture", "vendor/QzLocalFixture-1", true),
+            ("k", "k", true),
+            ("k", "oak", false),
+            ("", "oak", false),
+        ] {
+            let body = serde_json::json!({"data":[{"id":"ok"},{"id":id,"vision":true}]});
+            let (base, server) = catalog_fixture("200 OK", body.to_string()).await;
+            let result = ProviderClient::new(base, key)
+                .list_models_with_facts()
+                .await;
+            server.await.unwrap();
+            if rejected {
+                assert!(matches!(result, Err(ProviderError::Protocol(ref message))
+                    if message.contains("withheld") && !message.contains(key)));
+            } else {
+                assert_eq!(result.unwrap().entries[1].id, id);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn list_models_maps_non_success_status_to_http_error_without_secret() {
         let body = r#"{"error":"upstream down"}"#.to_owned();
         let (base, server) = catalog_fixture("503 Service Unavailable", body).await;
@@ -7774,6 +8243,181 @@ data: {"type":"message_stop"}
         server.await.unwrap();
         assert!(matches!(error, ProviderError::Http { status: 503, .. }));
         assert!(!error.to_string().contains("sk-super-secret-key"));
+    }
+
+    #[tokio::test]
+    async fn arbitrary_credential_echoes_are_masked_before_display_truncation() {
+        const MARKER: &str = "QzEchoFixture";
+        const CREDENTIAL: &str = "QzEchoFixture.unknown/gateway+7";
+        for protocol in TEST_PROTOCOLS {
+            for offset in [0, 3983] {
+                let message = format!("{}{CREDENTIAL}", "x".repeat(offset));
+                let error = serde_json::json!({"type":"error","error":{"message":message}});
+                for (status, body) in [
+                    ("400 Bad Request", error.to_string()),
+                    ("200 OK", format!("data: {error}\n\n")),
+                    ("200 OK", format!("<title>Gateway</title><p>{message}</p>")),
+                ] {
+                    let (base, server) = catalog_fixture(status, body).await;
+                    let client = ProviderClient::with_protocol(base, CREDENTIAL, protocol);
+                    let shown = match client.stream_chat("fixture".into(), vec![]).await {
+                        Err(error) => format!("{error} {error:?}"),
+                        Ok(stream) => {
+                            let events = stream.collect::<Vec<_>>().await;
+                            assert!(events.iter().any(Result::is_err));
+                            format!("{events:?}")
+                        }
+                    };
+                    server.await.unwrap();
+                    assert!(!shown.contains(MARKER), "{protocol:?} {offset} {status}");
+                    if protocol != ProviderProtocol::OpenAiResponses && offset == 0 {
+                        assert!(shown.contains("[REDACTED]"), "{protocol:?} {status}");
+                    }
+                }
+            }
+        }
+        let (base, server) = catalog_fixture("401 Unauthorized", CREDENTIAL.into()).await;
+        let error = ProviderClient::new(base, CREDENTIAL)
+            .list_models()
+            .await
+            .unwrap_err();
+        server.await.unwrap();
+        assert!(!error.to_string().contains(MARKER));
+    }
+
+    #[tokio::test]
+    async fn escaped_http_echoes_cannot_extend_the_retry_budget() {
+        let start = r#"{"error":{"code":"rate_limit_exceeded","message":"é"#;
+        let end = r#""}}"#;
+        let fixed = start.chars().count() + end.len();
+        for size in [4_000, 4_001, fixed + 700 * 6] {
+            let count = size - fixed;
+            let message = r"\u0061".repeat(count / 6) + &"a".repeat(count % 6);
+            let body = format!("  {start}{message}{end}\n");
+            assert_eq!(body.trim().chars().count(), size);
+            for key in ["", "FixtureOnly"] {
+                let (base, server) = catalog_fixture("429 Too Many Requests", body.clone()).await;
+                let client = ProviderClient::new(base, key);
+                let Err(error) = client.stream_chat("fixture".into(), vec![]).await else {
+                    panic!("expected a 429");
+                };
+                server.await.unwrap();
+                assert_eq!(error.retry_class(), Some(crate::RetryClass::RateLimit));
+                assert_eq!(
+                    error.setup_retry_class(1, 1, false).is_some(),
+                    size == 4_000
+                );
+                assert_eq!(error.http_body_code().is_some(), size == 4_000);
+                assert_eq!(error.to_string().contains("[truncated]"), size > 4_000);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn escaped_http_echoes_keep_the_original_retry_class() {
+        let key = ["FixtureOnly", "CatalogPart"].join("/");
+        for encoded in [key.replace('/', r"\/"), key.replace('F', r"\u0046")] {
+            for (code, field, expected) in [
+                (
+                    r#""code":"rate_limit_exceeded","#,
+                    format!(r#""message":"{encoded}""#),
+                    Some("rate_limit_exceeded"),
+                ),
+                (
+                    r#""type":"rate_limit_error","#,
+                    format!(r#""details":[{{"{encoded}":1}}]"#),
+                    Some("rate_limit_error"),
+                ),
+                ("", format!(r#""message":"{encoded}""#), None),
+            ] {
+                let body = format!(r#"{{"error":{{{code}{field}}}}}"#);
+                let (base, server) = catalog_fixture("429 Too Many Requests", body).await;
+                let client = ProviderClient::new(base, &key);
+                let Err(error) = client.stream_chat("fixture".into(), vec![]).await else {
+                    panic!("expected a 429");
+                };
+                server.await.unwrap();
+                let ProviderError::Http {
+                    status: 429, body, ..
+                } = &error
+                else {
+                    panic!("expected a plain HTTP refusal");
+                };
+                assert!(body.contains("[REDACTED]"));
+                assert!(!body.contains(&encoded) && !body.contains(&key));
+                assert_eq!(error.retry_class(), Some(crate::RetryClass::RateLimit));
+                assert_eq!(
+                    error.setup_retry_class(1, 1, false).is_some(),
+                    expected.is_some()
+                );
+                assert!(error.http_body_code().as_deref() == expected);
+            }
+            let broken = format!(r#"{{"error":"{encoded}""#);
+            assert!(!http_diagnostic(&broken, &key).contains(&encoded));
+        }
+    }
+
+    #[test]
+    fn a_placeholder_key_does_not_garble_error_codes() {
+        let body = r#"{"error":{"code":"rate_limit_exceeded","message":"key x refused, x=x"}}"#;
+        assert_eq!(
+            http_diagnostic(body, "x"),
+            r#"{"error":{"code":"rate_limit_exceeded","message":"key [REDACTED] refused, [REDACTED]=[REDACTED]"}}"#
+        );
+        // A real key is hidden wherever it stands.
+        assert_eq!(mask_credential("aSECRETb", "SECRET"), "a[REDACTED]b");
+    }
+
+    #[tokio::test]
+    async fn html_error_previews_cannot_reconstruct_a_credential() {
+        let key = ["FixtureOnly", "GatewayPart"].join(" ");
+        for padding in [0, 3960] {
+            let body = format!(
+                "<html><title>Proxy</title>{}FixtureOnly<b>GatewayPart</b></html>",
+                "x".repeat(padding)
+            );
+            let (base, server) = catalog_fixture("503 Unavailable", body).await;
+            let error = ProviderClient::new(base, &key)
+                .list_models()
+                .await
+                .unwrap_err();
+            server.await.unwrap();
+            let shown = error.to_string();
+            assert!(shown.contains("Proxy") && shown.contains("[REDACTED]"));
+            assert!(!shown.contains("FixtureOnly"));
+            assert_eq!(error.retry_class(), Some(crate::RetryClass::Server));
+        }
+    }
+
+    #[test]
+    fn error_previews_keep_split_credentials_private() {
+        let key = "aFixture\"With\\Escapes";
+        let body = serde_json::json!({"error":{"message":key}}).to_string();
+        assert!(!http_diagnostic(&body, key).contains("aFixture"));
+        let mut bytes = vec![];
+        let page = format!("<title>gateway</title>{}{}", " ".repeat(1000), key);
+        for chunk in page.as_bytes().chunks(2) {
+            collect_response_head(&mut bytes, chunk);
+        }
+        let shown = http_diagnostic(std::str::from_utf8(&bytes).unwrap(), key);
+        assert!(shown.contains("gateway") && shown.contains("[REDACTED]"));
+        assert!(!shown.contains("aFixture"));
+        let clipped = format!("{}aFixture", " ".repeat(MAX_HTTP_ERROR_BODY_BYTES - 8));
+        assert!(!http_diagnostic(&clipped, key).contains("aFixture"));
+    }
+
+    #[tokio::test]
+    async fn error_previews_report_a_credential_cut_once() {
+        let body = format!("{}QzFixture", " ".repeat(MAX_HTTP_ERROR_BODY_BYTES - 9));
+        let (base, server) = catalog_fixture("503 Unavailable", body).await;
+        let error = ProviderClient::new(base, "QzFixtureComplete")
+            .list_models()
+            .await
+            .unwrap_err();
+        server.await.unwrap();
+        let shown = error.to_string();
+        assert_eq!(shown.matches("[read limit reached]").count(), 1);
+        assert!(!shown.contains("QzFixture"));
     }
 
     #[tokio::test]
@@ -7809,7 +8453,7 @@ data: {"type":"message_stop"}
                         .send()
                         .await
                         .unwrap();
-                    html_api_error(response).await
+                    html_api_error(response, "").await
                 } else {
                     ProviderClient::new(base, "")
                         .list_models()

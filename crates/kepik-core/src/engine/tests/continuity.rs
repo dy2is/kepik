@@ -44,7 +44,7 @@ async fn a_parent_turn_stops_when_it_stops_learning() {
     );
 }
 
-fn read_file(i: usize, file: usize) -> Response {
+pub(super) fn read_file(i: usize, file: usize) -> Response {
     Response::sse(tool_stream(
         vec![tool(
             &format!("read-{i}"),
@@ -91,6 +91,11 @@ async fn conversation_guidance_reaches_tool_enabled_chats_and_preserves_file_fol
             let context = first.to_string();
             assert!(context.contains("Current turn budget:"));
             assert!(!context.contains("steps without a verified effect"));
+            assert!(!first
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|message| message["role"] == "system" && message["content"] == "[]"));
         }
         assert!(first
             .as_array()
@@ -110,6 +115,29 @@ async fn conversation_guidance_reaches_tool_enabled_chats_and_preserves_file_fol
     }
 }
 
+#[tokio::test]
+async fn normalized_objective_preserves_the_multiline_request_once_on_the_wire() {
+    let provider = ScriptedProvider::start(vec![answer("Reçu."), answer("D’accord.")]).await;
+    let mut h = Harness::new(&provider);
+    enable_test_spine(&mut h);
+    let first = "Garde la mise en page de cette invitation.\n  MARIGOLD-74  à midi.";
+    let second = "Garde la mise en page de cette invitation. MARIGOLD-74 à midi.";
+    h.engine.chat(first).await.unwrap();
+    h.engine.chat(second).await.unwrap();
+    let requests = provider.finish().await;
+    assert_eq!(requests.len(), 2);
+    for (request, expected) in requests.iter().zip([&[first][..], &[first, second][..]]) {
+        let messages: Vec<_> = request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| row["content"].as_str())
+            .filter(|text| text.contains("MARIGOLD-74"))
+            .collect();
+        assert_eq!(messages, expected);
+    }
+}
+
 fn assert_play_history(request: &Value, evidence: &str) {
     let messages = request["messages"].as_array().unwrap();
     let body = request["messages"].to_string();
@@ -126,6 +154,68 @@ fn assert_play_history(request: &Value, evidence: &str) {
         result["tool_call_id"]
     );
     assert!(receipts.next().is_none());
+}
+
+#[tokio::test]
+async fn play_after_an_unanswered_request_keeps_one_verbatim_copy_across_links() {
+    let provider = ScriptedProvider::start(vec![
+        answer("At the station."),
+        Response::http_error(400, "synthetic stop"),
+        Response::http_error(400, "synthetic stop again"),
+        answer("The note is ready."),
+    ])
+    .await;
+    let mut h = Harness::new(&provider);
+    enable_test_spine(&mut h);
+    h.engine.chat("Where should we meet?").await.unwrap();
+    let request = "Prépare la note MICA-662.";
+    assert!(h.engine.chat(request).await.is_err());
+    for fails in [true, false] {
+        let rows = h.events();
+        let id = rows
+            .last()
+            .unwrap()
+            .get("turn_id")
+            .unwrap()
+            .as_str()
+            .unwrap();
+        let result = h
+            .engine
+            .continue_events_cancellable(id, &TurnCancellation::default(), |_| {})
+            .await;
+        assert_eq!(result.is_err(), fails);
+    }
+    let requests = provider.finish().await;
+    assert_eq!(requests.len(), 4);
+    for (i, body) in requests.iter().enumerate().skip(1) {
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|m| m["role"] == "user" && m["content"] == request)
+                .count(),
+            1
+        );
+        assert_eq!(
+            messages
+                .iter()
+                .map(|m| m["content"]
+                    .as_str()
+                    .unwrap_or("")
+                    .matches("MICA-662")
+                    .count())
+                .sum::<usize>(),
+            1,
+            "submission {i}"
+        );
+    }
+    assert_eq!(
+        h.events()
+            .iter()
+            .filter(|row| row.kind() == Some("user"))
+            .count(),
+        2
+    );
 }
 
 #[tokio::test]
@@ -464,5 +554,44 @@ async fn adaptive_mode_preserves_explicit_limits() {
         let rows = h.events();
         assert_eq!(rows.last().unwrap().get("axis"), Some(&json!(axis)));
         assert_eq!(provider.finish().await.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn exploration_checkpoint_reaches_the_provider_without_forcing_an_answer() {
+    for cap in [None, Some(13)] {
+        let mut replies: Vec<_> = (0..12).map(|i| read_file(i, i)).collect();
+        replies.push(answer("All twelve checked."));
+        let provider = ScriptedProvider::start(replies).await;
+        let mut h = Harness::new(&provider);
+        enable_test_spine(&mut h);
+        h.engine.test_budget = Some(TurnBudget {
+            max_steps: cap,
+            max_requests: None,
+            max_seconds: None,
+        });
+        for i in 0..12 {
+            std::fs::write(
+                h.workspace.path().join(format!("item-{i}.txt")),
+                format!("Observation {i}"),
+            )
+            .unwrap();
+        }
+        h.engine.chat("Inspect twelve files").await.unwrap();
+        let requests = provider.finish().await;
+        assert_eq!(requests.len(), 13);
+        for (i, request) in requests.iter().enumerate() {
+            let messages = request["messages"].to_string();
+            assert_eq!(
+                messages.contains("After 10 exploratory batches"),
+                i == 10,
+                "request {i}"
+            );
+            assert_eq!(
+                messages.contains("Last opportunity"),
+                cap.is_some() && i == 12
+            );
+        }
+        assert!(!h.events().iter().any(|row| row.kind() == Some("budget")));
     }
 }

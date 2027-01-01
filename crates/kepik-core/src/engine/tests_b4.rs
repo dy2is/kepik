@@ -284,7 +284,9 @@ async fn success_assistant_retains_typed_artifacts_without_raw_bytes() {
     ]);
     let provider = ScriptedProvider::start(vec![Response::sse(body)]).await;
     let mut harness = Harness::with_protocol(&provider, ProviderProtocol::OpenAiResponses);
-    harness.run().await.0.unwrap();
+    let (result, live) = harness.run().await;
+    result.unwrap();
+    assert!(!format!("{live:?}").contains(SECRET_ARTIFACT_BYTES));
     let events = harness.events();
     let assistants = assistant_events(&events);
     assert_eq!(assistants.len(), 1);

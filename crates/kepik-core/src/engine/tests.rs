@@ -14,18 +14,28 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
+mod compaction_loop;
 mod continuations;
 mod continuity;
 mod session_tools;
 
 const DEADLINE: Duration = Duration::from_secs(20);
 
+// Exercise a real connect error before any request can be sent. A refused
+// connection to a closed port takes about two seconds per attempt on Windows.
+// Port zero fails immediately and leaves the five-second trace deadlines intact.
+pub(super) const FAILED_CONNECT_ENDPOINT: &str = if cfg!(windows) {
+    "http://127.0.0.1:0"
+} else {
+    "http://127.0.0.1:1"
+};
+
 pub(super) struct Response {
     status: u16,
     body: String,
     pause_after_first_event: Option<Duration>,
     pause_after_events: usize,
-    extra_headers: &'static str,
+    pub(super) extra_headers: &'static str,
 }
 
 impl Response {
@@ -192,11 +202,17 @@ async fn read_request_as(socket: &mut TcpStream, number: Option<u32>) -> Value {
             let end = end + 4;
             let headers = std::str::from_utf8(&bytes[..end]).unwrap();
             if let Some(number) = number {
-                let expected = format!("Bearer synthetic-account-{number}");
+                let (header, expected) = if headers.starts_with("POST /v1/messages ") {
+                    ("x-api-key", format!("synthetic-account-{number}"))
+                } else {
+                    (
+                        "authorization",
+                        format!("Bearer synthetic-account-{number}"),
+                    )
+                };
                 let mut auth = headers.lines().filter_map(|line| {
                     let (name, value) = line.split_once(':')?;
-                    name.eq_ignore_ascii_case("authorization")
-                        .then(|| value.trim())
+                    name.eq_ignore_ascii_case(header).then(|| value.trim())
                 });
                 assert!(
                     auth.next() == Some(&expected) && auth.next().is_none(),
@@ -207,9 +223,8 @@ async fn read_request_as(socket: &mut TcpStream, number: Option<u32>) -> Value {
                 headers.starts_with("POST /v1/chat/completions HTTP/1.1")
                     || headers.starts_with("POST /v1/responses HTTP/1.1")
                     || headers.starts_with("POST /v1/messages HTTP/1.1")
-                    || headers.starts_with(
-                        "POST /v1beta/models/fixture-model:streamGenerateContent?alt=sse HTTP/1.1"
-                    ),
+                    || (headers.starts_with("POST /v1beta/models/")
+                        && headers.contains(":streamGenerateContent?alt=sse HTTP/1.1")),
                 "unexpected provider fixture route"
             );
             let length = headers
@@ -352,7 +367,7 @@ impl Harness {
         Self::with_host_model_and_protocol(provider, protocol, "test-model", wrap)
     }
 
-    fn with_host_model_and_protocol(
+    pub(super) fn with_host_model_and_protocol(
         provider: &ScriptedProvider,
         protocol: ProviderProtocol,
         model: &str,
@@ -1022,7 +1037,7 @@ async fn folderless_chat_replays_only_dialogue_without_a_workspace_or_tool_schem
         .read_all()
         .unwrap()
         .iter()
-        .all(|e| !e.to_value().to_string().contains(FOLDERLESS_INSTRUCTIONS)));
+        .all(|e| json_string_occurrences(&e.to_value(), FOLDERLESS_INSTRUCTIONS) == 0));
     let project = tempdir().unwrap();
     assert!(Engine::new_with_workspace_spine(
         home.path(),
@@ -1068,6 +1083,477 @@ async fn folderless_chat_replays_only_dialogue_without_a_workspace_or_tool_schem
             {"role":"user","content":"Which country?"}
         ])
     );
+}
+
+#[tokio::test]
+async fn media_placeholder_is_a_single_durable_note_across_tool_steps() {
+    let ignored = frame(json!({
+        "x-experiential-ignored-parameters":["messages.content.image->placeholder","private-sentinel"]
+    }));
+    let step = tool_stream(
+        vec![tool("c1", "read", json!({"path":"note.txt"}))],
+        "tool_calls",
+        true,
+    );
+    let done = || Response::sse(ignored.clone() + &answer("Done.").body);
+    let provider = ScriptedProvider::start(vec![
+        done(),
+        Response::sse(ignored.clone() + &ignored + &step),
+        done(),
+        done(),
+        done(),
+        done(),
+    ])
+    .await;
+    let mut h = Harness::new(&provider);
+    std::fs::write(h.workspace.path().join("note.txt"), "oak").unwrap();
+    let mut notes = Vec::new();
+    let mut run = |event| {
+        if let EngineEvent::Note { text } = event {
+            notes.push(text);
+        }
+    };
+    h.engine.chat_events("No media.", &mut run).await.unwrap();
+    let image = crate::provider::MediaPart {
+        media_type: "image/png".into(),
+        data: "AQID".into(),
+    };
+    h.engine
+        .chat_events_cancellable_with_attachments(
+            "Inspect.",
+            "Inspect.",
+            vec![image.clone()],
+            vec![],
+            &TurnCancellation::default(),
+            &mut run,
+        )
+        .await
+        .unwrap();
+    // The first photo is still in the history. It was already reported.
+    h.engine.chat_events("Again.", &mut run).await.unwrap();
+    h.engine
+        .chat_events_cancellable_with_attachments(
+            "Another photo.",
+            "Another photo.",
+            vec![image.clone()],
+            vec![],
+            &TurnCancellation::default(),
+            &mut run,
+        )
+        .await
+        .unwrap();
+    h.engine.client = h
+        .engine
+        .client
+        .clone()
+        .with_input_policy(crate::provider::InputPolicy {
+            vision: false,
+            ..Default::default()
+        });
+    h.engine.chat_events("Text only.", &mut run).await.unwrap();
+    let requests = provider.finish().await;
+    let actual = requests
+        .iter()
+        .map(|r| r.to_string().contains("data:image/png;base64,AQID"))
+        .collect::<Vec<_>>();
+    assert_eq!(actual, [false, true, true, true, true, false]);
+    let text = "The service replaced your image with a text placeholder. The model did not see it.";
+    assert_eq!(notes, [text, text]);
+    let rows = h.events();
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.kind() == Some("note") && row.get("text") == Some(&json!(text)))
+            .count(),
+        2
+    );
+    assert!(rows
+        .iter()
+        .any(|row| row.get("media") == Some(&json!([image]))));
+    assert!(!format!("{rows:?}").contains("private-sentinel"));
+}
+
+/// After a model switch, an attachment the new model never receives must not
+/// take the place of older messages, in a chat or in a project.
+#[tokio::test]
+async fn attachments_the_model_will_not_receive_cost_no_context() {
+    use crate::provider::InputPolicy;
+    let all = InputPolicy {
+        audio: true,
+        video: true,
+        file: true,
+        ..Default::default()
+    };
+    let none = InputPolicy {
+        vision: false,
+        ..Default::default()
+    };
+    for project in [false, true] {
+        let provider =
+            ScriptedProvider::start(vec![answer("Seen."), answer("One."), answer("Two.")]).await;
+        let mut h = Harness::new(&provider);
+        if project {
+            enable_test_spine(&mut h);
+        } else {
+            Journal::new(h.home.path(), "chat")
+                .unwrap()
+                .emit(
+                    "meta",
+                    json!({"model":"fixture","folderless":true,"cwd":null}),
+                )
+                .unwrap();
+            let client = ProviderClient::with_protocol(&provider.url, "", ProviderProtocol::OpenAi);
+            h.engine = Engine::folderless_chat(h.home.path(), "chat", client, "fixture").unwrap();
+        }
+        h.engine = h.engine.with_context_window(Some(131_072));
+        let media = ["image/png", "audio/mpeg", "video/mp4", "application/pdf"]
+            .map(|mime| crate::provider::MediaPart {
+                media_type: mime.into(),
+                data: "AQID".into(),
+            })
+            .to_vec();
+        let client = h.engine.client.clone();
+        h.engine.client = client.clone().with_input_policy(all);
+        h.engine
+            .chat_events_cancellable_with_attachments(
+                "Compare.",
+                "Compare.",
+                media,
+                vec![],
+                &TurnCancellation::default(),
+                |_| {},
+            )
+            .await
+            .unwrap();
+        h.engine.chat_events("Same model.", |_| {}).await.unwrap();
+        h.engine.client = client.with_input_policy(none);
+        h.engine.chat_events("Other model.", |_| {}).await.unwrap();
+        let requests = provider.finish().await;
+        assert!(requests[1].to_string().contains("AQID"));
+        assert!(!requests[2].to_string().contains("AQID"));
+        let rows = h.engine.journal.evidence_events();
+        let costs: Vec<_> = rows
+            .iter()
+            .filter(|row| row.kind() == Some("provider_request"))
+            .map(|row| row.get("estimated_input_tokens").unwrap().as_u64().unwrap())
+            .collect();
+        let saved = costs[1] - costs[2];
+        let media = 8_192 + 4_096 + 16_384 + 8_192;
+        assert!(
+            (media - 500..=media).contains(&saved),
+            "project={project}: {costs:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn folderless_image_pressure_keeps_the_correction_and_replays_originals_after_resize() {
+    let provider = ScriptedProvider::start(vec![
+        answer("Noted."),
+        Response::http_error(503, "busy"),
+        answer("Here are the last two."),
+        answer("All four."),
+    ])
+    .await;
+    let home = tempdir().unwrap();
+    let mut journal = Journal::new(home.path(), "chat").unwrap();
+    journal
+        .emit(
+            "meta",
+            json!({"model":"fixture","folderless":true,"cwd":null}),
+        )
+        .unwrap();
+    let chat = |window| {
+        let client = ProviderClient::with_protocol(&provider.url, "", ProviderProtocol::OpenAi);
+        Engine::folderless_chat(home.path(), "chat", client, "fixture")
+            .unwrap()
+            .with_context_window(Some(window))
+    };
+    let correction = "Use the corrected title Solstice 75.";
+    let mut engine = chat(32_768);
+    engine.chat_events(correction, |_| {}).await.unwrap();
+    let images = ["AQID", "QkJC", "QUJD", "QUFB"].map(|data| crate::provider::MediaPart {
+        media_type: "image/png".into(),
+        data: data.into(),
+    });
+    let mut live = Vec::new();
+    engine
+        .chat_events_cancellable_with_attachments(
+            "Compare these.",
+            "Compare these.",
+            images.to_vec(),
+            vec![],
+            &TurnCancellation::default(),
+            |event| {
+                if let EngineEvent::ProviderContext {
+                    stage: ProviderContextStage::Request,
+                    omitted_input_media_n,
+                    input_image_omission,
+                    ..
+                } = event
+                {
+                    live.push((omitted_input_media_n, input_image_omission));
+                }
+            },
+        )
+        .await
+        .unwrap();
+    drop(engine);
+    chat(131_072)
+        .chat_events("Check the original batch.", |_| {})
+        .await
+        .unwrap();
+    let requests = provider.finish().await;
+    assert_eq!(requests.len(), 4);
+    let tight = requests[1].to_string();
+    assert_eq!(tight.matches("data:image/png;base64,").count(), 2);
+    assert!(tight.contains("base64,QUJD") && tight.contains("base64,QUFB"));
+    assert!(tight.contains("first 2 of 4 images") && tight.contains(correction));
+    assert_eq!(requests[1], requests[2]);
+    let wide = requests[3].to_string();
+    assert_eq!(wide.matches("data:image/png;base64,").count(), 4);
+    assert!(!wide.contains("images were omitted"));
+    journal.refresh().unwrap();
+    let rows = journal.read_all().unwrap();
+    let original = rows
+        .iter()
+        .find(|row| row.get("text") == Some(&json!("Compare these.")))
+        .unwrap();
+    let n = original.n().unwrap();
+    assert_eq!(original.get("media"), Some(&json!(images)));
+    assert_eq!(
+        live,
+        [
+            (Some(n), kepik_types::InputImageOmission::new(2, 4)),
+            (None, None)
+        ]
+    );
+    let requests: Vec<_> = rows
+        .iter()
+        .filter(|row| row.kind() == Some("provider_request"))
+        .collect();
+    for (i, request) in requests.iter().enumerate() {
+        let budget = request.get("context_budget").unwrap();
+        assert_eq!(budget["fits"], true);
+        let expected = (i == 1).then_some(json!(n));
+        assert_eq!(request.get("omitted_input_media_n"), expected.as_ref());
+        let counts = (i == 1).then_some(json!({"omitted":2, "total":4}));
+        assert_eq!(request.get("input_image_omission"), counts.as_ref());
+    }
+}
+
+#[tokio::test]
+async fn folderless_play_reprices_the_original_photos_without_a_second_omission() {
+    let provider = ScriptedProvider::start(vec![
+        Response::http_error(400, "synthetic stop"),
+        Response::http_error(400, "synthetic stop"),
+        answer("All four."),
+    ])
+    .await;
+    let home = tempdir().unwrap();
+    let mut journal = Journal::new(home.path(), "chat").unwrap();
+    journal
+        .emit(
+            "meta",
+            json!({"model":"fixture","folderless":true,"cwd":null}),
+        )
+        .unwrap();
+    let chat = |window| {
+        let client = ProviderClient::with_protocol(&provider.url, "", ProviderProtocol::OpenAi);
+        Engine::folderless_chat(home.path(), "chat", client, "fixture")
+            .unwrap()
+            .with_context_window(Some(window))
+    };
+    let images = ["AQID", "QkJC", "QUJD", "QUFB"].map(|data| crate::provider::MediaPart {
+        media_type: "image/png".into(),
+        data: data.into(),
+    });
+    let mut notices = Vec::new();
+    let mut observe = |event| {
+        if let EngineEvent::ProviderContext {
+            stage: ProviderContextStage::Request,
+            omitted_input_media_n,
+            input_image_omission,
+            ..
+        } = event
+        {
+            notices.push((omitted_input_media_n, input_image_omission));
+        }
+    };
+    assert!(chat(32_768)
+        .chat_events_cancellable_with_attachments(
+            "Compare these.",
+            "Compare these.",
+            images.to_vec(),
+            vec![],
+            &TurnCancellation::default(),
+            &mut observe,
+        )
+        .await
+        .is_err());
+    for (window, stopped) in [(32_768, true), (131_072, false)] {
+        journal.refresh().unwrap();
+        let rows = journal.read_all().unwrap();
+        let end = rows.last().unwrap();
+        assert_eq!(end.kind(), Some("turn_end"));
+        let previous = end.get("turn_id").unwrap().as_str().unwrap();
+        let result = chat(window)
+            .continue_events_cancellable(previous, &TurnCancellation::default(), &mut observe)
+            .await;
+        assert_eq!(result.is_err(), stopped);
+    }
+
+    let wire = provider.finish().await;
+    assert_eq!(wire.len(), 3);
+    assert_eq!(wire[0]["messages"], wire[1]["messages"]);
+    let narrow = wire[1].to_string();
+    assert_eq!(narrow.matches("data:image/png;base64,").count(), 2);
+    assert!(narrow.contains("base64,QUJD") && narrow.contains("base64,QUFB"));
+    assert!(narrow.contains("first 2 of 4 images"));
+    let wide = wire[2].to_string();
+    assert_eq!(wide.matches("data:image/png;base64,").count(), 4);
+    assert!(!wide.contains("images were omitted"));
+    journal.refresh().unwrap();
+    let rows = journal.read_all().unwrap();
+    let mut users = rows.iter().filter(|row| row.kind() == Some("user"));
+    let original = users.next().unwrap();
+    assert!(users.next().is_none());
+    assert_eq!(original.get("media"), Some(&json!(images)));
+    assert_eq!(
+        notices,
+        [
+            (original.n(), kepik_types::InputImageOmission::new(2, 4)),
+            (None, None),
+            (None, None)
+        ]
+    );
+    let requests: Vec<_> = rows
+        .iter()
+        .filter(|row| row.kind() == Some("provider_request"))
+        .collect();
+    assert_eq!(requests.len(), 3);
+    for (row, (marker, counts)) in requests.iter().zip(notices) {
+        assert_eq!(row.get("context_budget").unwrap()["fits"], true);
+        assert_eq!(
+            row.get("omitted_input_media_n"),
+            marker.map(Value::from).as_ref()
+        );
+        assert_eq!(
+            row.get("input_image_omission"),
+            counts.map(|value| json!(value)).as_ref()
+        );
+    }
+}
+
+#[tokio::test]
+async fn folderless_switch_bounds_the_wire_retries_and_can_recover_the_original_dialogue() {
+    let provider = ScriptedProvider::start(vec![
+        Response::http_error(503, "busy"),
+        answer("It is in the north."),
+        answer("Understood."),
+    ])
+    .await;
+    let home = tempdir().unwrap();
+    let mut journal = Journal::new(home.path(), "chat").unwrap();
+    journal
+        .emit(
+            "meta",
+            json!({
+                "model":"fixture", "folderless":true, "cwd":null, "draft":"DO-NOT-REPLAY"
+            }),
+        )
+        .unwrap();
+    for i in 0..100 {
+        let prompt = match i {
+            0 => "Plan a weekend in Oslo. Use the working title Elm.".to_owned(),
+            1 => "Correction: use the title Skylight. End with the word ‘ferry’.".to_owned(),
+            5 => "An old reference document. ".repeat(1_200),
+            _ => format!("Compare route {i} to the one before it."),
+        };
+        journal
+            .emit("turn_start", json!({"turn_id": format!("t{i}")}))
+            .unwrap();
+        journal
+            .emit("user", json!({"turn_id": format!("t{i}"), "text":prompt}))
+            .unwrap();
+        journal.emit("assistant", json!({
+            "turn_id": format!("t{i}"), "text":format!("Answer {i}: {}", "landmark ".repeat(165))
+        })).unwrap();
+        journal
+            .emit(
+                "turn_end",
+                json!({"turn_id": format!("t{i}"), "reason":"done"}),
+            )
+            .unwrap();
+    }
+    let old = journal.read_all().unwrap();
+    for (window, prompt) in [(16_384, "Where is the last one?"), (250_000, "Thanks.")] {
+        let client = ProviderClient::with_protocol(&provider.url, "", ProviderProtocol::OpenAi);
+        let mut engine = Engine::folderless_chat(home.path(), "chat", client, "fixture")
+            .unwrap()
+            .with_model_limits(ModelLimits {
+                context_length: Some(window),
+                ..Default::default()
+            });
+        timeout(DEADLINE, engine.chat_events(prompt, |_| {}))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(engine.messages[1].content.starts_with("Answer 0:"));
+        assert!(engine.context_spine.is_none() && engine.workspace_files.is_none());
+    }
+    journal.refresh().unwrap();
+    let events = journal.read_all().unwrap();
+    assert!(events.starts_with(&old));
+    assert!(!events.iter().any(|e| e
+        .to_value()
+        .to_string()
+        .contains("Earlier dialogue omitted")));
+    let attempts: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind() == Some("provider_request"))
+        .collect();
+    assert_eq!(attempts.len(), 3);
+    for row in &attempts[..2] {
+        let budget = row.get("context_budget").unwrap();
+        assert_eq!(budget["window"], 16_384);
+        assert_eq!(budget["window_source"], "model");
+        let available = budget["available"].as_u64().unwrap();
+        assert!(budget["before_tokens"].as_u64().unwrap() > available);
+        assert!(row.get("estimated_input_tokens").unwrap().as_u64().unwrap() <= available);
+        assert_eq!(budget["fits"], true);
+        assert_eq!(budget["rungs"].as_array().unwrap().len(), 1);
+    }
+    assert_eq!(
+        attempts[2].get("context_budget").unwrap()["rungs"],
+        json!([])
+    );
+    let requests = provider.finish().await;
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0]["messages"], requests[1]["messages"]);
+    let messages = requests[0]["messages"].as_array().unwrap();
+    assert_eq!(
+        messages[0],
+        json!({"role":"system","content":FOLDERLESS_INSTRUCTIONS})
+    );
+    assert_eq!(messages[1]["role"], "user");
+    let held = messages[1]["content"].as_str().unwrap();
+    assert!(held.contains("Oslo") && held.contains("Skylight") && held.contains("ferry"));
+    assert!(!held.contains("Answer ") && !held.contains("DO-NOT-REPLAY"));
+    assert!(!held.contains("kepik-scratch://"));
+    assert!(messages[messages.len() - 2]["content"]
+        .as_str()
+        .unwrap()
+        .starts_with("Answer 99:"));
+    assert_eq!(
+        messages.last().unwrap()["content"],
+        "Where is the last one?"
+    );
+    assert!(!requests[0].to_string().contains("Answer 0:"));
+    assert!(requests[2].to_string().contains("Answer 0:"));
+    assert!(requests[2]
+        .to_string()
+        .contains("An old reference document."));
+    assert!(requests.iter().all(|body| body.get("tools").is_none()));
 }
 
 #[tokio::test]
@@ -1366,7 +1852,7 @@ async fn failed_call_aborts_siblings_without_approval_or_dispatch_then_replans()
                 .contains("NOT executed; replan")));
 }
 
-fn enable_test_spine(harness: &mut Harness) {
+pub(super) fn enable_test_spine(harness: &mut Harness) {
     harness.engine.context_spine = Some(Arc::new(
         context_pipeline::ContextPipeline::open(
             context_pipeline::ContextSpineConfig { enabled: true },
@@ -1911,6 +2397,153 @@ async fn retry_attempts_consume_request_budget_before_any_extra_provider_call() 
     assert_eq!(events.last().unwrap().get("reason"), Some(&json!("budget")));
 }
 
+fn retry_notices(output: &[EngineEvent]) -> Vec<(&'static str, Option<u16>, u32, u64)> {
+    output
+        .iter()
+        .filter_map(|event| match event {
+            EngineEvent::ProviderRetry {
+                class,
+                status,
+                attempt,
+                delay_ms,
+                retry_n,
+            } => {
+                assert!(*retry_n > 0);
+                Some((*class, *status, *attempt, *delay_ms))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn service_retry_notices_cover_only_real_waits() {
+    for (status, class, count) in [
+        (503, "server", 5),
+        (504, "timeout", 2),
+        (524, "timeout", 8),
+        (429, "rate_limit", 2),
+        (500, "server", 0),
+    ] {
+        let n = if count == 0 { 1 } else { count };
+        let body = if status == 429 {
+            r#"{"error":{"code":"rate_limit_exceeded"}}"#
+        } else {
+            "busy"
+        };
+        let mut responses: Vec<_> = (0..n).map(|_| Response::http_error(status, body)).collect();
+        let exhausted = matches!(status, 503 | 524);
+        if exhausted {
+            responses.push(Response::http_error(status, "busy"));
+        } else {
+            responses.push(answer("Recovered."));
+        }
+        let provider = ScriptedProvider::start(responses).await;
+        let mut harness = Harness::new(&provider);
+        let (result, output) = RETRY_WAIT_CAP
+            .scope(Duration::from_millis(1), harness.run())
+            .await;
+        assert_eq!(result.is_err(), exhausted, "{status}: {result:?}");
+        assert_eq!(provider.finish().await.len(), n + 1, "{status}");
+        let waits = retry_notices(&output);
+        assert_eq!(waits.len(), count, "{status}: {waits:?}");
+        for (i, wait) in waits.into_iter().enumerate() {
+            let cap = if status == 524 { 4 } else { 3 };
+            assert_eq!(
+                wait,
+                (class, Some(status), i as u32 + 1, 1000 << i.min(cap))
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn plain_http_errors_keep_checked_codes_in_live_and_durable_rows() {
+    for (status, body, expected) in [
+        (401, "bad login", Some("invalid_api_key")),
+        (
+            401,
+            r#"{"error":{"code":"insufficient_quota"}}"#,
+            Some("invalid_api_key"),
+        ),
+        (
+            403,
+            r#"{"error":{"code":"echoed-private-value"}}"#,
+            Some("invalid_api_key"),
+        ),
+        (
+            403,
+            r#"{"error":{"code":"model_not_found"}}"#,
+            Some("model_not_found"),
+        ),
+        (404, "no such model", Some("model_not_found")),
+        (
+            400,
+            r#"{"error":{"code":400,"message":"API key not valid.","status":"INVALID_ARGUMENT","details":[{"reason":"API_KEY_INVALID","domain":"googleapis.com"}]}}"#,
+            Some("invalid_api_key"),
+        ),
+        (
+            400,
+            r#"{"error":{"code":400,"message":"API_KEY_INVALID","status":"INVALID_ARGUMENT"}}"#,
+            None,
+        ),
+        (
+            400,
+            r#"{"error":{"code":"context_length_exceeded"}}"#,
+            Some("context_length_exceeded"),
+        ),
+        (
+            400,
+            r#"{"code":"invalid_api_key","error":{"code":"model_not_found"}}"#,
+            None,
+        ),
+        (400, r#"{"error":{"code":"echoed-private-value"}}"#, None),
+    ] {
+        let provider = ScriptedProvider::start(vec![Response::http_error(status, body)]).await;
+        let mut harness = Harness::new(&provider);
+        let (result, output) = harness.run().await;
+        assert!(result.is_err());
+        assert_eq!(provider.finish().await.len(), 1);
+        assert!(
+            output.iter().any(
+                |e| matches!(e, EngineEvent::Error { provider_code, http_status, .. }
+            if provider_code.as_deref() == expected && *http_status == Some(status))
+            ),
+            "{status} {expected:?}"
+        );
+        let rows = harness.events();
+        let row = rows.iter().find(|e| e.kind() == Some("error")).unwrap();
+        assert_eq!(row.get("http_status"), Some(&json!(status)));
+        assert_eq!(row.get("provider_code").and_then(Value::as_str), expected);
+    }
+}
+
+#[test]
+fn diagnostic_codes_do_not_classify_retries() {
+    use crate::provider::ProviderError;
+    for (status, expected) in [
+        (429, "rate_limit_exceeded"),
+        (503, "server_error"),
+        (599, "server_error"),
+    ] {
+        let err = ProviderError::Http {
+            status,
+            body: "unknown".into(),
+            retry_after: None,
+        };
+        let before = err.retry_class();
+        assert_eq!(err.diagnostic_code().as_deref(), Some(expected));
+        assert_eq!(err.responses_code(), None);
+        assert_eq!(err.retry_class(), before);
+    }
+    let stall = ProviderError::Stall {
+        phase: "first content",
+        seconds: 90,
+    };
+    assert_eq!(stall.terminal_classification().as_str(), "stall");
+    assert_eq!(stall.diagnostic_code(), None);
+}
+
 #[tokio::test]
 async fn setup_524_does_not_override_explicit_turn_limits() {
     for (requests, seconds, expected) in [(Some(1), None, "requests"), (None, Some(1), "wall_time")]
@@ -1974,7 +2607,7 @@ async fn setup_524_after_settled_tool_calls_retries_and_recovers() {
     assert!(events.iter().any(|e| e.kind() == Some("note")
         && e.get("text")
             .and_then(Value::as_str)
-            .is_some_and(|s| s.contains("HTTP 524"))));
+            .is_some_and(|s| s == "The service is slow to answer. Kepik will retry automatically. You can stop at any time.")));
     assert!(output.contains(&EngineEvent::AssistantCommitted {
         text: "recovered\n\n".into()
     }));
@@ -2000,14 +2633,20 @@ async fn setup_524_after_progress_keeps_the_backoff_ramp_without_repeating_note_
     let waits: Vec<_> = output
         .iter()
         .filter_map(|event| match event {
-            EngineEvent::ProviderRetry { attempt, delay_ms } => Some((*attempt, *delay_ms)),
+            EngineEvent::ProviderRetry {
+                class: "timeout",
+                status: Some(524),
+                attempt,
+                delay_ms,
+                ..
+            } => Some((*attempt, *delay_ms)),
             _ => None,
         })
         .collect();
     // The per-request attempt count restarts after progress, but the objective
     // ramp must keep climbing: 1s then 2s, never 1s forever. A repeated 1s is
     // how a long turn hammers a gateway that is already timing out.
-    assert_eq!(waits, [(1, 1000), (2, 2000)]);
+    assert_eq!(waits, [(1, 1000), (1, 2000)]);
     let requests = provider.finish().await;
     assert_eq!(requests.len(), 4);
     assert_eq!(requests[0], requests[1]);
@@ -2021,6 +2660,7 @@ async fn setup_524_after_progress_keeps_the_backoff_ramp_without_repeating_note_
     assert_eq!(retries.len(), 2);
     for (n, row) in retries.iter().enumerate() {
         assert_eq!(row.get("retry"), Some(&json!(n + 1)));
+        assert_eq!(row.get("attempt"), (n > 0).then_some(&json!(1)));
         let expected = if n == 0 { 1_000 } else { 2_000 };
         assert_eq!(row.get("delay_ms"), Some(&json!(expected)));
     }
@@ -2030,7 +2670,7 @@ async fn setup_524_after_progress_keeps_the_backoff_ramp_without_repeating_note_
             .filter(|e| e.kind() == Some("note")
                 && e.get("text")
                     .and_then(Value::as_str)
-                    .is_some_and(|s| s.contains("HTTP 524")))
+                    .is_some_and(|s| s == "The service is slow to answer. Kepik will retry automatically. You can stop at any time."))
             .count(),
         1
     );
@@ -2156,6 +2796,102 @@ async fn short_rate_limit_after_tools_retries_only_the_follow_up() {
     let count = |kind| events.iter().filter(|e| e.kind() == Some(kind)).count();
     assert_eq!(count("retry"), 1);
     assert_eq!(count("tool_result"), 1);
+}
+
+#[tokio::test]
+async fn a_fresh_read_after_pressure_is_not_a_repeat() {
+    let mut replies = Vec::new();
+    for (n, file) in (0..8).chain([0, 0]).enumerate() {
+        let args = json!({"path":format!("{file}.txt"),"offset":1,"limit":40 - n});
+        replies.push(Response::sse(tool_stream(
+            vec![tool(&format!("r{n}"), "read", args)],
+            "tool_calls",
+            true,
+        )));
+    }
+    replies.push(answer("Finished."));
+    let provider = ScriptedProvider::start(replies).await;
+    let mut harness = Harness::new(&provider);
+    for file in 0..8 {
+        std::fs::write(
+            harness.workspace.path().join(format!("{file}.txt")),
+            (1..=40)
+                .map(|line| format!("evidence-{file}-{line}-{}\n", "a".repeat(90)))
+                .collect::<String>(),
+        )
+        .unwrap();
+    }
+    let spine = Arc::new(
+        context_pipeline::ContextPipeline::open(
+            context_pipeline::ContextSpineConfig { enabled: true },
+            harness.home.path(),
+            harness.workspace.path(),
+            "engine-test",
+        )
+        .unwrap(),
+    );
+    spine.set_window_override(1_048_576);
+    spine.set_target_input_tokens(Some(4096));
+    harness.engine.context_spine = Some(spine);
+    harness.run().await.0.unwrap();
+    let requests = provider.finish().await;
+    assert_eq!(requests.len(), 11);
+    // A compact preview can keep the first line. Check the actual body.
+    assert_eq!(json_string_occurrences(&requests[1], "evidence-0-20-"), 1);
+    assert_eq!(json_string_occurrences(&requests[8], "evidence-0-20-"), 0);
+    assert_eq!(json_string_occurrences(&requests[9], "evidence-0-20-"), 1);
+    assert_eq!(
+        json_string_occurrences(&requests[10], "You requested overlapping lines"),
+        0
+    );
+}
+
+#[tokio::test]
+async fn two_explicit_rate_limits_after_a_read_do_not_repeat_it_or_retry_a_quota() {
+    let limit = || Response::http_error(429, r#"{"error":{"code":"rate_limit_exceeded"}}"#);
+    let provider = ScriptedProvider::start(vec![
+        Response::sse(tool_stream(
+            vec![tool("read_0", "read", json!({"path":"a.txt"}))],
+            "tool_calls",
+            true,
+        )),
+        limit(),
+        limit(),
+        answer("Finished."),
+        Response::http_error(429, r#"{"error":{"code":"insufficient_quota"}}"#),
+    ])
+    .await;
+    let mut harness = Harness::new(&provider);
+    std::fs::write(harness.workspace.path().join("a.txt"), "once").unwrap();
+    RETRY_WAIT_CAP
+        .scope(Duration::from_millis(1), async {
+            harness.run().await.0.unwrap();
+            assert!(harness
+                .run()
+                .await
+                .0
+                .unwrap_err()
+                .contains("insufficient_quota"));
+        })
+        .await;
+    let requests = provider.finish().await;
+    assert_eq!(requests.len(), 5);
+    assert_eq!(requests[1]["messages"], requests[2]["messages"]);
+    assert_eq!(requests[2]["messages"], requests[3]["messages"]);
+    let events = harness.events();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.kind() == Some("tool_result"))
+            .count(),
+        1
+    );
+    let waits: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind() == Some("retry"))
+        .map(|e| e.get("delay_ms").unwrap().as_u64().unwrap())
+        .collect();
+    assert_eq!(waits, [1000, 2000]);
 }
 
 #[tokio::test]
@@ -3403,9 +4139,12 @@ async fn content_filter_finish_completes_with_salvage_text() {
     let _ = provider.finish().await;
 }
 
-#[tokio::test]
-async fn provider_transport_setup_failure_retries_with_durable_fact() {
-    let provider = ScriptedProvider::start(vec![answer("unused")]).await;
+tokio::task_local! {
+    // Scale only the sleep, after journaling the actual retry schedule.
+    pub(super) static RETRY_WAIT_CAP: Duration;
+}
+
+fn failed_connect_engine() -> (Engine, TempDir, TempDir) {
     let home = tempdir().unwrap();
     let workspace = tempdir().unwrap();
     let journal = Journal::new(home.path(), "retry-test").unwrap();
@@ -3413,39 +4152,104 @@ async fn provider_transport_setup_failure_retries_with_durable_fact() {
     let host = RuntimeToolHost::new(host_journal, workspace.path(), "retry-test").unwrap();
     // The fixture is intentionally pointed at a closed local port. This
     // validates classification/budget without any network dependency.
-    let mut engine = Engine::with_parts(
+    let engine = Engine::with_parts(
         journal,
         FsTool::new(workspace.path()).unwrap(),
-        ProviderClient::with_protocol("http://127.0.0.1:1", "", ProviderProtocol::OpenAi),
+        ProviderClient::with_protocol(FAILED_CONNECT_ENDPOINT, "", ProviderProtocol::OpenAi),
         Box::new(host),
         "test-model",
     );
+    (engine, home, workspace)
+}
+
+pub(super) async fn failed_connect_trace() -> (EngineError, Vec<JournalEvent>, Vec<EngineEvent>) {
+    let (mut engine, home, _workspace) = failed_connect_engine();
     let mut output = Vec::new();
-    let error = engine
-        .chat_events("retry", |event| output.push(event))
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("after 3 retries"));
-    crate::trace_contract::assert_case(
-        "retry",
-        &Journal::open_existing(home.path(), "retry-test")
-            .unwrap()
-            .read_all()
-            .unwrap(),
-    );
+    let run = engine.chat_events("retry", |event| output.push(event));
+    let error = timeout(
+        Duration::from_secs(5),
+        RETRY_WAIT_CAP.scope(Duration::from_millis(1), run),
+    )
+    .await
+    .expect("connect failure deadline")
+    .unwrap_err();
+    assert!(error.to_string().contains("after 5 retries"), "{error}");
     let events = Journal::open_existing(home.path(), "retry-test")
         .unwrap()
         .read_all()
         .unwrap();
+    (error, events, output)
+}
+
+#[tokio::test]
+async fn a_disconnected_turn_can_stop_before_reconnecting() {
+    for boundary in [false, true] {
+        let (mut engine, home, _workspace) = failed_connect_engine();
+        let cancel = TurnCancellation::default();
+        let run = engine.chat_events_cancellable("retry", &cancel, |_| {});
+        let rows = || {
+            Journal::open_existing(home.path(), "retry-test")
+                .unwrap()
+                .read_all()
+                .unwrap()
+        };
+        let stop = async {
+            loop {
+                if rows().iter().any(|e| e.kind() == Some("retry")) {
+                    if boundary {
+                        cancel.request_message();
+                    } else {
+                        cancel.request_now();
+                    }
+                    return tokio::time::Instant::now();
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let (result, stopped) = timeout(Duration::from_secs(5), async { tokio::join!(run, stop) })
+            .await
+            .unwrap();
+        result.unwrap();
+        assert!(
+            stopped.elapsed() < Duration::from_millis(800),
+            "stop waited out the one-second backoff"
+        );
+        let events = rows();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.kind() == Some("provider_request"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            events.last().unwrap().get("reason"),
+            Some(&json!("interrupted"))
+        );
+    }
+}
+
+#[tokio::test]
+async fn provider_transport_setup_failure_retries_with_durable_fact() {
+    let (_, events, output) = failed_connect_trace().await;
+    assert_eq!(
+        retry_notices(&output),
+        [
+            ("transport", None, 1, 1000),
+            ("transport", None, 2, 2000),
+            ("transport", None, 3, 4000),
+            ("transport", None, 4, 8000),
+            ("transport", None, 5, 8000),
+        ]
+    );
+    crate::trace_contract::assert_case("retry", &events);
     assert_eq!(
         events
             .iter()
             .filter(|event| event.kind() == Some("retry"))
             .count(),
-        3
+        5
     );
-    drop(provider);
 }
 
 #[tokio::test]
@@ -4735,6 +5539,217 @@ async fn settings_max_output_tokens_reaches_request_options_for_capable_routes()
     .unwrap();
     let engine = harness.engine.with_settings_home(harness.home.path());
     assert_eq!(engine.reasoning_request_options().max_output_tokens, None);
+}
+
+#[test]
+fn request_output_cap_distinguishes_shared_and_independent_limits() {
+    use ProviderProtocol::*;
+    let budget = |protocol, requested, shared, input, output, estimate| {
+        request_output_cap(
+            Some(protocol),
+            requested,
+            ModelLimits {
+                context_length: shared,
+                max_input_tokens: input,
+                max_output_tokens: output,
+                ..Default::default()
+            },
+            estimate,
+        )
+    };
+    // Thinking counts against a Gemini limit: only the person's own is sent.
+    for (requested, shared, output, estimate, sent) in [
+        (None, None, Some(4096), None, None),
+        (None, Some(8192), None, Some(4438), None),
+        (Some(2048), None, Some(4096), Some(4300), Some(2048)),
+        (Some(16384), None, Some(1024), None, Some(1024)),
+        (Some(8192), Some(8192), None, Some(4438), Some(2730)),
+    ] {
+        assert_eq!(
+            budget(Gemini, requested, shared, None, output, estimate),
+            sent
+        );
+    }
+    {
+        let protocol = Anthropic;
+        assert_eq!(
+            budget(protocol, None, None, Some(8192), None, Some(4438)),
+            None
+        );
+        assert_eq!(
+            budget(protocol, None, None, None, Some(4096), None),
+            Some(4096)
+        );
+        assert_eq!(
+            budget(
+                protocol,
+                Some(2048),
+                None,
+                Some(8192),
+                Some(4096),
+                Some(4300)
+            ),
+            Some(2048)
+        );
+        assert_eq!(
+            budget(protocol, Some(16384), None, None, Some(1024), None),
+            Some(1024)
+        );
+        assert_eq!(
+            budget(protocol, None, Some(32768), None, Some(32768), Some(20000)),
+            None
+        );
+        assert_eq!(
+            budget(protocol, None, Some(8192), None, None, Some(4438)),
+            Some(2730)
+        );
+        assert_eq!(
+            budget(protocol, None, Some(16384), None, None, Some(4096)),
+            None
+        );
+        assert_eq!(
+            budget(
+                protocol,
+                None,
+                Some(131072),
+                Some(8192),
+                Some(8192),
+                Some(7000)
+            ),
+            None
+        );
+        assert_eq!(
+            budget(protocol, None, Some(2048), None, None, Some(1024)),
+            Some(682)
+        );
+        assert_eq!(budget(protocol, None, None, None, Some(0), None), None);
+    }
+    for protocol in [OpenAi, OpenAiResponses] {
+        assert_eq!(
+            budget(protocol, None, Some(8192), None, Some(4096), Some(4200)),
+            None
+        );
+    }
+    assert_eq!(
+        budget(OpenAiResponses, Some(8192), None, None, Some(4096), None),
+        Some(4096)
+    );
+    assert_eq!(
+        budget(
+            OpenAiResponses,
+            Some(8192),
+            Some(8192),
+            None,
+            None,
+            Some(4438)
+        ),
+        Some(2730)
+    );
+}
+
+#[tokio::test]
+async fn request_caps_reach_native_adapters_without_crossing_protocols() {
+    let anthropic = || {
+        Response::sse([
+        frame(json!({"type":"message_start","message":{"usage":{"input_tokens":2,"output_tokens":0}}})),
+        frame(json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}})),
+        frame(json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}})),
+        frame(json!({"type":"message_stop"})),
+    ].concat())
+    };
+    let gemini = || {
+        Response::sse([
+        frame(json!({"candidates":[{"content":{"parts":[{"text":"ok"}]}}]})),
+        frame(json!({"candidates":[{"finishReason":"STOP","content":{"parts":[]}}],"usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":1,"totalTokenCount":3}})),
+    ].concat())
+    };
+    for (protocol, reply, field) in [
+        (ProviderProtocol::Anthropic, anthropic(), "/max_tokens"),
+        (
+            ProviderProtocol::Gemini,
+            gemini(),
+            "/generationConfig/maxOutputTokens",
+        ),
+        (ProviderProtocol::OpenAi, answer("complete"), "/max_tokens"),
+    ] {
+        let provider = ScriptedProvider::start(vec![reply]).await;
+        let mut harness = Harness::with_model_and_protocol(&provider, protocol, "fixture-model");
+        std::fs::write(
+            harness.home.path().join("settings.json"),
+            json!({"KEPIK_MAX_OUTPUT_TOKENS": 8192}).to_string(),
+        )
+        .unwrap();
+        harness.engine = harness
+            .engine
+            .with_settings_home(harness.home.path())
+            .with_model_limits(ModelLimits {
+                context_length: Some(131072),
+                max_input_tokens: Some(8192),
+                max_output_tokens: Some(901),
+                ..Default::default()
+            });
+        harness.run().await.0.unwrap();
+        let requests = provider.finish().await;
+        assert_eq!(requests.len(), 1);
+        let wire = requests[0].pointer(field).and_then(Value::as_u64);
+        assert_eq!(wire, (protocol != ProviderProtocol::OpenAi).then_some(901));
+        assert!(requests[0].get("max_completion_tokens").is_none());
+        let events = harness.events();
+        let request = events
+            .iter()
+            .find(|e| e.kind() == Some("provider_request"))
+            .unwrap();
+        assert_eq!(
+            request.get("max_output_tokens").and_then(Value::as_u64),
+            wire
+        );
+    }
+}
+
+#[tokio::test]
+async fn request_caps_use_one_projection_for_anthropic_retries() {
+    let provider = ScriptedProvider::start(vec![
+        Response::http_error(503, "busy"),
+        Response::sse([
+            frame(json!({"type":"message_start","message":{"usage":{"input_tokens":2,"output_tokens":0}}})),
+            frame(json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}})),
+            frame(json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}})),
+            frame(json!({"type":"message_stop"})),
+        ].concat())
+    ]).await;
+    let mut harness = Harness::with_protocol(&provider, ProviderProtocol::Anthropic);
+    enable_test_spine(&mut harness);
+    std::fs::write(
+        harness.home.path().join("settings.json"),
+        json!({"KEPIK_MAX_OUTPUT_TOKENS": 16384}).to_string(),
+    )
+    .unwrap();
+    harness.engine = harness
+        .engine
+        .with_settings_home(harness.home.path())
+        .with_model_limits(ModelLimits {
+            context_length: Some(16384),
+            ..ModelLimits::default()
+        });
+    harness.run().await.0.unwrap();
+    let requests = provider.finish().await;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0], requests[1]);
+    let cap = requests[0]["max_tokens"].as_u64().unwrap();
+    let events = harness.events();
+    let attempts: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind() == Some("provider_request"))
+        .collect();
+    assert_eq!(attempts.len(), 2);
+    for request in attempts {
+        let estimate = request
+            .get("estimated_input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap();
+        assert!(estimate > 0 && cap > 0 && cap + estimate <= 16384);
+        assert_eq!(request.get("max_output_tokens"), Some(&json!(cap)));
+    }
 }
 
 #[tokio::test]

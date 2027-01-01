@@ -2,12 +2,41 @@
 //! in native_restore.rs and never performed by inspection. A serialized plan is
 //! evidence, never permission to restore; validation must run under apply locks.
 use super::*;
+#[cfg(not(windows))]
+use std::fs::canonicalize as canonical_restore_path;
 
 mod restore;
 pub use restore::{inspect_native_restore_intent, NativeRestoreRecovery, NativeRestoreReport};
 
 mod receipt_undo;
 pub use receipt_undo::{NativeReceiptUndoPlan, NativeReceiptUndoStep};
+
+#[cfg(windows)]
+fn canonical_restore_path(path: &Path) -> io::Result<PathBuf> {
+    let path = if path.is_absolute() {
+        normalize_native_target(path)?
+    } else {
+        normalize_native_target(&std::path::absolute(path)?)?
+    };
+    if normalize_native_target(&fs::canonicalize(&path)?)? != path {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "native restore refuses an aliased Windows path",
+        ));
+    }
+    Ok(path)
+}
+
+// Relative proof keys must match the ckpt/cN/... schedule on every host.
+fn restore_evidence_key(session: &Path, path: &Path) -> io::Result<String> {
+    let relative = path
+        .strip_prefix(session)
+        .map_err(|_| io::Error::new(ErrorKind::InvalidData, "restore evidence outside session"))?;
+    let key = relative.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    let key = key.replace('\\', "/");
+    Ok(key)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NativeRestoreState {
@@ -22,6 +51,25 @@ pub struct NativeRestoreStep {
     pub checkpoint_id: Option<u64>,
     pub blob_path: Option<String>,
     pub desired: NativeRestoreState,
+}
+
+// A checkpoint is processed once per target. Its raw manifest keys can be
+// distinct even when they resolve to the same target in the schedule.
+fn add_checkpoint_step(
+    steps: &mut Vec<NativeRestoreStep>,
+    step: NativeRestoreStep,
+) -> io::Result<()> {
+    if steps
+        .last()
+        .is_some_and(|last| last.checkpoint_id == step.checkpoint_id)
+    {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "duplicate target in a native restore checkpoint",
+        ));
+    }
+    steps.push(step);
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -54,8 +102,9 @@ pub struct NativeWorkspaceIdentity {
 
 impl NativeWorkspaceIdentity {
     fn capture(root: &Path) -> io::Result<Self> {
+        let canonical = canonical_restore_path(root)?;
         let metadata = fs::symlink_metadata(root)?;
-        if !metadata.is_dir() || fs::canonicalize(root)? != root {
+        if !metadata.is_dir() || canonical != root {
             return Err(io::Error::new(
                 ErrorKind::PermissionDenied,
                 "native restore workspace root was substituted or is not canonical",
@@ -100,7 +149,7 @@ impl NativeJournal {
                 "unsupported native restore plan",
             ));
         }
-        let workspace = fs::canonicalize(workspace)?;
+        let workspace = canonical_restore_path(workspace)?;
         if Path::new(&plan.workspace_root) != workspace {
             return Err(io::Error::new(
                 ErrorKind::PermissionDenied,
@@ -136,7 +185,7 @@ impl NativeJournal {
                 "cannot plan restore from a torn native journal",
             ));
         }
-        let workspace = fs::canonicalize(workspace)?;
+        let workspace = canonical_restore_path(workspace)?;
         if !workspace.is_dir() {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
@@ -194,14 +243,7 @@ impl NativeJournal {
             }
             // Pin inactive manifests as well. Otherwise an inactive->active
             // flip during planning could silently omit an affected checkpoint.
-            manifest_sha256.insert(
-                manifest_path
-                    .strip_prefix(session)
-                    .unwrap()
-                    .to_string_lossy()
-                    .into_owned(),
-                before_hash,
-            );
+            manifest_sha256.insert(restore_evidence_key(session, &manifest_path)?, before_hash);
             if checkpoint.manifest.get("inactive").and_then(Value::as_bool) == Some(true) {
                 continue;
             }
@@ -270,13 +312,7 @@ impl NativeJournal {
                         .and_then(Value::as_u64)
                         .map(|mode| mode as u32);
                     (
-                        Some(
-                            blob_file
-                                .strip_prefix(session)
-                                .unwrap()
-                                .to_string_lossy()
-                                .into_owned(),
-                        ),
+                        Some(restore_evidence_key(session, &blob_file)?),
                         NativeRestoreState {
                             missing: false,
                             sha256: Some(native_file_hash(&blob_file)?),
@@ -284,15 +320,14 @@ impl NativeJournal {
                         },
                     )
                 };
-                targets
-                    .get_mut(&key)
-                    .unwrap()
-                    .steps
-                    .push(NativeRestoreStep {
+                add_checkpoint_step(
+                    &mut targets.get_mut(&key).unwrap().steps,
+                    NativeRestoreStep {
                         checkpoint_id: Some(checkpoint_id),
                         blob_path,
                         desired,
-                    });
+                    },
+                )?;
             }
         }
         let mut current_ids = checkpoint_ids(&checkpoint_root, id)?;
@@ -384,6 +419,8 @@ fn contained_target(root: &Path, target: &Path) -> io::Result<PathBuf> {
             "restore target must be absolute without traversal",
         ));
     }
+    #[cfg(windows)]
+    let target = normalize_native_target(target)?;
     let relative = target.strip_prefix(root).map_err(|_| {
         io::Error::new(
             ErrorKind::PermissionDenied,
@@ -413,12 +450,43 @@ fn contained_target(root: &Path, target: &Path) -> io::Result<PathBuf> {
                     "restore target ancestor is not a directory",
                 ))
             }
+            #[cfg(windows)]
+            Ok(metadata) => verify_windows_restore_component(&path, &metadata)?,
+            #[cfg(not(windows))]
             Ok(_) => {}
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
     }
     Ok(path)
+}
+
+#[cfg(windows)]
+pub(super) fn verify_windows_restore_component(
+    path: &Path,
+    metadata: &fs::Metadata,
+) -> io::Result<()> {
+    use crate::tools::fs::windows_containment::{
+        is_device_attribute, is_reparse_point, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+
+    let attributes = metadata.file_attributes();
+    if is_reparse_point(attributes) || is_device_attribute(attributes) {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "native restore refuses Windows reparse points and devices",
+        ));
+    }
+    canonical_restore_path(path)?;
+    if metadata.is_file() {
+        let file = OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        crate::tools::check_single_link(&file)?;
+    }
+    Ok(())
 }
 
 fn restore_state(path: &Path) -> io::Result<NativeRestoreState> {
@@ -463,6 +531,148 @@ fn native_file_hash(path: &Path) -> io::Result<String> {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_restore_unifies_drive_forms_and_pins_portable_evidence() {
+        let home = tempdir().unwrap();
+        let workspace = home.path().join("dossier été");
+        fs::create_dir(&workspace).unwrap();
+        let canonical = fs::canonicalize(&workspace).unwrap();
+        let file = workspace.join("note.txt");
+        let missing = workspace.join("new.txt");
+        fs::write(&file, b"saved").unwrap();
+        let mut journal = NativeJournal::create_session(home.path(), "s", Map::new()).unwrap();
+        journal.append("user", Map::new()).unwrap();
+        let id = journal
+            .checkpoint(
+                &[file.clone(), canonical.join("note.txt"), missing.clone()],
+                Some(&canonical),
+            )
+            .unwrap();
+        let manifest = journal.inspect_checkpoint(id).unwrap().manifest;
+        assert_eq!(manifest["files"], serde_json::json!([file]));
+        assert_eq!(manifest["missing"], serde_json::json!([missing]));
+        fs::write(&file, b"changed").unwrap();
+        fs::write(&missing, b"created").unwrap();
+        let plan = journal.plan_restore(id, &canonical).unwrap();
+        assert_eq!(plan, journal.plan_restore(id, &workspace).unwrap());
+        assert_eq!(plan.targets.len(), 2);
+        assert!(plan.manifest_sha256.contains_key("ckpt/c0/manifest.json"));
+        let digest = manifest["blobs"][file.to_str().unwrap()].as_str().unwrap();
+        assert!(plan
+            .targets
+            .iter()
+            .any(|target| { target.steps[0].blob_path == Some(format!("ckpt/c0/{digest}")) }));
+        journal.restore_checkpoint_staged(id, &workspace).unwrap();
+        assert_eq!(fs::read(file).unwrap(), b"saved");
+        assert!(!missing.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_restore_accepts_an_old_drive_key_but_rejects_a_conflicting_alias() {
+        let home = tempdir().unwrap();
+        let workspace = home.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let file = workspace.join("note");
+        fs::write(&file, b"saved").unwrap();
+        let mut journal = NativeJournal::create_session(home.path(), "s", Map::new()).unwrap();
+        let id = journal
+            .checkpoint(std::slice::from_ref(&file), Some(&workspace))
+            .unwrap();
+        let manifest_path = journal.path.parent().unwrap().join("ckpt/c0/manifest.json");
+        let mut manifest = journal.inspect_checkpoint(id).unwrap().manifest;
+        let verbatim = fs::canonicalize(&file)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(Path::new(&verbatim), file);
+        manifest["files"] = serde_json::json!([verbatim]);
+        for field in ["blobs", "modes"] {
+            let keys = manifest[field].as_object_mut().unwrap();
+            let value = keys.remove(file.to_str().unwrap()).unwrap();
+            keys.insert(verbatim.clone(), value);
+        }
+        fs::write(&file, b"edited").unwrap();
+        manifest["missing"] = serde_json::json!([file]);
+        fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let before = fs::read(&journal.path).unwrap();
+        assert_eq!(
+            journal
+                .restore_checkpoint_staged(id, &workspace)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidData
+        );
+        assert_eq!(fs::read(&file).unwrap(), b"edited");
+        assert_eq!(fs::read(&journal.path).unwrap(), before);
+        manifest["missing"] = serde_json::json!([]);
+        fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        journal.restore_checkpoint_staged(id, &workspace).unwrap();
+        assert_eq!(fs::read(file).unwrap(), b"saved");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_restore_refuses_ambiguous_drive_and_device_names() {
+        for path in [
+            r"C:relative",
+            r"\\server\share\file",
+            r"\\.\C:\work\file",
+            r"\\?\UNC\server\share\file",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\file",
+            r"\\?\C:\work\..\file",
+            r"\\?\C:\work\file.",
+            r"C:\work\file ",
+            r"C:\work\file:stream",
+            r"C:\work\AUX.txt",
+        ] {
+            assert_eq!(
+                normalize_native_target(Path::new(path)).unwrap_err().kind(),
+                ErrorKind::PermissionDenied,
+                "{path}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_restore_refuses_hard_links_and_junctions_after_checkpoint() {
+        let home = tempdir().unwrap();
+        let workspace = home.path().join("workspace");
+        let nested = workspace.join("nested");
+        let outside = home.path().join("outside");
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir(&outside).unwrap();
+        let file = nested.join("note");
+        fs::write(&file, b"saved").unwrap();
+        fs::write(outside.join("note"), b"unrelated").unwrap();
+        let mut journal = NativeJournal::create_session(home.path(), "s", Map::new()).unwrap();
+        let id = journal
+            .checkpoint(std::slice::from_ref(&file), Some(&workspace))
+            .unwrap();
+        let before = fs::read(&journal.path).unwrap();
+        fs::hard_link(&file, outside.join("link")).unwrap();
+        assert_eq!(
+            journal.plan_restore(id, &workspace).unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+        fs::rename(&nested, workspace.join("previous")).unwrap();
+        let link = std::process::Command::new("cmd.exe")
+            .current_dir(&workspace)
+            .args(["/d", "/c", "mklink", "/J", "nested", r"..\outside"])
+            .output()
+            .unwrap();
+        assert!(link.status.success(), "{link:?}");
+        assert_eq!(
+            journal.plan_restore(id, &workspace).unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert_eq!(fs::read(outside.join("note")).unwrap(), b"unrelated");
+        assert_eq!(fs::read(&journal.path).unwrap(), before);
+    }
 
     #[test]
     fn validation_refuses_tampered_and_stale_plans_without_workspace_or_journal_writes() {

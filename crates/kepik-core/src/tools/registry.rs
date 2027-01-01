@@ -2,6 +2,30 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 const GATE_INCOMPLETE: &str = "M6 tool security gate is not complete";
+const READ_HANDLES: &str =
+    " Retained kepik-scratch://... handles are accepted. Use kepik-output://... only when exec is advertised.";
+
+// Windows passes the script in one NAME=value environment entry. Count the
+// ASCII name, '=' and trailing NUL against the 32,767 UTF-16 unit limit.
+pub(super) const WINDOWS_EXEC_SOURCE: &str = "KEPIK_EXEC_SOURCE";
+const WINDOWS_EXEC_UNITS: usize = 32_767 - WINDOWS_EXEC_SOURCE.len() - 2;
+const EXEC_BYTES: usize = 256 * 1024;
+
+/// JSON Schema maxLength counts Unicode scalars. The transport limit uses
+/// different units, so check the actual encoding before approval and launch.
+pub(super) fn validate_exec_length(command: &str, windows: bool) -> Result<(), String> {
+    if windows && command.encode_utf16().nth(WINDOWS_EXEC_UNITS).is_some() {
+        return Err(format!(
+            "Windows command too long. Maximum {WINDOWS_EXEC_UNITS} UTF-16 code units. Write a project script first."
+        ));
+    }
+    if command.len() > EXEC_BYTES {
+        return Err(format!(
+            "Command too long. Maximum {EXEC_BYTES} UTF-8 bytes."
+        ));
+    }
+    Ok(())
+}
 
 /// The exact refusal text for a `spawn` call when the subagent executor is not
 /// wired into this build (B4(b1)). One source, cited by the host and tests.
@@ -67,9 +91,8 @@ impl EffectsScope {
     }
 
     /// Probe the effective process execution surface for `access` and `network`.
-    /// On Windows, `WorkspaceAccess::MachineCommands` (`TrustedHost` mode) runs
-    /// PowerShell directly on the host rather than inside MXC, so it probes
-    /// `windows_exec::trusted_status()` instead of MXC.
+    /// Probe direct Windows PowerShell only for a machine command grant with
+    /// full network access. Isolated machine commands still require MXC.
     pub fn for_workspace(
         access: super::machine::WorkspaceAccess,
         network: super::sandbox::NetworkMode,
@@ -108,7 +131,7 @@ impl EffectsScope {
         trusted_probe: impl Fn() -> bool,
     ) -> Self {
         #[cfg(windows)]
-        if access == super::machine::WorkspaceAccess::MachineCommands {
+        if access.uses_windows_host_shell(network) {
             return if trusted_probe() {
                 Self::WriteEditExec
             } else {
@@ -169,7 +192,8 @@ impl EffectsScope {
     /// descriptor is only present when the subagents gate is ON, so this adds
     /// no capability to a gated-off registry.
     pub fn admits(self, descriptor: &ToolDescriptor) -> bool {
-        let spawn = descriptor.name == "spawn" && descriptor.effect == ToolEffect::SubAgent;
+        let spawn = matches!(descriptor.name.as_str(), "spawn" | "wait_agent")
+            && descriptor.effect == ToolEffect::SubAgent;
         if spawn {
             return true;
         }
@@ -342,7 +366,7 @@ pub fn builtin_descriptors_for_access(
             object_schema(
                 &["path"],
                 json!({
-                    "path": bounded_string(1, 4096, "Workspace-relative file path, or a retained kepik-scratch://... or kepik-output://... handle."),
+                    "path": bounded_string(1, 4096, &format!("Workspace-relative file path.{READ_HANDLES}")),
                     "offset": {
                         "type": "integer",
                         "minimum": 1,
@@ -387,7 +411,7 @@ pub fn builtin_descriptors_for_access(
         ),
         descriptor(
             "grep",
-            "Search text files or a single kepik-scratch:// handle by regular expression. Scratch matches include the offset for read.",
+            "Search files or a kepik-scratch:// handle by regular expression. For omitted text, search the episode source. Indexes search their verified parts. Use read with the matching part handle and offset.",
             object_schema(
                 &["pattern"],
                 json!({
@@ -399,7 +423,7 @@ pub fn builtin_descriptors_for_access(
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 200,
-                        "description": "Maximum number of matching lines reported."
+                        "description": "Maximum matching lines in files or excerpts in retained text. Distant hits on one long retained line can return separate read offsets."
                     }
                 }),
             ),
@@ -443,13 +467,13 @@ pub fn builtin_descriptors_for_access(
         ),
         descriptor(
             "write",
-            "Write content with an exact precondition inside a granted capability root.",
+            "Create a file with path and content. To replace a nonempty file, supply its exact current text in expected or use edit for a small change. Reserve cited_paths for exec.",
             object_schema(
                 &["path", "content"],
                 json!({
                     "path": bounded_string(1, 4096, "Workspace-relative file path."),
                     "content": bounded_string(0, 8 * 1024 * 1024, "Complete replacement content."),
-                    "expected": bounded_string(0, 8 * 1024 * 1024, "Exact current content precondition.")
+                    "expected": bounded_string(0, 8 * 1024 * 1024, "Entire current text including the final newline. Omitting it requires an absent or empty file.")
                 }),
             ),
             tool_result_schema(),
@@ -495,17 +519,22 @@ pub fn builtin_descriptors_for_access(
     if gates.subagents {
         descriptors.push(descriptor(
             "spawn",
-            "Delegate a bounded objective to a native subagent. Batch mode=ro calls for parallel work and peer messages. A read-only parent may request mode=ro only. For a short answer, specify its length in deliverable. Limit work with steps_cap.",
+            "Start a subagent in the background and get its id at once. Any number can run together while you keep working. Collect reports with wait_agent. Work alone when the user requests it, and on simple tasks unless asked for help. Give each child a distinct question, exact source paths and a deliverable, and give writing children separate files. Adjacent mode=ro calls can exchange messages. Verify decisive evidence and resolve disagreements without repeating the entire investigation. A read-only parent may request mode=ro only. For a short answer, specify its length in deliverable. Limit work with steps_cap.",
             object_schema(
                 &["objective"],
                 json!({
-                    "objective": bounded_string(1, 8192, "What the child must accomplish."),
+                    "objective": bounded_string(1, 8192, "The child's task. Specify any specialty, perspective and sources here or in constraints."),
                     "task": bounded_string(1, 8192, "Legacy v1 alias for objective; objective wins when both are present."),
                     "deliverable": bounded_string(0, 4096, "What the child must return; defaults to the final report answering the task."),
+                    "method": {
+                        "type": "string",
+                        "enum": ["trace", "challenge", "verify", "synthesize"],
+                        "description": "Optional working method. Trace a causal path, challenge a hypothesis, verify against original evidence or synthesize findings. Permissions stay unchanged."
+                    },
                     "mode": {
                         "type": "string",
                         "enum": ["ro", "rw"],
-                        "description": "ro = read-only child; rw = writing child (requires a writing parent)."
+                        "description": "Use ro for research. Use rw only for authorized file changes. Defaults to ro, including under full access."
                     },
                     "constraints": {
                         "type": "array",
@@ -514,11 +543,25 @@ pub fn builtin_descriptors_for_access(
                     },
                     "steps_cap": {
                         "type": "integer", "minimum": 1, "maximum": 1000,
-                        "description": "Model iterations, default 50. Values below 5 become 5 and values above 120 become 120. One iteration may use several tools."
+                        "description": "Model iterations, default 80. Values below 5 become 5 and values above 300 become 300. One iteration may use several tools."
                     },
                     "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 300000}
                 }),
             ),
+            tool_result_schema(),
+            ToolEffect::SubAgent,
+            true,
+            false,
+            None,
+        ));
+        descriptors.push(descriptor(
+            "wait_agent",
+            "Wait for subagent reports: id for one, ids for several, neither for every report not yet collected. Only this tool waits, so call it when you need the answers. With timeout_ms, or when the user writes, it returns early with the pending ids and those children keep running.",
+            object_schema(&[],json!({
+                "id":{"type":"string","minLength":1},
+                "ids":{"type":"array","minItems":1,"items":{"type":"string","minLength":1}},
+                "timeout_ms":{"type":"integer","minimum":1,"maximum":300000}
+            })),
             tool_result_schema(),
             ToolEffect::SubAgent,
             true,
@@ -541,13 +584,18 @@ pub fn builtin_descriptors_for_access(
                             "Directory."
                         }
                         "glob" | "grep" => {
-                            tool.description.push_str(" Set path to the target directory. Omitting it searches the starting project only.");
-                            "Directory."
+                            tool.description
+                                .push_str(" Omitting path searches the starting project only.");
+                            if tool.name == "grep" {
+                                "Directory or file."
+                            } else {
+                                "Directory."
+                            }
                         }
                         _ => "File.",
                     };
                     let handle_note = match tool.name.as_str() {
-                        "read" => " Retained kepik-scratch://... and kepik-output://... handles are also accepted.",
+                        "read" => READ_HANDLES,
                         "grep" => " A single retained kepik-scratch:// handle is also accepted without glob.",
                         _ => "",
                     };
@@ -573,19 +621,25 @@ fn exec_descriptor(
     access: super::WorkspaceAccess,
 ) -> ToolDescriptor {
     let machine = access == super::WorkspaceAccess::MachineCommands;
-    let ps_tip = "For 5.1 compatibility, chain with ';' instead of '&&'. Pipe a single-quoted here-string (@' ... '@ | ssh host bash -s) for multiline remote or Python commands. \
+    let direct = access.uses_windows_host_shell(network);
+    let (max_chars, limit) = if machine || cfg!(windows) {
+        (WINDOWS_EXEC_UNITS, "UTF-16 code units")
+    } else {
+        (EXEC_BYTES, "UTF-8 bytes")
+    };
+    let ps_tip = "For 5.1 compatibility, chain with ';' instead of '&&'. Use full cmdlet names and avoid naming functions after aliases. Use straight quotes in code and -Encoding UTF8 for UTF-8 files without a BOM. Keep script policies intact unless asked to change them. \
                   Run optional probes and checks that may require administrator rights separately. A Kepik approval does not elevate Windows privileges. \
-                  An unhandled native failure can stop the script. An immediate $LASTEXITCODE check allows continuation but does not clear the code. Keep native diagnostics separate; 2>&1 can corrupt text. \
-                  For finite native output, Select-Object -First 10 -Wait lets the program finish. \
+                  An unhandled native failure can stop the script. After a script block, check $LASTEXITCODE for native failures. An immediate $LASTEXITCODE check allows continuation but does not clear the code. Keep native diagnostics separate; 2>&1 can corrupt text. \
+                  For finite native output, Select-Object -First 10 -Wait lets the program finish. Without -Wait, -First can leave a stale exit code. \
                   Robocopy codes 1-7 are below its failure threshold of 8. Check the destination before retrying.";
-    let (shell, profile) = if machine {
+    let (shell, profile) = if direct {
         (
             "PowerShell (direct host, pwsh preferred, Windows PowerShell 5.1 fallback)",
             format!(
-                "Commands run directly on the host with normal HOME, USERPROFILE, host services, credentials, and tools available (not sandboxed paths). {ps_tip}"
+                "Commands use this Windows account's rights, normal HOME, USERPROFILE, tools and services. They can reach private files. {ps_tip}"
             ),
         )
-    } else if cfg!(windows) {
+    } else if machine || cfg!(windows) {
         (
             "Windows PowerShell 5.1 in MXC",
             format!(
@@ -606,7 +660,7 @@ fn exec_descriptor(
     };
     let (files, output) = if machine {
         (
-            "Use absolute paths for other permitted local folders. Kepik state is denied.",
+            "Use absolute paths for other permitted local folders. File tools and cited_paths exclude protected Kepik state.",
             "Project-relative path or absolute path in a writable local folder.",
         )
     } else {
@@ -617,7 +671,7 @@ fn exec_descriptor(
     };
     let description = format!(
         "{shell}, {connectivity}. Each call starts a fresh shell in the project. Project files and HOME persist. Use project-relative paths to reuse files. {profile} \
-         {files} Keep project .git read-only. Use list_dir, scoped glob, grep or read before slow commands."
+         {files} Keep project .git read-only. Use list_dir, scoped glob, grep or read before slow commands. If the user excludes shell commands, never use exec, even for file inspection."
     );
     descriptor(
         "exec",
@@ -625,7 +679,7 @@ fn exec_descriptor(
         object_schema(
             &["cmd"],
             json!({
-                "cmd": bounded_string(1, 256 * 1024, "Use separate batches for shell commands. After an ordinary failure, read-only tools can continue until the next potential change, including any exec. Diagnose each error from its own output. Reuse earlier results and verify partial effects before retrying."),
+                "cmd": bounded_string(1, max_chars, &format!("Maximum {max_chars} {limit}. For longer input, write a project script first. Use separate batches for shell commands. After an ordinary failure, read-only tools can continue until the next potential change, including any exec. Diagnose each error from its own output. Reuse earlier results and verify partial effects before retrying.")),
                 "timeout_ms": {
                     "type": "integer", "minimum": 1, "maximum": super::process::MAX_TIMEOUT_MS,
                     "description": format!("Milliseconds, including shell startup. Omit for {} ms. Example: 30000 means 30 seconds. A timeout may leave partial changes.", super::process::DEFAULT_TIMEOUT_MS)
@@ -670,7 +724,7 @@ pub fn plan_descriptor() -> ToolDescriptor {
     let note = object_schema(
         &["text"],
         json!({
-            "text": bounded_string(1, note_max_chars, "A concise, user-visible project note."),
+            "text": bounded_string(1, note_max_chars, "A concise note visible to the user."),
             "kind": note_kind.clone()
         }),
     );
@@ -679,12 +733,12 @@ pub fn plan_descriptor() -> ToolDescriptor {
         json!({
             "id": {"type": "integer", "minimum": 1, "description": "Optional note ID to update in place; omit to append a new note."},
             "kind": note_kind,
-            "text": bounded_string(1, note_max_chars, "A concise, user-visible project note.")
+            "text": bounded_string(1, note_max_chars, "A concise note visible to the user.")
         }),
     );
     descriptor(
         "update_plan",
-        "Update the session's visible checklist and durable notes after inspecting the project on multi-step work. Supply steps, notes, add_notes, or retire_notes. Supplied steps or notes replace their previous contents (omit to keep, [] to clear); add_notes upserts/appends notes without erasing existing ones; retire_notes removes obsolete note IDs. Never include secrets or private reasoning.",
+        "Track work in the user's language with a visible checklist and durable notes. Skip for casual chat, direct answers and requests to write a plan or list in the reply. Supply steps, notes, add_notes or retire_notes. Steps and notes each replace their list (omit to keep, [] to clear). add_notes appends or updates by ID. retire_notes removes obsolete note IDs. Never include secrets or private reasoning.",
         object_schema(&[], json!({
             "steps": {"type": "array", "items": step},
             "notes": {"type": "array", "maxItems": MAX_WORKING_NOTES, "items": note},
@@ -716,7 +770,7 @@ pub fn ask_descriptor() -> ToolDescriptor {
     );
     descriptor(
         "ask",
-        "Ask the user one question only they can answer, then continue with their answer. Use it only when the answer changes an acceptance criterion, a public API, a schema, user-visible behaviour, or a dependency policy, and the default is not cheaply reversible. Investigate repository and external facts first: never ask what the project already states. Supply a safe default and its consequence; with no client attached, or after 90 seconds, the harness proceeds on that default and journals an assumption. At most 3 questions per turn, one at a time. Never invent an API, path, schema, or acceptance criterion in the default; if no safe default exists, stop and report the missing decision instead.",
+        "Ask one question only the user can answer, then continue. Use only if the answer changes a requirement, public API, schema, user-visible behaviour or dependency policy and the default is costly to reverse. Check the conversation and relevant sources first. Supply a safe default and its consequence. With no client attached or after 90 seconds, Kepik takes that default and records an assumption. At most 3 questions per turn, one at a time. Never invent an API, path, schema or acceptance criterion. If no safe default exists, stop and report the missing decision.",
         object_schema(
             &[
                 "question",
@@ -727,7 +781,7 @@ pub fn ask_descriptor() -> ToolDescriptor {
             ],
             json!({
                 "question": bounded_string(1, 2000, "The one decision only the user can make."),
-                "why_blocking": bounded_string(1, 1000, "Which artifact property the answer changes, and why the default is not cheaply reversible."),
+                "why_blocking": bounded_string(1, 1000, "What changes with the answer and why the default is costly to reverse."),
                 "options": {
                     "type": "array",
                     "maxItems": 6,
@@ -736,7 +790,7 @@ pub fn ask_descriptor() -> ToolDescriptor {
                 },
                 "default": bounded_string(1, 1000, "The safe default taken when nobody answers. Smallest scope, no new dependency, no invented identifier."),
                 "consequence_of_default": bounded_string(1, 1000, "What the user gives up by letting the default stand."),
-                "evidence_of_investigation": bounded_string(1, 2000, "The searches already tried, e.g. 'searched src/ and docs/; neither defines the retry bound'.")
+                "evidence_of_investigation": bounded_string(1, 2000, "What you checked and which decision remains open.")
             }),
         ),
         tool_result_schema(),
@@ -975,6 +1029,25 @@ mod tests {
     }
 
     #[test]
+    fn write_contract_distinguishes_creating_from_replacing_a_file() {
+        let version = builtin_descriptors(EffectsScope::WriteEditExec);
+        let write = version.iter().find(|t| t.name == "write").unwrap();
+        assert!(write.description.contains("replace a nonempty file"));
+        assert!(write.input_schema["properties"]["expected"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("absent or empty"));
+        write
+            .validate_arguments(&json!({"path":"guide","content":"new"}))
+            .unwrap();
+        assert!(write
+            .validate_arguments(&json!({
+                "path":"guide","content":"new","cited_paths":["guide"]
+            }))
+            .is_err());
+    }
+
+    #[test]
     fn read_path_description_mentions_retained_handles_in_all_access_modes() {
         for access in [
             crate::tools::WorkspaceAccess::Project,
@@ -998,6 +1071,90 @@ mod tests {
                 .as_str()
                 .unwrap();
             assert!(path.contains("kepik-scratch://") && !path.contains("kepik-output://"));
+        }
+    }
+
+    #[test]
+    fn read_handles_and_single_file_search_reflect_command_and_file_scope() {
+        use crate::tools::{NetworkMode, WorkspaceAccess};
+        for access in [
+            WorkspaceAccess::Project,
+            WorkspaceAccess::MachineFiles,
+            WorkspaceAccess::MachineCommands,
+        ] {
+            for scope in [
+                EffectsScope::None,
+                EffectsScope::WriteEdit,
+                EffectsScope::WriteEditExec,
+            ] {
+                let tools = builtin_descriptors_for_access(
+                    scope,
+                    ToolGates::default(),
+                    NetworkMode::Isolated,
+                    access,
+                );
+                let path = |name| {
+                    let tool = tools
+                        .iter()
+                        .find(|t| t.name == name && t.available)
+                        .unwrap();
+                    tool.input_schema["properties"]["path"]["description"]
+                        .as_str()
+                        .unwrap()
+                };
+                assert!(path("read").contains("kepik-scratch://"));
+                assert!(path("read").contains("kepik-output://... only when exec is advertised"));
+                assert!(
+                    path("grep").contains("directory or file")
+                        || path("grep").contains("Directory or file")
+                );
+                assert!(!path("glob").contains("or file"));
+            }
+        }
+    }
+
+    #[test]
+    fn exec_source_limits_match_each_shell_and_count_encoded_text() {
+        use crate::tools::{NetworkMode, WorkspaceAccess};
+        for mode in [NetworkMode::Full, NetworkMode::Isolated] {
+            for access in [
+                WorkspaceAccess::Project,
+                WorkspaceAccess::MachineFiles,
+                WorkspaceAccess::MachineCommands,
+            ] {
+                let exec = exec_descriptor(true, mode, access);
+                let windows = cfg!(windows) || access == WorkspaceAccess::MachineCommands;
+                let (max, units) = if windows {
+                    (32_748, "UTF-16 code units")
+                } else {
+                    (262_144, "UTF-8 bytes")
+                };
+                let schema = exec.provider_schema();
+                let cmd = &schema.input_schema["properties"]["cmd"];
+                assert_eq!(cmd["maxLength"], max);
+                assert!(cmd["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("{max} {units}")));
+                assert!(exec
+                    .validate_arguments(&json!({"cmd":"a".repeat(max)}))
+                    .is_ok());
+                assert!(exec
+                    .validate_arguments(&json!({"cmd":"a".repeat(max + 1)}))
+                    .is_err());
+            }
+        }
+        for (windows, max, units) in [
+            (true, 32_748, "UTF-16 code units"),
+            (false, 262_144, "UTF-8 bytes"),
+        ] {
+            let width = if windows { 2 } else { 4 };
+            for mut text in ["a".repeat(max), "🦔".repeat(max / width)] {
+                assert!(validate_exec_length(&text, windows).is_ok());
+                text.push('x');
+                let error = validate_exec_length(&text, windows).unwrap_err();
+                assert!(error.contains(&format!("{max} {units}")), "{error}");
+            }
         }
     }
 
@@ -1102,6 +1259,21 @@ mod tests {
                 .as_array()
                 .expect("mode enum");
             assert!(modes.contains(&json!("ro")) && modes.contains(&json!("rw")));
+            for method in ["trace", "challenge", "verify", "synthesize"] {
+                spawn
+                    .validate_arguments(&json!({"objective":"inspect", "method":method}))
+                    .unwrap();
+            }
+            for method in [
+                Value::Null,
+                json!(""),
+                json!("other"),
+                json!({"name":"trace"}),
+            ] {
+                assert!(spawn
+                    .validate_arguments(&json!({"objective":"inspect", "method":method}))
+                    .is_err());
+            }
 
             spawn
                 .validate_arguments(&json!({"objective": "inspect the fixture", "mode": "ro"}))
@@ -1140,11 +1312,30 @@ mod tests {
             EffectsScope::project_for_with_probe(NetworkMode::Isolated, isolated_only),
             EffectsScope::WriteEditExec
         );
-        // MachineCommands uses the trusted-host probe instead of MXC.
+        // A working direct shell cannot stand in for the isolated backend.
         assert_eq!(
             EffectsScope::for_workspace_with_probes(
                 crate::tools::WorkspaceAccess::MachineCommands,
                 NetworkMode::Isolated,
+                |_| false,
+                || panic!("isolation cannot use a direct shell"),
+            ),
+            EffectsScope::WriteEdit
+        );
+        assert_eq!(
+            EffectsScope::for_workspace_with_probes(
+                crate::tools::WorkspaceAccess::MachineCommands,
+                NetworkMode::Isolated,
+                isolated_only,
+                || false,
+            ),
+            EffectsScope::WriteEditExec
+        );
+        // Full access still works even if MXC is unavailable.
+        assert_eq!(
+            EffectsScope::for_workspace_with_probes(
+                crate::tools::WorkspaceAccess::MachineCommands,
+                NetworkMode::Full,
                 |_| false,
                 || true,
             ),
@@ -1174,6 +1365,10 @@ mod tests {
             .description
             .contains("list_dir, scoped glob, grep or read"));
         assert!(exec.description.contains("before slow commands"));
+        assert!(exec
+            .description
+            .contains("never use exec, even for file inspection"));
+        assert!(exec.description.contains("stale exit code"));
     }
 
     #[test]
@@ -1201,8 +1396,15 @@ mod tests {
             assert!(machine.description.contains("absolute paths"));
             assert!(machine.description.contains("USERPROFILE"));
             assert!(machine.description.contains("services"));
-            assert!(machine.description.contains("direct host"));
-            assert!(machine.description.contains("pwsh preferred"));
+            let direct = mode == NetworkMode::Full;
+            assert_eq!(machine.description.contains("direct host"), direct);
+            assert_eq!(machine.description.contains("pwsh preferred"), direct);
+            assert_eq!(
+                machine.description.contains("can reach private files"),
+                direct
+            );
+            assert!(machine.description.contains("File tools and cited_paths"));
+            assert!(!machine.description.contains("Kepik state is denied"));
             assert!(machine
                 .description
                 .contains("does not elevate Windows privileges"));
@@ -1212,6 +1414,11 @@ mod tests {
             assert!(machine.description.contains("chain with ';'"));
             for detail in [
                 "optional probes",
+                "avoid naming functions after aliases",
+                "straight quotes in code",
+                "-Encoding UTF8 for UTF-8 files without a BOM",
+                "After a script block, check $LASTEXITCODE",
+                "Keep script policies intact",
                 "stop the script",
                 "$LASTEXITCODE",
                 "does not clear the code",
@@ -1222,8 +1429,8 @@ mod tests {
                 assert!(machine.description.contains(detail));
                 assert_eq!(project.description.contains(detail), cfg!(windows));
             }
-            assert!(!machine.description.contains("in MXC"));
-            assert!(!machine.description.contains("sandbox paths"));
+            assert_eq!(machine.description.contains("in MXC"), !direct);
+            assert_eq!(machine.description.contains("sandbox paths"), !direct);
             assert!(project.description.contains("expire after each call"));
             assert_eq!(
                 machine.description.contains("offline"),

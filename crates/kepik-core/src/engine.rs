@@ -7,7 +7,7 @@ pub use crate::engine::context_pipeline::{
 use crate::engine::journal_port::SessionJournal;
 use crate::engine::recovery::RecoveryRecord;
 use crate::engine::resume::{ResumeBlock, ResumeConfig, ResumeOutcome};
-use crate::engine_error::{classify_provider_error, EngineError, SteeringDetail};
+use crate::engine_error::{EngineError, SteeringDetail};
 use crate::engine_event::{
     project_phase, DeepThinkEvent, EngineEvent, PhaseObservation, PhaseProjection,
     ProviderContextStage, TurnPhase,
@@ -15,9 +15,9 @@ use crate::engine_event::{
 use crate::journal::Journal;
 use crate::native_journal::NativeJournal;
 use crate::provider::{
-    ChatMessage, ChatToolCall, FinishReason, ProviderClient, ProviderEvent, ProviderProtocol,
-    ProviderStream, ReasoningConfig, ReasoningEffort, RequestContextUsage, RequestOptions,
-    ToolCall,
+    ChatMessage, ChatToolCall, FinishReason, ModelLimits, ProviderClient, ProviderEvent,
+    ProviderProtocol, ProviderStream, ReasoningConfig, ReasoningEffort, RequestContextUsage,
+    RequestOptions, ToolCall, NATIVE_DEFAULT_OUTPUT_TOKENS,
 };
 use crate::resilience::{RetryBillingRisk, RetryBudget, RetryClass, RetryStage};
 use crate::steering::{SeamClaimRequest, SharedSteeringPort, SteeringDelivery, SteeringQueue};
@@ -41,6 +41,7 @@ pub mod budget;
 const PROJECT_INSTRUCTIONS: &str = crate::quality::prompt::PROJECT;
 const FOLDERLESS_INSTRUCTIONS: &str = crate::quality::prompt::FOLDERLESS;
 
+mod compaction;
 /// F6a2/F6a3: the provider-boundary role mapper + the context spine
 /// (`KEPIK_CONTEXT_SPINE`). Physically `engine/context_pipeline.rs`; declared
 /// here since F6a3 (re-homed from lib.rs — a `pub use` there keeps the old
@@ -50,6 +51,7 @@ pub mod context_pipeline;
 pub mod deepthink;
 pub mod engine_error;
 pub mod engine_event;
+mod folderless_context;
 pub(crate) mod journal_port;
 /// A-03: detects a continuation that only repeats an effect it already ran, so
 /// the turn ends with an explicit receipt instead of burning its step budget.
@@ -74,6 +76,7 @@ mod session_tools;
 /// a `#[path]` seam; a child of `engine` keeps the private access the runner
 /// needs without dragging the executor into those pure-module test crates.
 pub(crate) mod subagent_exec;
+pub use subagent_exec::settle_lost_subagents;
 pub(crate) mod subagent_messages;
 /// B4(b2): the subagent supervisor, re-homed under `engine::` so the child
 /// runner can use this module's private construction context. The crate root
@@ -291,7 +294,7 @@ pub fn session_effort(
 pub fn planned_main_request_effort(model: &str) -> Option<&'static str> {
     match request_reasoning_from_env(model, ProviderClient::default_protocol(model).ok())? {
         ReasoningConfig::Effort(level) => Some(level.wire_name()),
-        ReasoningConfig::BudgetTokens(_) => None,
+        ReasoningConfig::BudgetTokens(_) | ReasoningConfig::ChatLevel(_) => None,
     }
 }
 
@@ -364,6 +367,56 @@ fn resolve_max_output_tokens(settings: Option<u64>, environment: Option<&str>) -
     settings.or_else(|| environment.and_then(parse_max_output_tokens))
 }
 
+/// Keep route defaults and supported overrides unless this exact catalog
+/// reports a tighter bound. Chat and stateless Responses pass no explicit
+/// output field, even when the catalog reports one. Gemini gets one only when
+/// the person set a limit: thinking counts against it.
+fn request_output_cap(
+    protocol: Option<ProviderProtocol>,
+    requested: Option<u64>,
+    limits: ModelLimits,
+    estimated_input: Option<u64>,
+) -> Option<u64> {
+    let desired = match protocol {
+        Some(ProviderProtocol::Anthropic) => requested.unwrap_or(NATIVE_DEFAULT_OUTPUT_TOKENS),
+        Some(ProviderProtocol::OpenAiResponses | ProviderProtocol::Gemini) => requested?,
+        _ => return None,
+    };
+    let mut cap = limits
+        .max_output_tokens
+        .filter(|limit| *limit != 0)
+        .map_or(desired, |limit| desired.min(limit));
+    if let (Some(shared), Some(input)) = (limits.context_length, estimated_input) {
+        // input_allowance reserves at most a third for output. When the
+        // actual adapter would ask for more than fits, reuse the final
+        // projection estimate. Keep its 1024-token margin where possible,
+        // without cutting into the output share on very small windows.
+        let room = shared.saturating_sub(input);
+        if room > 0 && cap > room {
+            cap = room.saturating_sub(1024).max(room.min(shared / 3)).max(1);
+        }
+    }
+    if cap == desired {
+        requested
+    } else {
+        Some(cap)
+    }
+}
+
+/// Room to leave for the reply when planning the input. A Gemini request
+/// without a limit can use all the output its catalog reports.
+fn planned_output(
+    protocol: Option<ProviderProtocol>,
+    requested: Option<u64>,
+    limits: ModelLimits,
+) -> Option<u64> {
+    request_output_cap(protocol, requested, limits, None).or_else(|| {
+        limits
+            .max_output_tokens
+            .filter(|limit| *limit != 0 && protocol == Some(ProviderProtocol::Gemini))
+    })
+}
+
 fn finish_reason_name(reason: &FinishReason) -> &'static str {
     match reason {
         FinishReason::Stop => "stop",
@@ -375,9 +428,14 @@ fn finish_reason_name(reason: &FinishReason) -> &'static str {
 
 /// A project child can inherit write access. Only an explicit reader can
 /// follow a failed lookup. The normal spawn gates still enforce its scope.
+/// Waiting changes nothing, and the children it waits for already run.
 fn independent_reader(call: &ToolCall, host: &dyn ToolHost, subagents: bool) -> bool {
     if call.name == "spawn" {
-        return subagents && call.arguments["mode"] == "ro";
+        return subagents
+            && (call.arguments.get("mode").is_none() || call.arguments["mode"] == "ro");
+    }
+    if call.name == "wait_agent" {
+        return subagents;
     }
     EffectsScope::None.admits_name(&call.name)
         || host.extra_descriptors().iter().any(|d| {
@@ -626,6 +684,27 @@ fn read_output_tail(path: &Path, max_bytes: usize) -> Option<String> {
     Some(String::from_utf8_lossy(&buf[skip..]).into_owned())
 }
 
+/// Play validates and projects the same refreshed rows without copying the
+/// entire journal (including large stream payloads) into a second transcript.
+fn continuation_messages<E: RecoveryRecord>(
+    rows: &[E],
+    expected: &str,
+) -> Option<Vec<ChatMessage>> {
+    let end = rows.iter().rev().find(|r| r.kind() == Some("turn_end"))?;
+    if expected.is_empty()
+        || end.get("turn_id").and_then(Value::as_str) != Some(expected)
+        || !matches!(
+            end.get("reason").and_then(Value::as_str),
+            Some("interrupted" | "cancelled" | "error" | "budget")
+        )
+        || !rows.iter().any(|r| r.kind() == Some("user"))
+        || !resume::dangling_actions(rows).is_empty()
+    {
+        return None;
+    }
+    Some(project_messages(rows))
+}
+
 pub(crate) fn project_messages<E: RecoveryRecord>(events: &[E]) -> Vec<ChatMessage> {
     let mut messages = Vec::new();
     let mut batched_call_ids = HashSet::new();
@@ -830,7 +909,59 @@ pub(crate) fn project_messages<E: RecoveryRecord>(events: &[E]) -> Vec<ChatMessa
 mod projection_tests {
     use super::*;
     use crate::journal::Journal;
+    use serde_json::json;
     use tempfile::tempdir;
+
+    #[test]
+    fn play_borrows_both_journals_and_keeps_the_owned_projection_and_guards() {
+        let home = tempdir().unwrap();
+        let flat = Journal::new(home.path(), "play-flat").unwrap();
+        let native =
+            NativeJournal::create_session(home.path(), "play-native", Default::default()).unwrap();
+        for mut journal in [SessionJournal::Flat(flat), SessionJournal::Native(native)] {
+            let project = |journal: &SessionJournal, expected: &str| match journal {
+                SessionJournal::Flat(j) => continuation_messages(j.events(), expected),
+                SessionJournal::Native(j) => continuation_messages(j.events(), expected),
+            };
+            journal
+                .emit("turn_end", json!({"turn_id":"empty","reason":"error"}))
+                .unwrap();
+            assert!(project(&journal, "empty").is_none());
+            for (kind, fields) in [
+                ("turn_start", json!({"turn_id":"t"})),
+                (
+                    "user",
+                    json!({"text":"Inspect","provider_text":"Inspect these notes."}),
+                ),
+                ("stream_text", json!({"text":"x".repeat(8192)})),
+                (
+                    "action",
+                    json!({"call_id":"c","name":"read","arguments":{"path":"notes"}}),
+                ),
+                ("tool_result", json!({"call_id":"c","text":"evidence"})),
+                ("user", json!({"steer":true,"text":"Keep it short."})),
+                ("turn_end", json!({"turn_id":"t","reason":"interrupted"})),
+            ] {
+                journal.emit(kind, fields).unwrap();
+            }
+            let prior = project_messages(&journal.read_all().unwrap());
+            assert_eq!(prior.len(), 4);
+            assert_eq!(project(&journal, "t"), Some(prior));
+            assert!(project(&journal, "empty").is_none());
+            journal
+                .emit("turn_end", json!({"turn_id":"done","reason":"done"}))
+                .unwrap();
+            assert!(project(&journal, "done").is_none());
+            assert!(project(&journal, "t").is_none());
+            journal
+                .emit("action", json!({"call_id":"open","name":"edit"}))
+                .unwrap();
+            journal
+                .emit("turn_end", json!({"turn_id":"last","reason":"error"}))
+                .unwrap();
+            assert!(project(&journal, "last").is_none());
+        }
+    }
 
     #[test]
     fn replay_projection_preserves_batch_order_steering_and_artifacts() {
@@ -900,7 +1031,8 @@ enum SeamOutcome {
 enum ReviewFlow {
     /// `needs_work` without asks_user: respin the same turn (requests and
     /// budget axes continuous; the review cap prevents an infinite loop).
-    Continue,
+    /// Carry a bounded hint only into the next request.
+    Continue(String),
     /// End the turn with this stop reason (`done`/`blocked`/`unverified`).
     End(&'static str),
     /// The parent cancellation won the review scope: the CALLER runs the
@@ -940,6 +1072,13 @@ impl TurnText {
         self.salvage.push_str(text);
     }
 
+    /// Only a claimed retry replaces this attempt. Earlier tool narration
+    /// stays in the cumulative commit, and a terminal failure keeps salvage.
+    fn rewind_attempt(&mut self, (observed, salvage): (usize, usize)) {
+        self.observed.truncate(observed);
+        self.salvage.truncate(salvage);
+    }
+
     /// Call immediately after a durable assistant emit that journaled exactly
     /// the current salvage: that text must never be appended a second time.
     fn commit(&mut self) {
@@ -976,7 +1115,6 @@ impl TurnText {
 #[derive(Debug, Default, Clone)]
 struct TerminalFacts {
     thinking: String,
-    thinking_signature: Option<String>,
     usage: Option<crate::provider::Usage>,
     finish_metadata: Option<Value>,
     artifacts: Vec<kepik_types::ProviderArtifact>,
@@ -1021,150 +1159,234 @@ impl TokenTally {
     }
 }
 
-/// Cumulative OBSERVED usage for one session, derived from `provider_done`
-/// rows only — the single accounting identity (the `assistant` rows' raw
-/// usage is never also summed). Informational: coverage is partial when an
-/// attempt finished without an observation or errored before completion.
-/// Reproducible after resume because it is recomputed from the journal.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-struct ObservedUsageTotals {
-    /// `None` = no attempt ever reported this dimension (absent is never
-    /// rewritten as an observed zero); `Some(0)` = explicitly reported.
-    input_tokens: Option<u64>,
-    cache_read_tokens: Option<u64>,
-    output_tokens: Option<u64>,
-    requests: u64,
-    partial: bool,
+/// Observed usage for a journal or a turn. Count one receipt per request
+/// and one disjoint journal range per child. Neither assistant snapshots
+/// nor running subagent progress are additional charges.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ObservedUsageTotals {
+    /// An absent count is unknown. A reported zero remains explicit.
+    pub input_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    /// Terminal provider_done and context_review receipts, even without usage.
+    pub requests: u64,
+    /// Distinct witnessed attempts, including errors and interruptions.
+    pub attempts: u64,
+    /// Attempts with valid context usage, including partial stream samples.
+    pub observations: u64,
+    pub partial: bool,
 }
 
-fn observed_usage_totals(events: &[Value]) -> ObservedUsageTotals {
-    let mut totals = ObservedUsageTotals::default();
-    let mut input_total: u128 = 0;
-    let mut output_total: u128 = 0;
-    let mut done_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut request_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut error_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut cancelled_rows = 0_u64;
-    let mut review_rows = 0_u64;
-    let mut anonymous_done = 0_u64;
-    let mut context_rows = 0_u64;
-    let mut output_rows = 0_u64;
-    let mut usage_rows = 0_u64;
-    let mut cache_rows = 0_u64;
-    for event in events {
-        match event.get("kind").and_then(Value::as_str) {
-            Some("provider_request") => {
-                if let Some(id) = event.get("request_id").and_then(Value::as_str) {
-                    request_ids.insert(id.to_owned());
-                }
+impl ObservedUsageTotals {
+    fn merge(&mut self, other: Self) {
+        fn add(total: &mut Option<u64>, next: Option<u64>) {
+            if let Some(value) = next {
+                *total = Some(total.unwrap_or_default().saturating_add(value));
             }
-            Some("provider_done") => {
-                // One observation per request_id: a duplicate terminal row
-                // for the same attempt never double-counts.
-                match event.get("request_id").and_then(Value::as_str) {
-                    Some(id) => {
-                        if !done_ids.insert(id.to_owned()) {
-                            continue;
-                        }
-                    }
-                    None => {
-                        anonymous_done += 1;
-                        totals.partial = true;
-                    }
-                }
-                totals.requests = totals.requests.saturating_add(1);
-                match event.get("context_usage") {
-                    Some(raw) => {
-                        match serde_json::from_value::<kepik_types::ContextUsage>(raw.clone()) {
-                            Ok(usage) => {
-                                context_rows += 1;
-                                input_total += usage.total_input_tokens();
-                                if let Some(output) = usage.output_tokens {
-                                    output_rows += 1;
-                                    output_total += u128::from(output);
-                                }
-                            }
-                            Err(_) => totals.partial = true,
-                        }
-                    }
-                    None => totals.partial = true,
-                }
-                if event.get("usage").is_some() {
-                    usage_rows += 1;
-                }
-                if event.get("usage_suppressed") == Some(&Value::Bool(true)) {
+        }
+        // Cache reporting can be consistently absent across a route.
+        self.partial |= other.partial
+            || (self.observations > 0
+                && other.observations > 0
+                && self.cache_read_tokens.is_some() != other.cache_read_tokens.is_some());
+        add(&mut self.input_tokens, other.input_tokens);
+        add(&mut self.output_tokens, other.output_tokens);
+        add(&mut self.cache_read_tokens, other.cache_read_tokens);
+        self.requests = self.requests.saturating_add(other.requests);
+        self.attempts = self.attempts.saturating_add(other.attempts);
+        self.observations = self.observations.saturating_add(other.observations);
+    }
+
+    fn observe(&mut self, usage: &ContextUsage, cache_read_tokens: Option<u64>) {
+        self.merge(Self {
+            input_tokens: Some(u64::try_from(usage.total_input_tokens()).unwrap_or(u64::MAX)),
+            output_tokens: usage.output_tokens,
+            cache_read_tokens,
+            observations: 1,
+            partial: usage.output_tokens.is_none(),
+            ..Self::default()
+        });
+    }
+}
+
+/// Half-open positions in the child's own journal. Play can reuse a handle,
+/// call ID and session while appending a new span of work.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ChildUsage {
+    begin: usize,
+    end: usize,
+    #[serde(flatten)]
+    totals: ObservedUsageTotals,
+}
+
+pub fn observed_journal_usage(events: &[crate::journal::JournalEvent]) -> ObservedUsageTotals {
+    observed_usage(events.iter().map(|event| &event.fields))
+}
+
+pub fn observed_usage_totals(events: &[Value]) -> ObservedUsageTotals {
+    observed_usage(events.iter().filter_map(Value::as_object))
+}
+
+fn observed_usage<'a>(
+    events: impl Iterator<Item = &'a serde_json::Map<String, Value>>,
+) -> ObservedUsageTotals {
+    let mut totals = ObservedUsageTotals::default();
+    // Forks retain the original request evidence for context sizing. Only
+    // skip that prefix for accounting. A subagent starts with its own work
+    // and a project continuation copies dialogue without provider receipts.
+    let mut events = events.peekable();
+    if let Some(meta) = events.peek().filter(|row| {
+        row.get("kind").and_then(Value::as_str) == Some("meta")
+            && row.get("parent").is_some_and(Value::is_string)
+            && row.get("continued_from") != row.get("parent")
+            && (row.contains_key("forked_event_count")
+                || row.get("subagent") != Some(&Value::Bool(true)))
+    }) {
+        let copied = meta
+            .get("forked_event_count")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok());
+        // Consume the header and exactly the copied rows. Legacy forks
+        // without a boundary cannot attribute a request to either session.
+        if copied.is_none_or(|n| events.nth(n).is_none()) {
+            totals.partial = true;
+            return totals;
+        }
+    }
+    let mut children = ObservedUsageTotals::default();
+    let mut open_children = HashSet::new();
+    let mut ranges = std::collections::BTreeMap::new();
+    let mut done_ids = HashSet::new();
+    let mut attempt_ids = HashSet::new();
+    let mut usage_rows = 0_u64;
+    for event in events {
+        let kind = event.get("kind").and_then(Value::as_str);
+        let id = event.get("request_id").and_then(Value::as_str);
+        match kind {
+            Some("provider_request" | "provider_error" | "provider_cancelled") => {
+                if let Some(id) = id {
+                    attempt_ids.insert(id);
+                } else {
                     totals.partial = true;
                 }
-                if let Some(cached) = event
+                totals.partial |= kind == Some("provider_cancelled");
+            }
+            Some("provider_done" | "context_review") => {
+                if let Some(id) = id {
+                    attempt_ids.insert(id);
+                    if !done_ids.insert(id) {
+                        continue;
+                    }
+                } else {
+                    // Older anonymous receipts still carry usable dimensions.
+                    totals.attempts += 1;
+                    totals.partial = true;
+                }
+                totals.requests += 1;
+                if event.contains_key("usage") {
+                    usage_rows += 1;
+                }
+                let cached = event
                     .get("usage")
                     .and_then(|usage| usage.get("cache_read_tokens"))
-                    .and_then(Value::as_u64)
+                    .and_then(Value::as_u64);
+                if let Some(usage) = event
+                    .get("context_usage")
+                    .and_then(|raw| serde_json::from_value::<ContextUsage>(raw.clone()).ok())
                 {
-                    cache_rows += 1;
-                    let current = totals.cache_read_tokens.unwrap_or(0);
-                    totals.cache_read_tokens = Some(current.saturating_add(cached));
+                    totals.observe(&usage, cached);
+                } else {
+                    // Legacy receipts may carry a cache counter without a
+                    // valid input split. It does not establish an observation.
+                    totals.merge(ObservedUsageTotals {
+                        cache_read_tokens: cached,
+                        partial: true,
+                        ..ObservedUsageTotals::default()
+                    });
                 }
+                totals.partial |= event.get("usage_suppressed") == Some(&Value::Bool(true))
+                    || (kind == Some("context_review")
+                        && matches!(
+                            event.get("action").and_then(Value::as_str),
+                            Some(
+                                "cancelled"
+                                    | "timeout"
+                                    | "provider_error"
+                                    | "protocol_error"
+                                    | "incomplete"
+                                    | "missing_done"
+                                    | "output_too_large"
+                            )
+                        ));
             }
-            Some("provider_error") => match event.get("request_id").and_then(Value::as_str) {
-                Some(id) => {
-                    error_ids.insert(id.to_owned());
+            Some("subagent_spawn" | "subagent_finish") => {
+                let Some(child) = event
+                    .get("child_session_id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                else {
+                    totals.partial = true;
+                    continue;
+                };
+                if kind == Some("subagent_spawn") {
+                    totals.partial |= !open_children.insert(child);
+                    continue;
                 }
-                None => totals.partial = true,
-            },
-            Some("provider_cancelled") => {
-                cancelled_rows += 1;
-                if let Some(id) = event.get("request_id").and_then(Value::as_str) {
-                    error_ids.insert(id.to_owned());
+                open_children.remove(child);
+                let Some(ChildUsage {
+                    begin,
+                    end,
+                    totals: usage,
+                }) = event
+                    .get("child_usage")
+                    .and_then(|raw| serde_json::from_value(raw.clone()).ok())
+                else {
+                    // Legacy finish rows lack split counters and a replay key.
+                    totals.partial = true;
+                    continue;
+                };
+                if begin >= end
+                    || usage.requests > usage.attempts
+                    || usage.observations > usage.attempts
+                    || (usage.observations > 0) != usage.input_tokens.is_some()
+                    || (usage.observations == 0 && usage.output_tokens.is_some())
+                    || (usage.observations == usage.attempts
+                        && usage.cache_read_tokens > usage.input_tokens)
+                {
+                    totals.partial = true;
+                    continue;
                 }
+                // Accepted ranges are disjoint, so only the last range
+                // starting before end can intersect this one.
+                if let Some((&(sid, start), &(stop, previous))) =
+                    ranges.range(..(child, end)).next_back()
+                {
+                    if sid == child && stop > begin {
+                        totals.partial |= (start, stop, previous) != (begin, end, usage);
+                        continue;
+                    }
+                }
+                ranges.insert((child, begin), (end, usage));
+                children.partial |= usage.attempts > usage.observations
+                    || usage.attempts > usage.requests
+                    || (usage.observations > 0 && usage.output_tokens.is_none());
+                children.merge(usage);
             }
             Some("review_cancelled") => totals.partial = true,
             Some("review") => {
-                // A context-gate refusal never made a remote call: its row
-                // carries review_error == CONTEXT_GATE_ERROR and must not
-                // mark coverage partial. Engaged reviews (any other row)
-                // consume tokens this tally never sees.
-                let locally_refused = event
-                    .get("review_error")
-                    .and_then(Value::as_str)
-                    .is_some_and(|error| error == review::CONTEXT_GATE_ERROR);
-                if !locally_refused {
-                    review_rows += 1;
-                }
+                // A local gate refusal made no remote call. Other quality
+                // reviews have no per-attempt receipts.
+                totals.partial |= event.get("review_error").and_then(Value::as_str)
+                    != Some(review::CONTEXT_GATE_ERROR);
             }
             _ => {}
         }
     }
-    if context_rows > 0 {
-        totals.input_tokens = Some(u64::try_from(input_total).unwrap_or(u64::MAX));
-    }
-    if output_rows > 0 {
-        totals.output_tokens = Some(u64::try_from(output_total).unwrap_or(u64::MAX));
-    }
-    // Per-dimension coverage: a dimension reported by only some attempts
-    // (or an attempt class contributing none) makes the cumul partial.
-    // A dimension absent from EVERY row stays consistently absent, not
-    // partial. Review calls consume tokens this tally never sees.
-    if cancelled_rows > 0 || review_rows > 0 || anonymous_done > 0 {
-        totals.partial = true;
-    }
-    if context_rows < totals.requests || output_rows < context_rows {
-        totals.partial = true;
-    }
-    if usage_rows > 0 && usage_rows < totals.requests {
-        totals.partial = true;
-    }
-    if cache_rows > 0 && cache_rows < totals.requests {
-        totals.partial = true;
-    }
-    if error_ids.iter().any(|id| !done_ids.contains(id)) {
-        totals.partial = true;
-    }
-    if request_ids
-        .iter()
-        .any(|id| !done_ids.contains(id) && !error_ids.contains(id))
-    {
-        totals.partial = true;
-    }
+    totals.attempts += attempt_ids.len() as u64;
+    totals.partial |= totals.attempts > totals.requests
+        || !open_children.is_empty()
+        || (usage_rows > 0 && usage_rows < totals.requests);
+    totals.merge(children);
     totals
 }
 
@@ -1308,7 +1530,7 @@ fn terminal_assistant_fields(
         "partial": true,
         "interrupted": interrupted,
         "thinking": facts.thinking,
-        "thinking_signature": facts.thinking_signature,
+        "thinking_signature": null,
         "usage": facts.usage,
         "finish_metadata": facts.finish_metadata,
         "provider_artifacts": facts.artifacts,
@@ -1365,14 +1587,9 @@ pub struct Engine {
     /// CLI, not this crate) opts in. Python's review is default-ON; the
     /// inversion is a recorded intentional difference.
     review: review::ReviewConfig,
-    /// F6a4 — the provider's context window for THIS turn's model on the route
-    /// this engine dispatches to. The caller (the daemon's catalog) resolves it
-    /// before the turn starts and freezes it for the turn; the engine performs
-    /// no lookup, probe, or fallback of its own and holds no catalog. It only
-    /// stamps the frozen value onto its completion witness. `None` = no
-    /// trustworthy window for this request, which consumers must report as
-    /// unknown rather than estimate.
-    context_window: Option<u64>,
+    /// Immutable snapshot for the selected route. The daemon owns discovery.
+    /// No re-probe during retries or in a child task.
+    model_limits: ModelLimits,
     /// Explicit effects scope this engine advertises. Defaults to
     /// [`EffectsScope::None`] (read only) in every production constructor; the
     /// trusted daemon boundary may opt into [`EffectsScope::WriteEdit`] only
@@ -1383,12 +1600,16 @@ pub struct Engine {
     /// environment for this decision. With it ON the engine advertises and
     /// executes `spawn` (B4(b2)).
     subagents: bool,
+    /// Advisory handoffs are enabled explicitly at the product boundary.
+    model_compaction: bool,
     session_skills: Option<crate::SkillCatalog>,
     /// B4(b2): how many levels of delegation this engine already is. A child
     /// engine is `parent + 1`; `resolve_spawn` refuses at depth 2. The product
     /// boundary constructs roots at 0 and never reads this from the
     /// environment.
     subagent_depth: u8,
+    /// Only a validated, versioned child assignment selects a working method.
+    child_method: subagents::ChildMethod,
     /// Present only on participants of one active read-only sibling batch.
     peer: Option<subagent_messages::Peer>,
     /// B4(b3): the child turn's step cap from the resolved spawn contract.
@@ -1396,6 +1617,8 @@ pub struct Engine {
     /// wall-clock axes keep their configured values). `None` on every root:
     /// the product boundary never sets it, only the child runner does.
     turn_step_cap: Option<u32>,
+    /// Present only on descendants in a batch with a finite request limit.
+    child_requests: Option<budget::ChildRequests>,
     session_effort: Option<String>,
     /// B4(b3): the child turn's token cap (input+output, summed from the
     /// provider usage samples the turn actually observed). `None` on roots and
@@ -1661,13 +1884,16 @@ impl Engine {
             #[cfg(test)]
             seam_hook: None,
             review: review::ReviewConfig::default(),
-            context_window: None,
+            model_limits: ModelLimits::default(),
             effects_scope: EffectsScope::None,
             subagents: false,
             session_skills: None,
             subagent_depth: 0,
+            child_method: subagents::ChildMethod::default(),
+            model_compaction: false,
             peer: None,
             turn_step_cap: None,
+            child_requests: None,
             session_effort: None,
             turn_token_cap: None,
             #[cfg(test)]
@@ -1839,13 +2065,16 @@ impl Engine {
             #[cfg(test)]
             seam_hook: None,
             review: review::ReviewConfig::default(),
-            context_window: None,
+            model_limits: ModelLimits::default(),
             effects_scope: effective_scope,
             subagents: false,
             session_skills: None,
             subagent_depth: 0,
+            child_method: subagents::ChildMethod::default(),
+            model_compaction: false,
             peer: None,
             turn_step_cap: None,
+            child_requests: None,
             session_effort: None,
             turn_token_cap: None,
             #[cfg(test)]
@@ -1972,13 +2201,16 @@ impl Engine {
             #[cfg(test)]
             seam_hook: None,
             review: review::ReviewConfig::default(),
-            context_window: None,
+            model_limits: ModelLimits::default(),
             effects_scope: EffectsScope::None,
             subagents: false,
             session_skills: None,
             subagent_depth: 0,
+            child_method: subagents::ChildMethod::default(),
+            model_compaction: false,
             peer: None,
             turn_step_cap: None,
+            child_requests: None,
             session_effort: None,
             turn_token_cap: None,
             #[cfg(test)]
@@ -2029,13 +2261,16 @@ impl Engine {
             #[cfg(test)]
             seam_hook: None,
             review: review::ReviewConfig::default(),
-            context_window: None,
+            model_limits: ModelLimits::default(),
             effects_scope: EffectsScope::None,
             subagents: false,
             session_skills: None,
             subagent_depth: 0,
+            child_method: subagents::ChildMethod::default(),
+            model_compaction: false,
             peer: None,
             turn_step_cap: None,
+            child_requests: None,
             session_effort: None,
             turn_token_cap: None,
             #[cfg(test)]
@@ -2071,13 +2306,16 @@ impl Engine {
             turn_retry_budget: None,
             seam_hook: None,
             review: review::ReviewConfig::default(),
-            context_window: None,
+            model_limits: ModelLimits::default(),
             effects_scope: EffectsScope::None,
             subagents: false,
             session_skills: None,
             subagent_depth: 0,
+            child_method: subagents::ChildMethod::default(),
+            model_compaction: false,
             peer: None,
             turn_step_cap: None,
+            child_requests: None,
             session_effort: None,
             turn_token_cap: None,
             review_client: None,
@@ -2093,15 +2331,26 @@ impl Engine {
     /// meaningless window ever reaches the wire. The value is never
     /// re-resolved mid-turn, and a missing value stays missing: the engine
     /// performs no probe and no later substitution from another endpoint.
-    pub fn with_context_window(mut self, window: Option<u64>) -> Self {
-        self.context_window = window.filter(|window| *window > 0);
-        // The same catalog window also drives spine budgeting (retention and
-        // pressure), not just telemetry: budgeting a 1M-token model against
-        // the 32768 fallback evicted tool bodies within a few iterations and
-        // taught the model to re-observe forever.
+    pub fn with_context_window(self, window: Option<u64>) -> Self {
+        self.with_model_limits(ModelLimits {
+            fallback_window: window.filter(|w| *w > 0),
+            ..ModelLimits::default()
+        })
+    }
+
+    /// Install the selected route's separate input, shared and output limits.
+    pub fn with_model_limits(mut self, mut limits: ModelLimits) -> Self {
+        // Google lists an input limit only, but Gemini 4 counts the reply in
+        // the same window. Leaving room for it costs other models little.
+        if limits.context_length.is_none()
+            && self.client.resolved_protocol(&self.model).ok() == Some(ProviderProtocol::Gemini)
+        {
+            limits.context_length = limits.max_input_tokens;
+        }
+        self.model_limits = limits;
         if let Some(spine) = &self.context_spine {
             // An unknown model limit also clears a previous model's budget.
-            spine.set_catalog_window(self.context_window.unwrap_or_default());
+            spine.set_catalog_limits(limits);
         }
         self
     }
@@ -2133,6 +2382,19 @@ impl Engine {
     /// for this decision — only the trusted daemon boundary calls this.
     pub fn with_subagents(mut self, enabled: bool) -> Self {
         self.subagents = enabled && self.workspace_files.is_some();
+        self
+    }
+
+    /// Session snapshot for clients. Replacing the previous value also
+    /// makes a reconnect or a replay of a terminal event idempotent.
+    pub fn observed_session_usage(&self) -> ObservedUsageTotals {
+        observed_journal_usage(&self.journal.evidence_events())
+    }
+
+    /// Allow the current model to review older history under context pressure.
+    /// A disabled engine never creates or replays model handoffs.
+    pub fn with_model_compaction(mut self, enabled: bool) -> Self {
+        self.model_compaction = enabled;
         self
     }
 
@@ -2250,9 +2512,9 @@ impl Engine {
     /// policy, an unknown model, or a protocol-resolution failure all produce
     /// default options, preserving the pre-capability request shape; a
     /// resolution failure still surfaces through the existing provider setup
-    /// error path when the request is attempted. Requesting reasoning for the
-    /// current turn never replays prior reasoning: staged message fields stay
-    /// refused before transport (Phase B remains gated).
+    /// error path when the request is attempted. On Chat Completions and Gemini
+    /// only the person's own choice, among the levels known for this model, is
+    /// sent.
     fn reasoning_request_options(&self) -> RequestOptions {
         let protocol = self.client.resolved_protocol(&self.model).ok();
         let effective_scope = self.effective_effects_scope();
@@ -2296,10 +2558,22 @@ impl Engine {
         if let Some(peer) = &self.peer {
             tools.extend(peer.schema());
         }
+        let chat = self
+            .client
+            .chat_reasoning(&self.model)
+            .filter(|_| {
+                matches!(
+                    protocol,
+                    Some(ProviderProtocol::OpenAi | ProviderProtocol::Gemini)
+                )
+            })
+            .and_then(|control| control.select(self.session_effort.as_deref()))
+            .map(ReasoningConfig::ChatLevel);
         RequestOptions {
             tools,
             max_output_tokens: self.max_output_tokens_setting(protocol),
             reasoning: protocol
+                .filter(|_| chat.is_none())
                 .and_then(|protocol| {
                     session_effort(
                         &self.model,
@@ -2308,21 +2582,24 @@ impl Engine {
                         self.session_effort.as_deref(),
                     )
                 })
-                .map(ReasoningConfig::Effort),
+                .map(ReasoningConfig::Effort)
+                .or(chat),
         }
     }
 
-    /// Resolve the output-token cap for this turn: `settings.json` >
-    /// `KEPIK_MAX_OUTPUT_TOKENS` env > the provider's own limit (P2).
-    ///
-    /// Python's `default_max_output_tokens` always sends a cap; Rust leaves
-    /// the field unset when neither override is present, so the adapter keeps
-    /// its provider default (`8192` on Anthropic/Gemini, the gateway default
-    /// on OpenAI Chat). The OpenAI Chat route refuses an explicit cap until a
-    /// dialect selects a compatible wire field (`validate_request_options`),
-    /// so it always stays unset there. The per-model catalog limit is resolved
-    /// by the daemon catalog, not this seam; `None` is the provider limit for
-    /// every route that accepts one.
+    /// Before compaction all tool batches are still here. Give replay at
+    /// most a quarter of the input budget, then price only surviving calls.
+    fn returned_reasoning_reserve(&self, output: Option<u64>) -> u64 {
+        let tokens = self.client.returned_tokens(&self.model, &self.messages);
+        if tokens == 0 {
+            return 0;
+        }
+        let window = context_pipeline::ContextWindow::for_chat(self.model_limits);
+        window.replay_reserve(output, tokens)
+    }
+
+    /// Settings precede environment overrides. A catalog can only narrow
+    /// the request on an adapter with a supported wire field.
     fn max_output_tokens_setting(&self, protocol: Option<ProviderProtocol>) -> Option<u64> {
         if protocol == Some(ProviderProtocol::OpenAi)
             || (protocol == Some(ProviderProtocol::OpenAiResponses)
@@ -2448,7 +2725,13 @@ impl Engine {
                 // same projection a fresh/live turn builds (live == resumed).
                 // Dangling actions surface here as uncertain receipts in the
                 // MODEL VIEW ONLY; the journal keeps the `action` untouched.
+                let home = self.flat_home_and_session().map(|(home, _)| home);
+                if let (Some(home), SessionJournal::Flat(journal)) = (home, &mut self.journal) {
+                    settle_lost_subagents(&home, journal)?;
+                }
+                let events = self.journal.read_all()?;
                 self.messages = project_messages(&events);
+                self.client.begin_provider_turn(&self.model, &self.messages);
                 let turn_id = summary
                     .turn_id
                     .unwrap_or_else(|| format!("turn_{}", uuid::Uuid::new_v4().simple()));
@@ -2463,8 +2746,15 @@ impl Engine {
                     .or_else(|| open.iter().find(|event| event.kind() == Some("user")))
                     .and_then(|event| event.get("n").and_then(Value::as_i64))
                     .unwrap_or(0);
-                self.run_turn_loop(&turn_id, turn_start_n, &TurnCancellation::default(), emit)
-                    .await?;
+                self.run_turn_loop(
+                    &turn_id,
+                    turn_start_n,
+                    self.turn_budget(),
+                    &[],
+                    &TurnCancellation::default(),
+                    emit,
+                )
+                .await?;
                 Ok(ResumeOutcome::Resuming)
             }
             ResumeOutcome::Expired {
@@ -2539,6 +2829,7 @@ impl Engine {
     /// by `stage`, and `journal_n` is the durable row count including it, so a
     /// client can order the frame against replay without the transport
     /// sequence advancing the transcript cursor.
+    #[allow(clippy::too_many_arguments)]
     fn observe_provider_context(
         &mut self,
         emit: &mut impl FnMut(EngineEvent),
@@ -2546,6 +2837,7 @@ impl Engine {
         request_id: &str,
         turn_id: &str,
         context_n: u64,
+        omission: Option<(u64, Option<kepik_types::InputImageOmission>)>,
         context_usage: Option<ContextUsage>,
     ) -> Result<(), EngineError> {
         self.journal.refresh()?;
@@ -2554,8 +2846,10 @@ impl Engine {
             request_id: request_id.to_owned(),
             turn_id: turn_id.to_owned(),
             context_n,
+            omitted_input_media_n: omission.map(|(n, _)| n),
+            input_image_omission: omission.and_then(|(_, counts)| counts),
             model: self.model.clone(),
-            context_window: self.context_window,
+            context_window: self.model_limits.window(),
             context_usage,
         });
         Ok(())
@@ -2593,12 +2887,40 @@ impl Engine {
         Ok(())
     }
 
+    /// Later turns send the same attachment again. Saying once that it was
+    /// not seen is enough until the user attaches something new.
+    fn noted_for_latest_media(&self, text: &str) -> bool {
+        self.journal
+            .evidence_events()
+            .iter()
+            .rev()
+            .take_while(|row| {
+                row.get("media")
+                    .and_then(Value::as_array)
+                    .is_none_or(Vec::is_empty)
+            })
+            .any(|row| {
+                row.kind() == Some("note") && row.get("text").and_then(Value::as_str) == Some(text)
+            })
+    }
+
     fn announce_account(
         &mut self,
         from: u32,
         to: u32,
         emit: &mut impl FnMut(EngineEvent),
     ) -> Result<(), EngineError> {
+        // A confirmed switch changes the authority for limits too. Keep
+        // the planning window for this model, but never send the previous
+        // account's output ceiling to its replacement. The in-flight
+        // projection remains frozen and the next step reuses this estimate.
+        self.model_limits = ModelLimits {
+            fallback_window: self.model_limits.window(),
+            ..ModelLimits::default()
+        };
+        if let Some(spine) = &self.context_spine {
+            spine.set_catalog_limits(self.model_limits);
+        }
         self.emit_note(&format!(
             "Account #{from} reached its usage limit. Switched to account #{to} on the same provider and model."
         ), emit)
@@ -2787,7 +3109,7 @@ impl Engine {
             &TurnCancellation::default(),
             |event| match event {
                 EngineEvent::AssistantDelta { text } => response.push_str(&text),
-                EngineEvent::AssistantCommitted { text } if !text.is_empty() => response = text,
+                EngineEvent::AssistantCommitted { text } => response = text,
                 _ => {}
             },
         )
@@ -2807,7 +3129,7 @@ impl Engine {
             }
             match event {
                 EngineEvent::AssistantDelta { text } => response.push_str(&text),
-                EngineEvent::AssistantCommitted { text } if !text.is_empty() => response = text,
+                EngineEvent::AssistantCommitted { text } => response = text,
                 _ => {}
             }
         })
@@ -2873,27 +3195,20 @@ impl Engine {
             None
         };
         let turn_id = format!("turn_{}", uuid::Uuid::new_v4().simple());
-        if !self.journal.turn_is_open() {
-            // Constructors that start with an empty in-memory transcript
-            // (with_parts_spine) must still hand the provider layer the
-            // full prior transcript: archived tool exchanges are only
-            // recognizable against it.
-            if self.messages.is_empty() {
-                self.messages = self.journal.projected_messages();
-            }
-            self.client.begin_provider_turn(&self.model, &self.messages);
+        // A newly allocated turn must never inherit private provider state,
+        // even if the previous journal ended before its terminal row.
+        if self.messages.is_empty() && !self.journal.turn_is_open() {
+            self.messages = self.journal.projected_messages();
         }
-        // M8a: Python `_turn_start_n = len(self.session.events)` (core.py:1739)
-        // is read BEFORE the turn's own rows are emitted. Captured here so the
-        // review's effect filter (`r['event'] >= _turn_start_n`) sees exactly
-        // this turn's receipts.
-        let turn_start_n = self.journal.event_count() as i64;
-        let turn_boundary_n = self.journal.event_count() as u64;
+        self.client.begin_provider_turn(&self.model, &self.messages);
         let mut turn_fields = serde_json::json!({ "model": self.model, "turn_id": turn_id });
         if self.deepthink.is_some() {
             turn_fields["deepthink"] = Value::Bool(true);
         }
-        self.journal.emit("turn_start", turn_fields)?;
+        // The number of the turn's own first row bounds its receipts for the
+        // review. A row count would be lower in a journal with gaps.
+        let started = self.journal.emit("turn_start", turn_fields)?;
+        let turn_boundary_n = started.n().unwrap_or_default();
         emit(EngineEvent::TurnStarted {
             turn_id: turn_id.clone(),
             context_boundary_n: turn_boundary_n,
@@ -2931,8 +3246,23 @@ impl Engine {
                 .run_deepthink_turn(&turn_id, provider_prompt, cancellation, &mut emit)
                 .await;
         }
-        self.run_turn_loop(&turn_id, turn_start_n, cancellation, &mut emit)
-            .await
+        self.run_turn_loop(
+            &turn_id,
+            turn_boundary_n as i64,
+            self.turn_budget(),
+            &[],
+            cancellation,
+            &mut emit,
+        )
+        .await
+    }
+
+    fn turn_budget(&self) -> TurnBudget {
+        let mut budget = self.test_budget.unwrap_or_else(TurnBudget::from_env);
+        if let Some(steps) = self.turn_step_cap.filter(|steps| *steps > 0) {
+            budget.max_steps = Some(steps);
+        }
+        budget
     }
 
     /// Continue a closed, interrupted objective with the current model. The daemon
@@ -2944,94 +3274,161 @@ impl Engine {
         mut emit: impl FnMut(EngineEvent) + Send,
     ) -> Result<(), EngineError> {
         self.journal.refresh()?;
-        let rows = self.journal.read_all()?;
-        let end = rows.iter().rev().find(|r| r.kind() == Some("turn_end"));
-        if self.deepthink.is_some()
-            || self.journal.turn_is_open()
-            || expected.is_empty()
-            || !end.is_some_and(|e| {
-                e.get("turn_id").and_then(Value::as_str) == Some(expected)
-                    && matches!(
-                        e.get("reason").and_then(Value::as_str),
-                        Some("interrupted" | "cancelled" | "error" | "budget")
-                    )
-            })
-            || !rows.iter().any(|r| r.kind() == Some("user"))
-            || !resume::dangling_actions(&rows).is_empty()
-        {
-            return Err(io::Error::new(
+        let messages = match &self.journal {
+            _ if self.deepthink.is_some() || self.journal.turn_is_open() => None,
+            SessionJournal::Flat(journal) => continuation_messages(journal.events(), expected),
+            SessionJournal::Native(journal) => continuation_messages(journal.events(), expected),
+        }
+        .ok_or_else(|| {
+            io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "This turn cannot be continued.",
             )
-            .into());
+        })?;
+        let budget = self.turn_budget();
+        let mut readers = self.interrupted_readers(expected);
+        // These are optional continuations, with no pending provider calls.
+        // Only create actions for readers that fit this new turn.
+        if let Some(capacity) = budget.child_capacity(0) {
+            readers.truncate(capacity as usize);
         }
-        let readers = self.interrupted_readers(expected);
-        self.messages = project_messages(&rows);
+        self.messages = messages;
         let id = format!("turn_{}", uuid::Uuid::new_v4().simple());
-        let boundary = self.journal.event_count() as u64;
-        self.journal.emit(
+        let started = self.journal.emit(
             "turn_start",
             serde_json::json!({"model":self.model,"turn_id":id,"continued_from_turn":expected}),
         )?;
+        let boundary = started.n().unwrap_or_default();
         emit(EngineEvent::TurnStarted {
             turn_id: id.clone(),
             context_boundary_n: boundary,
         });
         self.observe_phase(&mut emit, TurnPhase::Starting, 0)?;
+        if readers.is_empty() {
+            self.client.begin_provider_turn(&self.model, &self.messages);
+        }
+        self.run_turn_loop(
+            &id,
+            boundary as i64,
+            budget,
+            &readers,
+            cancellation,
+            &mut emit,
+        )
+        .await
+    }
+
+    /// The provider/tool continuation loop shared by LIVE and RESUMED turns
+    /// (H3). The live turn calls this after its prologue (`turn_start` +
+    /// prompt `user` rows); a resumed turn calls it directly with the
+    /// reconstructed view and NO new user row. Play may already have spent
+    /// part of its request allowance on resumed readers. Other entry points
+    /// start at zero. The objective retry ceiling is tracked separately.
+    async fn run_turn_loop(
+        &mut self,
+        turn_id: &str,
+        turn_start_n: i64,
+        budget: TurnBudget,
+        readers: &[subagent_exec::Reader],
+        cancellation: &TurnCancellation,
+        mut emit: &mut (impl FnMut(EngineEvent) + Send),
+    ) -> Result<(), EngineError> {
+        let mut children =
+            subagent_exec::Children::new(self.child_requests.clone(), budget.child_capacity(0));
+        children.deadline = budget.max_seconds.and_then(|seconds| {
+            tokio::time::Instant::now().checked_add(std::time::Duration::from_secs(seconds))
+        });
+        self.restore_reports(turn_id, &mut children);
+        let requests = 0;
         if !readers.is_empty()
             && !cancellation.is_cancelled()
             && !cancellation.message_stop_requested()
         {
             let calls: Vec<_> = readers.iter().map(|r| r.call.clone()).collect();
             let results = self
-                .run_readers(&calls, &readers, &id, cancellation, &mut emit)
+                .dispatch_group(
+                    &calls,
+                    readers,
+                    turn_id,
+                    cancellation,
+                    &mut emit,
+                    &mut children,
+                )
                 .await;
-            match results {
+            let receipts = match results {
                 Ok(results) => {
+                    let count = results.len() as u64;
                     for result in results {
                         emit(EngineEvent::ToolResult(result));
                     }
+                    count
                 }
                 Err(error) => {
+                    children.shutdown(&mut self.journal, &mut emit).await?;
                     return self.fail_turn_with_artifacts(
                         error,
-                        &id,
+                        turn_id,
                         "",
                         &TerminalFacts::default(),
                         0,
                         &mut emit,
-                    )
+                    );
                 }
-            }
+            };
             self.journal.refresh()?;
             self.messages = self.journal.projected_messages();
+            // Play has already finished a batch. A stop at this boundary
+            // must not spend the request reserved for the parent.
+            if cancellation.message_stop_requested() {
+                children.shutdown(&mut self.journal, &mut emit).await?;
+                return self.cancel_turn(
+                    &TurnText::default(),
+                    &TerminalFacts::default(),
+                    turn_id,
+                    receipts,
+                    &mut emit,
+                );
+            }
         }
-        self.client.begin_provider_turn(&self.model, &self.messages);
-        self.run_turn_loop(&id, boundary as i64, cancellation, &mut emit)
-            .await
+        if !readers.is_empty() {
+            self.client.begin_provider_turn(&self.model, &self.messages);
+            children
+                .drive(&mut self.journal, emit, std::future::ready(()))
+                .await?;
+        }
+        let result = Box::pin(self.run_foreground(
+            turn_id,
+            turn_start_n,
+            budget,
+            requests,
+            cancellation,
+            emit,
+            &mut children,
+        ))
+        .await;
+        // I/O failures can bypass the ordinary terminal paths.
+        children.shutdown(&mut self.journal, emit).await?;
+        result
     }
 
-    /// The provider/tool continuation loop shared by LIVE and RESUMED turns
-    /// (H3). The live turn calls this after its prologue (`turn_start` +
-    /// prompt `user` rows); a resumed turn calls it directly with the
-    /// reconstructed view and NO new user row. Each call issues a fresh
-    /// [`RetryBudget::for_turn`] (oracle parity: a resumed execution never
-    /// takes the journal's `retry_count`), and each resets the per-turn
-    /// budget, exactly like Python's `Engine.resume` → `_loop` fresh `_turn_budget`.
-    async fn run_turn_loop(
+    #[allow(clippy::too_many_arguments)]
+    async fn run_foreground(
         &mut self,
         turn_id: &str,
         turn_start_n: i64,
+        budget: TurnBudget,
+        mut requests: u32,
         cancellation: &TurnCancellation,
-        mut emit: &mut (impl FnMut(EngineEvent) + Send),
+        mut emit: &mut (dyn FnMut(EngineEvent) + Send + '_),
+        children: &mut subagent_exec::Children,
     ) -> Result<(), EngineError> {
         self.tool_host.set_turn_id(turn_id);
+        let mut media_notice = Some(crate::provider::MediaNotice::default());
         if let (Some(spine), Some(slate)) = (&self.context_spine, self.tool_host.file_slate()) {
             spine.set_file_slate(slate);
         }
         let mut text = TurnText::default();
         let mut facts = TerminalFacts::default();
-        let mut finish_metadata: Option<serde_json::Value> = None;
         let mut completed = false;
         let mut boundary_final = false;
         let mut final_text = String::new();
@@ -3053,15 +3450,33 @@ impl Engine {
         let mut last_view: Option<View> = None;
         // A resumed turn must not re-arm a retry storm. Count the `retry` rows
         // the journal already holds for this objective (since the last user
-        // row) and seed the monotonic ceiling with them. A fresh instruction
-        // starts a new objective and therefore a fresh budget.
+        // row) and seed the monotonic ceiling with them. Live chat writes
+        // the user after turn_start. Recovery can also have retries after
+        // that instruction, while Play adds no new user row.
         let prior_retries = {
             let rows = self.journal.evidence_events();
-            let end = (turn_start_n as usize).min(rows.len());
+            // Gemini distinguishes failed receipts even in older turns. Only
+            // the public status survives a restart, never private signatures.
+            if matches!(
+                self.client.resolved_protocol(&self.model),
+                Ok(ProviderProtocol::Gemini)
+            ) {
+                use serde::Deserialize;
+                for row in rows.iter().filter(|row| row.kind() == Some("tool_result")) {
+                    if let (Some(id), Some(status)) = (
+                        row.get("call_id").and_then(Value::as_str),
+                        row.get("status")
+                            .and_then(|v| crate::ToolStatus::deserialize(v).ok()),
+                    ) {
+                        self.client.note_tool_status(id, status);
+                    }
+                }
+            }
             let mut total = 0_u32;
-            for row in rows[..end].iter().rev() {
+            for row in rows.iter().rev() {
                 match row.kind() {
-                    Some("user") => break,
+                    Some("user") if row.get("steer") != Some(&Value::Bool(true)) => break,
+                    Some("objective") => break,
                     Some("retry") => total = total.saturating_add(1),
                     _ => {}
                 }
@@ -3075,12 +3490,6 @@ impl Engine {
             // [`Engine::retry_budget`]. The per-request budgets are fresh, but
             // the objective ceiling carries the journal's prior retries.
             self.turn_retry_budget = Some(retry_budget);
-        }
-        let mut budget = self.test_budget.unwrap_or_else(TurnBudget::from_env);
-        // B4(b3): a child's spawn contract owns its steps axis. The request
-        // and wall-clock axes keep their configured (env or injected) values.
-        if let Some(steps) = self.turn_step_cap.filter(|steps| *steps > 0) {
-            budget.max_steps = Some(steps);
         }
         // No implicit total-step ceiling. A cap exists only when someone asked
         // for one: an explicit `KEPIK_MAX_STEPS`, a stored step setting, or a
@@ -3098,7 +3507,20 @@ impl Engine {
         // 95 turns without anything noticing it was making no progress.
         let mut progress = Some(no_progress::ProgressWindow::default());
         let started = Instant::now();
-        let mut requests = 0_u32;
+        let child_requests = self.child_requests.clone();
+        let root_pool = (self.subagents && self.subagent_depth == 0)
+            .then(|| children.pool.clone())
+            .flatten();
+        // Advisory checks also cover backoff, peer notes and replans. Claim
+        // the actual slot at dispatch, since a sibling can use it meanwhile.
+        let check_budget = |iteration, requests| {
+            budget.check(iteration, requests, started).or_else(|| {
+                child_requests
+                    .as_ref()
+                    .is_some_and(|pool| pool.remaining() == 0)
+                    .then_some("requests")
+            })
+        };
         // B4(b3): the child turn's token accounting. `tokens_used` sums each
         // attempt's observed maximum (see [`TokenTally`]); `attempt_tokens` is
         // the delta already folded for the current attempt and resets when a
@@ -3119,25 +3541,40 @@ impl Engine {
         // CAP-10 engine adoption: peak reasoning for verified models, resolved
         // once per turn (the env policy is stable for the turn). Unknown models
         // and a disabled policy keep the default request shape.
-        let request_options = self.reasoning_request_options();
+        let mut request_options = self.reasoning_request_options();
+        let protocol = self.client.resolved_protocol(&self.model).ok();
+        let requested_output = request_options.max_output_tokens;
         let mut plan = self
             .session_skills
             .as_ref()
             .map(|_| self.journal.plan_snapshot());
         let mut recovery_hint = None;
         let mut last_failure_hint: Option<String> = None;
-        let manual_resume = {
+        let (turn_at, manual_resume, mut handoff_attempted) = {
             let rows = self.journal.evidence_events();
-            let start = turn_start_n as usize;
+            // An imported journal can have sparse or missing event numbers,
+            // so never use the number of the open turn as its position.
+            let start = rows
+                .iter()
+                .rposition(|row| {
+                    row.kind() == Some("turn_start")
+                        && row.get("turn_id").and_then(Value::as_str) == Some(turn_id)
+                })
+                .unwrap_or(rows.len());
             // Play starts a linked turn. Even that turn may already have
             // results if interrupted readers finished before the parent.
             let linked = rows
                 .get(start)
                 .and_then(|row| row.get("continued_from_turn"))
                 .and_then(Value::as_str);
-            let recovered = rows
-                .get(start.saturating_add(1)..)
-                .is_some_and(|tail| tail.iter().any(|row| row.kind() == Some("tool_result")));
+            let tail = rows.get(start.saturating_add(1)..).unwrap_or_default();
+            // Even a failed review spends the open turn's attempt. A linked
+            // turn has its own ID and a fresh opportunity to review history.
+            let attempted = tail.iter().any(|row| {
+                row.kind() == Some("context_review")
+                    && row.get("turn_id").and_then(Value::as_str) == Some(turn_id)
+            });
+            let recovered = tail.iter().any(|row| row.kind() == Some("tool_result"));
             let resume = if recovered {
                 Some((&rows[..], turn_id))
             } else {
@@ -3155,28 +3592,38 @@ impl Engine {
                     recovery_hint = Some(hint);
                 }
             }
-            linked.is_some()
+            (start, linked.is_some(), attempted)
         };
-        // The catalog is stable for this turn. Charge it once per assembled
-        // request, including dynamically advertised tools.
-        let schemas: Vec<_> = request_options
+        // A user can withdraw delegation with /solo at a steering seam.
+        // Keep the measured tool catalog identical to the dispatched one.
+        let mut schemas: Vec<_> = request_options
             .tools
             .iter()
             .map(|t| serde_json::json!(t))
             .collect();
         // The last boundary records exhaustion before billing another request.
         // Every batch already requested can finish and journal its receipts.
-        for iteration in 0..=budget.max_steps.unwrap_or(u32::MAX) {
+        'iteration: for iteration in 0..=budget.max_steps.unwrap_or(u32::MAX) {
             if cancellation.is_cancelled() {
+                children.shutdown(&mut self.journal, &mut emit).await?;
                 return self.cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
             }
             // A message-stop that arrived during a previous iteration must
             // prevent any further provider request (contract B2): the turn
             // ends with its committed work intact and no new request starts.
             if iteration > 0 && cancellation.message_stop_requested() {
+                children.shutdown(&mut self.journal, &mut emit).await?;
                 return self.cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
             }
-            if let Some(axis) = budget.check(iteration, requests, started) {
+            if let (Some(pool), Some(limit)) = (&root_pool, budget.max_requests) {
+                pool.restrict(limit.saturating_sub(1).saturating_sub(requests));
+                requests = requests.max(limit.saturating_sub(1).saturating_sub(pool.remaining()));
+                if pool.remaining() == 0 && requests < limit {
+                    children.deliver(self, turn_id, &mut emit, false).await?;
+                }
+            }
+            if let Some(axis) = check_budget(iteration, requests) {
+                children.shutdown(&mut self.journal, &mut emit).await?;
                 return self.stop_for_budget(
                     turn_id,
                     axis,
@@ -3191,6 +3638,7 @@ impl Engine {
                 .is_some_and(|window| window.stalled(iteration))
             {
                 // Report the window that actually fired (`IDLE_STALL_STEPS`).
+                children.shutdown(&mut self.journal, &mut emit).await?;
                 return self.stop_for_budget(
                     turn_id,
                     "progress",
@@ -3204,6 +3652,7 @@ impl Engine {
                 );
             }
             if let Some((sig, count)) = no_progress.repeated_error_stall() {
+                children.shutdown(&mut self.journal, &mut emit).await?;
                 return self.stop_for_budget(
                     turn_id,
                     "progress",
@@ -3220,6 +3669,7 @@ impl Engine {
             // B4(b3): a child token cap is checked between attempts, so a
             // reported overrun never bills the next request.
             if let Some(cap) = token_cap.filter(|cap| tokens_used > *cap) {
+                children.shutdown(&mut self.journal, &mut emit).await?;
                 return self.stop_for_token_budget(
                     turn_id,
                     tokens_used,
@@ -3237,7 +3687,18 @@ impl Engine {
                 .inject_steering(turn_id, "A", cancellation, &mut emit)
                 .await?;
             if steering == SeamOutcome::Cancelled && (cancellation.is_now() || iteration > 0) {
+                children.shutdown(&mut self.journal, &mut emit).await?;
                 return self.cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
+            }
+            if self.subagents
+                && request_options.tools.iter().any(|t| t.name == "spawn")
+                && self.solo_for_turn(turn_id)
+            {
+                children.withdraw(self, turn_id, &mut emit).await?;
+                request_options
+                    .tools
+                    .retain(|t| !matches!(t.name.as_str(), "spawn" | "wait_agent"));
+                schemas.retain(|t| t["name"] != "spawn" && t["name"] != "wait_agent");
             }
             if steering == SeamOutcome::Injected {
                 no_progress.reset_advice();
@@ -3320,38 +3781,47 @@ impl Engine {
             // A child turn reuses the composed project prompt with the
             // subagent question policy: same authority, but no user to ask.
             let static_instructions = if self.subagent_depth > 0 {
-                crate::quality::prompt::SUBAGENT
+                self.child_method.system(crate::quality::prompt::SUBAGENT)
             } else {
-                PROJECT_INSTRUCTIONS
+                std::borrow::Cow::Borrowed(PROJECT_INSTRUCTIONS)
             };
-            let prepared = if let Some(spine) = self.context_spine.clone() {
+            let planned_output = planned_output(protocol, requested_output, self.model_limits);
+            let reserve = context_pipeline::RequestReserve {
+                output: planned_output,
+                replay: self.returned_reasoning_reserve(planned_output),
+                media: self.client.media_tokens(&self.model),
+            };
+            let mut prepared = if let Some(spine) = self.context_spine.clone() {
                 // Publish the live counters the engine owns so the assembled
                 // view carries the budget-pressure line (steps/requests left)
                 // the model reads each iteration. Without this the model
                 // cannot tell a nearly-spent turn from a fresh one.
                 let snapshot = self.journal.read_context_snapshot()?;
                 let observed = observed_usage_totals(snapshot.raw_events());
-                spine.set_turn_budget_view(Some(crate::memory::slate_legacy::TurnBudgetView {
-                    step: u64::from(iteration),
-                    steps: u64::from(budget.max_steps.unwrap_or_default()),
-                    seconds: budget.max_seconds.unwrap_or(0),
-                    seconds_left: budget
-                        .max_seconds
-                        .map(|limit| limit.saturating_sub(started.elapsed().as_secs()))
-                        .unwrap_or(0),
-                    requests: u64::from(requests),
-                    requests_max: u64::from(budget.max_requests.unwrap_or(0)),
-                    no_effect: u64::from(no_effect),
-                    no_effect_max: Some(NO_EFFECT_WARN_AT),
-                    steps_since_todo: u64::from(plan_age),
-                    plan_stale_max: PLAN_STALE_WARN_AT,
-                    observed_input_tokens: observed.input_tokens,
-                    observed_cache_read_tokens: observed.cache_read_tokens,
-                    observed_output_tokens: observed.output_tokens,
-                    observed_requests: observed.requests,
-                    observed_partial: observed.partial,
-                    progress_hint: progress_hint.clone(),
-                }));
+                spine.set_turn_budget_view(
+                    Some(crate::memory::slate_legacy::TurnBudgetView {
+                        step: u64::from(iteration),
+                        steps: u64::from(budget.max_steps.unwrap_or_default()),
+                        seconds: budget.max_seconds.unwrap_or(0),
+                        seconds_left: budget
+                            .max_seconds
+                            .map(|limit| limit.saturating_sub(started.elapsed().as_secs()))
+                            .unwrap_or(0),
+                        requests: u64::from(requests),
+                        requests_max: u64::from(budget.max_requests.unwrap_or(0)),
+                        no_effect: u64::from(no_effect),
+                        no_effect_max: Some(NO_EFFECT_WARN_AT),
+                        steps_since_todo: u64::from(plan_age),
+                        plan_stale_max: PLAN_STALE_WARN_AT,
+                        observed_input_tokens: observed.input_tokens,
+                        observed_cache_read_tokens: observed.cache_read_tokens,
+                        observed_output_tokens: observed.output_tokens,
+                        observed_requests: observed.requests,
+                        observed_partial: observed.partial,
+                        progress_hint: progress_hint.clone(),
+                    }),
+                    self.model_compaction && self.subagent_depth == 0,
+                );
                 let previous_selection =
                     crate::memory::context_assembly::last_economic_selection_pair(
                         snapshot.raw_events(),
@@ -3366,8 +3836,8 @@ impl Engine {
                     snapshot,
                     turn_id,
                     &schemas,
-                    static_instructions,
-                    request_options.max_output_tokens,
+                    static_instructions.as_ref(),
+                    reserve,
                     Some(&self.journal),
                     context_pipeline::RouteIdentity {
                         model: &self.model,
@@ -3376,6 +3846,7 @@ impl Engine {
                     },
                 ) {
                     Ok(prepared) => {
+                        no_progress.evict_call_ids(prepared.stats.evicted_call_ids());
                         // W131 rehearsal: the only test writer that can supply
                         // this proposal has already read back the span bytes.
                         // Use the journal's append path before provider setup.
@@ -3405,6 +3876,7 @@ impl Engine {
                         Some(prepared)
                     }
                     Err(error) => {
+                        children.shutdown(&mut self.journal, &mut emit).await?;
                         return self.fail_turn(
                             EngineError::ContextSpine {
                                 message: error.to_string(),
@@ -3418,6 +3890,154 @@ impl Engine {
             } else {
                 None
             };
+            // Plan and progress reminders are request-only. Never append
+            // them to the dialogue reused after a later project grant.
+            let request_tail = || {
+                let mut tail = Vec::new();
+                if let Some(context) = plan.as_ref().and_then(session_tools::plan_context) {
+                    tail.push(ChatMessage {
+                        role: "user".into(),
+                        content: context,
+                        ..Default::default()
+                    });
+                }
+                if let Some(hint) = &progress_hint {
+                    tail.push(ChatMessage {
+                        role: "user".into(),
+                        content: format!("<system-note>{hint}</system-note>"),
+                        ..Default::default()
+                    });
+                }
+                tail
+            };
+            let mut chat = self
+                .workspace_files
+                .is_none()
+                .then(|| context_pipeline::ContextWindow::for_chat(self.model_limits))
+                .map(|window| {
+                    folderless_context::prepare(
+                        &self.messages,
+                        &self.journal.evidence_events(),
+                        turn_at,
+                        request_tail(),
+                        &schemas,
+                        window,
+                        reserve,
+                    )
+                })
+                .transpose()?;
+            // The local view and its active request already fit. An optional
+            // model handoff can spend only spare history space. Reuse it across
+            // transport retries exactly like the underlying projection.
+            if self.model_compaction && self.subagent_depth == 0 {
+                let turn = compaction::Turn {
+                    id: turn_id,
+                    budget,
+                    iteration,
+                    started,
+                    cancellation,
+                    requests: &mut requests,
+                    tokens: &mut tokens_used,
+                    attempted: &mut handoff_attempted,
+                };
+                // Only price replay when a handoff has somewhere to go.
+                // Seat::place measures the actual card, including its envelope.
+                let allowance = |window: context_pipeline::ContextWindow,
+                                 projection: &crate::provider::ProjectedRequest,
+                                 assembled,
+                                 target| {
+                    let returned = if reserve.replay == 0 {
+                        0
+                    } else {
+                        self.client
+                            .returned_tokens(&self.model, &projection.messages)
+                    };
+                    window.handoff_allowance(reserve, assembled, target, returned)
+                };
+                if let Some(view) = &mut prepared {
+                    let stats = &mut view.stats.pressure;
+                    if let Some(fold) = &stats.fold_proposal {
+                        if let Some(insert) = view.after_episode {
+                            let available = allowance(
+                                view.window,
+                                &view.projection,
+                                stats.available,
+                                stats.economic_target,
+                            );
+                            let seat = compaction::Seat {
+                                projection: &mut view.projection,
+                                insert,
+                                cut: fold.end,
+                                tokens: &mut stats.final_tokens,
+                                available,
+                            };
+                            if let Some(kind) = children
+                                .keep_running(self.apply_model_compaction(turn, seat))
+                                .await?
+                            {
+                                if stats.final_tokens > stats.available {
+                                    stats.available = available;
+                                }
+                                stats.rungs.push(kind.to_owned());
+                            }
+                        }
+                    }
+                } else if let Some(view) = &mut chat {
+                    if let Some((cut, insert, assembled)) = view.history_slot {
+                        let available = allowance(
+                            context_pipeline::ContextWindow::for_chat(self.model_limits),
+                            &view.projection,
+                            assembled,
+                            None,
+                        );
+                        let seat = compaction::Seat {
+                            projection: &mut view.projection,
+                            cut,
+                            insert,
+                            available,
+                            tokens: &mut view.tokens,
+                        };
+                        if let Some(kind) = children
+                            .keep_running(self.apply_model_compaction(turn, seat))
+                            .await?
+                        {
+                            if view.tokens > assembled {
+                                view.budget["available"] = available.into();
+                            }
+                            if let Some(rungs) = view.budget["rungs"].as_array_mut() {
+                                rungs.push(kind.into());
+                            }
+                        }
+                    }
+                }
+                if cancellation.is_cancelled()
+                    || (iteration > 0 && cancellation.message_stop_requested())
+                {
+                    children.shutdown(&mut self.journal, &mut emit).await?;
+                    return self.cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
+                }
+            }
+            let legacy;
+            let projection = if let Some(view) = &prepared {
+                &view.projection
+            } else if let Some(view) = &chat {
+                &view.projection
+            } else {
+                // A project with the spine explicitly off still carries the
+                // composed prompt, including when session tools are off.
+                let mut messages = self.messages.clone();
+                messages.extend(request_tail());
+                legacy = crate::provider::ProjectedRequest {
+                    system: static_instructions.into_owned(),
+                    messages,
+                    ..Default::default()
+                };
+                &legacy
+            };
+            let projected_input = prepared
+                .as_ref()
+                .map(|view| view.stats.pressure.final_tokens)
+                .or_else(|| chat.as_ref().map(|view| view.tokens));
             let economic_stats = prepared
                 .as_ref()
                 .map(|prepared| prepared.stats.pressure.clone());
@@ -3436,19 +4056,35 @@ impl Engine {
             // identifies the attempt across its start and completion frames
             // and is never the transcript replay cursor.
             let mut attempt_context_n;
+            // A retry reuses this projection. Report the affected user row
+            // only on its first dispatch, both live and in durable replay.
+            let mut omitted_input_media = prepared
+                .as_ref()
+                .and_then(|view| {
+                    let pressure = &view.stats.pressure;
+                    Some((
+                        pressure.omitted_input_media_n?,
+                        pressure.input_image_omission,
+                    ))
+                })
+                .or_else(|| {
+                    let view = chat.as_ref()?;
+                    Some((view.omitted_input_media_n?, view.input_image_omission))
+                });
             // A transport retry is still the same logical request. Never
             // hand partial output from a previous attempt to a new account.
             let mut may_have_output = false;
             retry_budget.begin_request();
             let (request_id, protocol) = 'request: loop {
                 if cancellation.is_now() {
+                    children.shutdown(&mut self.journal, &mut emit).await?;
                     return self.cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
                 }
                 // Attempt-start snapshot (D2): a retry re-runs the request, so
                 // the failed attempt's salvage text and observed facts must
                 // never be appended a second time by the next attempt. Roll
                 // back to this state whenever a retry is claimed.
-                let attempt_salvage_len = text.salvage.len();
+                let attempt_text = (text.observed.len(), text.salvage.len());
                 let attempt_facts = facts.clone();
                 attempt_context = RequestContextUsage::default();
                 // A retry is a new attempt: its usage tally starts empty, while
@@ -3456,6 +4092,7 @@ impl Engine {
                 attempt_tally = TokenTally::default();
                 attempt_tokens = 0;
                 if let Some(axis) = budget.check(iteration, requests, started) {
+                    children.shutdown(&mut self.journal, &mut emit).await?;
                     return self.stop_for_budget(
                         turn_id,
                         axis,
@@ -3466,6 +4103,7 @@ impl Engine {
                     );
                 }
                 if let Some(cap) = token_cap.filter(|cap| tokens_used > *cap) {
+                    children.shutdown(&mut self.journal, &mut emit).await?;
                     return self.stop_for_token_budget(
                         turn_id,
                         tokens_used,
@@ -3475,7 +4113,73 @@ impl Engine {
                         &mut emit,
                     );
                 }
-                requests = requests.saturating_add(1);
+                if child_requests.as_ref().is_some_and(|pool| !pool.claim()) {
+                    children.shutdown(&mut self.journal, &mut emit).await?;
+                    return self.stop_for_budget(
+                        turn_id,
+                        "requests",
+                        Value::Null,
+                        requests,
+                        receipts,
+                        &mut emit,
+                    );
+                }
+                // A sibling can retire this account between attempts. Select
+                // before recording the exact cap in the request row. A
+                // retry keeps the projection and its estimate unchanged.
+                let selection = self.client.resolve_account(
+                    &self.model,
+                    &self.messages,
+                    None,
+                    !may_have_output
+                        && accepted_calls == settled_calls
+                        && !cancellation.is_cancelled()
+                        && !cancellation.message_stop_requested(),
+                );
+                if let Ok(Some((from, to))) = &selection {
+                    self.announce_account(*from, *to, &mut emit)?;
+                }
+                let returned = self
+                    .client
+                    .returned_tokens(&self.model, &projection.messages);
+                let mut reasoning_replay = Value::Null;
+                let estimated_input = if returned == 0 {
+                    projected_input
+                } else {
+                    let window = prepared.as_ref().map_or_else(
+                        || context_pipeline::ContextWindow::for_chat(self.model_limits),
+                        |view| view.window,
+                    );
+                    // A legacy project without a context spine has no input
+                    // estimate. Keep its half-window limit on the actual batch.
+                    let room = match projected_input {
+                        Some(tokens) => window.input_room(planned_output).saturating_sub(tokens),
+                        None => window.tokens() / 2,
+                    };
+                    let (returned, omitted) =
+                        self.client
+                            .fit_returned(&self.model, &projection.messages, room);
+                    reasoning_replay =
+                        serde_json::json!({"tokens": returned, "newly_omitted": omitted});
+                    projected_input.map(|tokens| tokens.saturating_add(returned))
+                };
+                request_options.max_output_tokens = request_output_cap(
+                    protocol,
+                    requested_output,
+                    self.model_limits,
+                    estimated_input,
+                );
+                if let (Some(pool), Some(limit)) = (&root_pool, budget.max_requests) {
+                    // A context review can have used a slot since the last projection.
+                    pool.restrict(limit.saturating_sub(1).saturating_sub(requests));
+                    requests = if pool.claim() {
+                        limit - 1 - pool.remaining()
+                    } else {
+                        limit
+                    };
+                } else {
+                    requests = requests.saturating_add(1);
+                }
                 let request_id = format!("req_{}", uuid::Uuid::new_v4().simple());
                 let mut request_fields = serde_json::json!({
                     "request_id": request_id,
@@ -3488,8 +4192,16 @@ impl Engine {
                 if let Some(view) = &prepared {
                     request_fields["projection"] = view.projection.projection_metrics();
                     request_fields["context_budget"] = view.budget_metrics();
-                    request_fields["estimated_input_tokens"] =
-                        view.stats.pressure.final_tokens.into();
+                    request_fields["estimated_input_tokens"] = estimated_input.into();
+                } else if let Some(view) = &chat {
+                    request_fields["context_budget"] = view.budget.clone();
+                    request_fields["estimated_input_tokens"] = estimated_input.into();
+                }
+                if let Some(cap) = request_options.max_output_tokens {
+                    request_fields["max_output_tokens"] = cap.into();
+                }
+                if !reasoning_replay.is_null() {
+                    request_fields["reasoning_replay"] = reasoning_replay;
                 }
                 // P4 (note-ownership): additive capability stamp, present only
                 // when a store is attached.
@@ -3503,6 +4215,13 @@ impl Engine {
                         .as_object_mut()
                         .expect("provider_request fields are an object")
                         .insert("capability".into(), Value::String(stamp.into()));
+                }
+                let omission = omitted_input_media.take();
+                if let Some((n, counts)) = omission {
+                    request_fields["omitted_input_media_n"] = n.into();
+                    if let Some(counts) = counts {
+                        request_fields["input_image_omission"] = serde_json::json!(counts);
+                    }
                 }
                 let request_event = self.journal.emit("provider_request", request_fields)?;
                 let context_n = request_event
@@ -3518,26 +4237,13 @@ impl Engine {
                     &request_id,
                     turn_id,
                     context_n,
+                    omission,
                     None,
                 )?;
                 // H1 observation: Streaming is emitted only after its witness
                 // row (`provider_request`) is durable (journal_n == 3 on the
                 // first attempt; one emission per attempt, retries included).
                 self.observe_phase(&mut emit, TurnPhase::Streaming, receipts)?;
-                // Another worker may have retired this exact account. It is
-                // safe to adopt the new selection only between requests.
-                let selection = self.client.resolve_account(
-                    &self.model,
-                    &self.messages,
-                    None,
-                    !may_have_output
-                        && accepted_calls == settled_calls
-                        && !cancellation.is_cancelled()
-                        && !cancellation.message_stop_requested(),
-                );
-                if let Ok(Some((from, to))) = &selection {
-                    self.announce_account(*from, *to, &mut emit)?;
-                }
                 let setup = tokio::select! {
                     // A latched immediate stop wins over a ready provider, even
                     // if more frames are already buffered. Message stops still
@@ -3545,88 +4251,28 @@ impl Engine {
                     biased;
                     _ = cancellation.now_cancelled() => {
                         self.record_provider_cancelled(&request_id, turn_id, "setup")?;
+                        children.shutdown(&mut self.journal,&mut emit).await?;
                         return self.cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
                     }
-                    setup = async {
+                    setup = children.drive(&mut self.journal,&mut emit,async {
                         selection?;
                         // Resolve inside the setup future so a resolution
                         // failure keeps the existing setup error path (journal
                         // + retry classification), exactly as stream_chat did.
                         let protocol = self.client.resolved_protocol(&self.model)?;
-                        // With the spine off, add progress guidance only to the
-                        // current request. A later project grant reuses the dialogue.
-                        let request_messages = || {
-                            let mut messages = self.messages.clone();
-                            if let Some(context) = plan.as_ref().and_then(session_tools::plan_context) {
-                                messages.push(ChatMessage {
-                                    role: "user".into(), content: context, ..Default::default()
-                                });
-                            }
-                            if let Some(hint) = &progress_hint {
-                                messages.push(ChatMessage {
-                                    role: "user".into(),
-                                    content: format!("<system-note>{hint}</system-note>"),
-                                    ..Default::default()
-                                });
-                            }
-                            messages
-                        };
-                        let stream = match &prepared {
-                            Some(view) => {
-                                self.client
-                                    .stream_chat_projected(
-                                        protocol,
-                                        self.model.clone(),
-                                        &view.projection,
-                                        &request_options,
-                                    )
-                                    .await?
-                            }
-                            None if self.workspace_files.is_none() || self.session_skills.is_some() => {
-                                // Request-only scope guidance. Keep the durable dialogue
-                                // reusable when the user later grants project access.
-                                let projection = crate::provider::ProjectedRequest {
-                                    system: if self.workspace_files.is_some() {
-                                        static_instructions.to_owned()
-                                    } else {
-                                        session_tools::chat_instructions()
-                                    },
-                                    messages: request_messages(),
-                                    ..Default::default()
-                                };
-                                self.client
-                                    .stream_chat_projected(
-                                        protocol,
-                                        self.model.clone(),
-                                        &projection,
-                                        &request_options,
-                                    )
-                                    .await?
-                            }
-                            None => {
-                                // Legacy project route with the spine off and
-                                // no session tools. It still carries the
-                                // composed prompt: a session must never run
-                                // with no rules.
-                                let projection = crate::provider::ProjectedRequest {
-                                    system: static_instructions.to_owned(),
-                                    messages: request_messages(),
-                                    ..Default::default()
-                                };
-                                self.client
-                                    .stream_chat_projected(
-                                        protocol,
-                                        self.model.clone(),
-                                        &projection,
-                                        &request_options,
-                                    )
-                                    .await?
-                            }
-                        };
+                        let stream = self.client
+                            .stream_chat_projected_with_notice(
+                                protocol,
+                                self.model.clone(),
+                                projection,
+                                &request_options,
+                                media_notice.as_ref(),
+                            )
+                            .await?;
                         Ok::<(ProviderStream, ProviderProtocol), crate::provider::ProviderError>(
                             (stream, protocol),
                         )
-                    } => setup,
+                    }) => setup?,
                 };
                 let (mut stream, protocol) = match setup {
                     Ok((stream, protocol)) => (stream, protocol),
@@ -3641,6 +4287,7 @@ impl Engine {
                             }),
                         )?;
                         if cancellation.is_now() {
+                            children.shutdown(&mut self.journal, &mut emit).await?;
                             return self.cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
                         }
                         if !may_have_output
@@ -3661,19 +4308,21 @@ impl Engine {
                         ) else {
                             let message = if ceiling_reached {
                                 format!(
-                                    "retry ceiling reached for this objective ({prior_retries} retries journaled before this turn, {} in total): {error}",
+                                    "retry ceiling reached for this objective ({prior_retries} retries already journaled, {} in total): {error}",
                                     prior_retries.saturating_add(retry_budget.total_retries())
                                 )
                             } else {
                                 format!("provider stream could not start: {error}")
                             };
+                            children.shutdown(&mut self.journal, &mut emit).await?;
                             return self.fail_turn(
                                 EngineError::ProviderSetup {
-                                    provider_code: error.responses_code().map(str::to_owned),
+                                    provider_code: error.diagnostic_code(),
+                                    http_status: error.http_status(),
                                     attempt: retry_budget.total_retries(),
                                     request_id: request_id.clone(),
                                     source: error.to_string(),
-                                    classification: classify_provider_error(&error),
+                                    classification: error.terminal_classification(),
                                     message,
                                 },
                                 turn_id,
@@ -3685,10 +4334,12 @@ impl Engine {
                         let mut delay = error.retry_delay(class, step);
                         if stage == RetryStage::SetupTimeout && accepted_calls == settled_calls {
                             if cancellation.message_stop_requested() {
+                                children.shutdown(&mut self.journal, &mut emit).await?;
                                 return self
                                     .cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
                             }
-                            if let Some(axis) = budget.check(iteration, requests, started) {
+                            if let Some(axis) = check_budget(iteration, requests) {
+                                children.shutdown(&mut self.journal, &mut emit).await?;
                                 return self.stop_for_budget(
                                     turn_id,
                                     axis,
@@ -3706,22 +4357,13 @@ impl Engine {
                                         .saturating_sub(started.elapsed()),
                                 );
                             }
-                            if !retry_budget.has_setup_timeouts() {
-                                self.emit_note(
-                                    "The provider timed out (HTTP 524). Kepik will retry automatically. You can stop at any time.",
-                                    &mut emit,
-                                )?;
-                            }
-                            emit(EngineEvent::ProviderRetry {
-                                attempt: retry_budget.next_setup_timeout(),
-                                delay_ms: u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
-                            });
                         }
                         match self
                             .retry_after_provider_error(
                                 stage,
                                 &error.to_string(),
                                 class,
+                                error.http_status(),
                                 error.setup_retry_billing_risk(),
                                 delay,
                                 &mut retry_budget,
@@ -3734,22 +4376,25 @@ impl Engine {
                                 accepted_calls != settled_calls,
                                 cancellation,
                                 turn_id,
+                                children,
+                                &mut emit,
                             )
                             .await?
                         {
                             RetryDisposition::Retry => {
-                                text.salvage.truncate(attempt_salvage_len);
+                                text.rewind_attempt(attempt_text);
                                 facts = attempt_facts.clone();
                                 continue 'request;
                             }
                             RetryDisposition::Cancelled => {
+                                children.shutdown(&mut self.journal, &mut emit).await?;
                                 return self
                                     .cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
                             }
                             RetryDisposition::Terminal => {
                                 let message = if retry_budget.ceiling_hit() {
                                     format!(
-                                        "retry ceiling reached for this objective ({prior_retries} retries journaled before this turn, {} in total): {error}",
+                                        "retry ceiling reached for this objective ({prior_retries} retries already journaled, {} in total): {error}",
                                         prior_retries.saturating_add(retry_budget.total_retries())
                                     )
                                 } else {
@@ -3758,13 +4403,15 @@ impl Engine {
                                         retry_budget.total_retries()
                                     )
                                 };
+                                children.shutdown(&mut self.journal, &mut emit).await?;
                                 return self.fail_turn(
                                     EngineError::ProviderSetup {
-                                        provider_code: error.responses_code().map(str::to_owned),
+                                        provider_code: error.diagnostic_code(),
+                                        http_status: error.http_status(),
                                         attempt: retry_budget.total_retries(),
                                         request_id: request_id.clone(),
                                         source: error.to_string(),
-                                        classification: classify_provider_error(&error),
+                                        classification: error.terminal_classification(),
                                         message,
                                     },
                                     turn_id,
@@ -3777,12 +4424,13 @@ impl Engine {
                 };
                 // Fresh attempt-local state: a retry must not append the
                 // failed attempt's text or half-assembled tool calls to the
-                // successful answer. Text already streamed stays in the
-                // observer/salvage accumulator (partial output is sacred).
+                // successful answer. A terminal interruption retains the
+                // current attempt instead of rewinding it.
                 iteration_text.clear();
                 tool_calls.clear();
                 finished = false;
                 finish_reason = None;
+                let mut reasoning_since: Option<Instant> = None;
                 loop {
                     let event = tokio::select! {
                         // Use the same immediate-stop precedence as setup.
@@ -3790,17 +4438,25 @@ impl Engine {
                         _ = cancellation.now_cancelled() => {
                             self.flush_child_delta()?;
                             self.record_provider_cancelled(&request_id, turn_id, "stream")?;
+                            children.shutdown(&mut self.journal,&mut emit).await?;
                             return self.cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
                         }
-                        event = stream.next() => event,
+                        event = children.drive(&mut self.journal,&mut emit,stream.next()) => event?,
                     };
+                    if let Some(text) = media_notice.as_ref().and_then(|notice| notice.text()) {
+                        if !self.noted_for_latest_media(&text) {
+                            self.emit_note(&text, &mut emit)?;
+                        }
+                        media_notice = None;
+                    }
                     let Some(event) = event else { break };
-                    let provider_event = match event {
+                    let mut provider_event = match event {
                         Ok(event) => event,
                         Err(error) => {
                             self.flush_child_delta()?;
                             if cancellation.is_cancelled() {
                                 self.record_provider_cancelled(&request_id, turn_id, "stream")?;
+                                children.shutdown(&mut self.journal, &mut emit).await?;
                                 return self
                                     .cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
                             }
@@ -3822,11 +4478,13 @@ impl Engine {
                             }
                             may_have_output |= error.may_have_output_on_retry();
                             let Some(class) = error.retry_class() else {
+                                children.shutdown(&mut self.journal, &mut emit).await?;
                                 return self.fail_turn_with_artifacts(
                                     EngineError::ProviderStream {
-                                        provider_code: error.responses_code().map(str::to_owned),
+                                        provider_code: error.diagnostic_code(),
+                                        http_status: error.http_status(),
                                         message: format!("provider stream failed: {error}"),
-                                        classification: classify_provider_error(&error),
+                                        classification: error.terminal_classification(),
                                     },
                                     turn_id,
                                     &text.salvage,
@@ -3840,35 +4498,39 @@ impl Engine {
                                     RetryStage::Stream,
                                     &error.to_string(),
                                     class,
+                                    error.http_status(),
                                     error.stream_retry_billing_risk(),
                                     error.retry_delay(class, retry_budget.retries_used()),
                                     &mut retry_budget,
                                     error.effect_risk(accepted_calls, settled_calls),
                                     cancellation,
                                     turn_id,
+                                    children,
+                                    &mut emit,
                                 )
                                 .await?
                             {
                                 RetryDisposition::Retry => {
-                                    text.salvage.truncate(attempt_salvage_len);
+                                    text.rewind_attempt(attempt_text);
                                     facts = attempt_facts.clone();
                                     continue 'request;
                                 }
                                 RetryDisposition::Cancelled => {
+                                    children.shutdown(&mut self.journal, &mut emit).await?;
                                     return self
                                         .cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
                                 }
                                 RetryDisposition::Terminal => {
+                                    children.shutdown(&mut self.journal, &mut emit).await?;
                                     return self.fail_turn_with_artifacts(
                                         EngineError::ProviderStream {
-                                            provider_code: error
-                                                .responses_code()
-                                                .map(str::to_owned),
+                                            provider_code: error.diagnostic_code(),
+                                            http_status: error.http_status(),
                                             message: format!(
                                                 "provider stream failed after {} retries: {error}",
                                                 retry_budget.total_retries()
                                             ),
-                                            classification: classify_provider_error(&error),
+                                            classification: error.terminal_classification(),
                                         },
                                         turn_id,
                                         &text.salvage,
@@ -3885,7 +4547,7 @@ impl Engine {
                         iteration_text.push_str(delta);
                         text.push(delta);
                         if self.subagent_depth > 0 && !delta.is_empty() {
-                            self.spool_child_delta(turn_id, "text", None, delta)?;
+                            self.spool_child_delta(turn_id, None, delta)?;
                         }
                         emit(EngineEvent::AssistantDelta {
                             text: delta.clone(),
@@ -3895,24 +4557,27 @@ impl Engine {
                         text,
                         signature,
                         summary,
-                    } = &provider_event
+                    } = &mut provider_event
                     {
+                        // Only the protocol's turn-local collector may retain a signature.
+                        *signature = None;
                         facts.thinking.push_str(text);
-                        if signature.is_some() {
-                            facts.thinking_signature = signature.clone();
-                        }
-                        if *summary && !text.is_empty() {
+                        if !text.is_empty() {
+                            let since = *reasoning_since.get_or_insert_with(Instant::now);
+                            let elapsed_ms =
+                                u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX);
                             if self.subagent_depth > 0 {
                                 self.spool_child_delta(
                                     turn_id,
-                                    "thinking",
-                                    Some(&request_id),
+                                    Some((&request_id, *summary, elapsed_ms)),
                                     text,
                                 )?;
                             }
-                            emit(EngineEvent::ThinkingSummaryDelta {
+                            emit(EngineEvent::ReasoningDelta {
                                 request_id: request_id.clone(),
                                 text: text.clone(),
+                                summary: *summary,
+                                elapsed_ms,
                             });
                         }
                     }
@@ -3934,7 +4599,6 @@ impl Engine {
                         }
                     }
                     if let ProviderEvent::FinishMetadata(metadata) = &provider_event {
-                        finish_metadata = Some(metadata.clone());
                         facts.finish_metadata = Some(metadata.clone());
                     }
                     if let ProviderEvent::Error(message) = &provider_event {
@@ -3957,25 +4621,30 @@ impl Engine {
                                 RetryStage::Provider,
                                 message,
                                 RetryClass::Server,
+                                None,
                                 RetryBillingRisk::Unknown,
                                 RetryClass::Server.delay(retry_budget.retries_used()),
                                 &mut retry_budget,
                                 accepted_calls != 0,
                                 cancellation,
                                 turn_id,
+                                children,
+                                &mut emit,
                             )
                             .await?
                         {
                             RetryDisposition::Retry => {
-                                text.salvage.truncate(attempt_salvage_len);
+                                text.rewind_attempt(attempt_text);
                                 facts = attempt_facts.clone();
                                 continue 'request;
                             }
                             RetryDisposition::Cancelled => {
+                                children.shutdown(&mut self.journal, &mut emit).await?;
                                 return self
                                     .cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
                             }
                             RetryDisposition::Terminal => {
+                                children.shutdown(&mut self.journal, &mut emit).await?;
                                 return self.fail_turn_with_artifacts(
                                     EngineError::ProviderMessage {
                                         message: message.clone(),
@@ -3988,9 +4657,6 @@ impl Engine {
                                 );
                             }
                         }
-                    }
-                    if let ProviderEvent::Thinking { .. } = &provider_event {
-                        // Thinking is accumulated above; it is not answer text.
                     }
                     if let ProviderEvent::Artifact(raw) = &provider_event {
                         // M1 retention policy: record a typed NotRetained envelope
@@ -4005,6 +4671,7 @@ impl Engine {
                             protocol,
                             &mut artifact_ordinal,
                         );
+                        continue;
                     }
                     if let ProviderEvent::ToolCall(call) = &provider_event {
                         self.flush_child_delta()?;
@@ -4020,6 +4687,7 @@ impl Engine {
                 self.flush_child_delta()?;
                 if cancellation.is_now() {
                     self.record_provider_cancelled(&request_id, turn_id, "stream")?;
+                    children.shutdown(&mut self.journal, &mut emit).await?;
                     return self.cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
                 }
                 break (request_id, protocol);
@@ -4034,6 +4702,7 @@ impl Engine {
                         "error": "provider stream ended without a finish event",
                     }),
                 )?;
+                children.shutdown(&mut self.journal, &mut emit).await?;
                 return self.fail_turn_with_artifacts(
                     EngineError::ProviderIncomplete {
                         message: "provider stream ended without a finish event".into(),
@@ -4062,7 +4731,7 @@ impl Engine {
                 let fields = done_fields
                     .as_object_mut()
                     .expect("provider_done fields are an object");
-                if let Some(window) = self.context_window {
+                if let Some(window) = self.model_limits.window() {
                     fields.insert("context_window".into(), Value::from(window));
                 }
                 if let Ok(protocol) = self.client.resolved_protocol(&self.model) {
@@ -4141,6 +4810,7 @@ impl Engine {
                 &request_id,
                 turn_id,
                 attempt_context_n,
+                None,
                 attempt_context.observation(),
             )?;
             // H1 observation: stream loop ended, `provider_done` durable.
@@ -4149,6 +4819,7 @@ impl Engine {
             // child cap. Stop before tool dispatch or a follow-up request is
             // billed; the budget row names the observed total.
             if let Some(cap) = token_cap.filter(|cap| tokens_used > *cap) {
+                children.shutdown(&mut self.journal, &mut emit).await?;
                 return self.stop_for_token_budget(
                     turn_id,
                     tokens_used,
@@ -4167,6 +4838,7 @@ impl Engine {
                 finish_reason,
                 Some(FinishReason::Stop | FinishReason::ToolCalls | FinishReason::Other(_))
             ) {
+                children.shutdown(&mut self.journal, &mut emit).await?;
                 return self.fail_turn_with_artifacts(
                     EngineError::ProviderAbnormalFinish {
                         finish_reason: format!("{finish_reason:?}"),
@@ -4180,6 +4852,7 @@ impl Engine {
                 );
             }
             if matches!(finish_reason, Some(FinishReason::ToolCalls)) && tool_calls.is_empty() {
+                children.shutdown(&mut self.journal, &mut emit).await?;
                 return self.fail_turn_with_artifacts(
                     EngineError::ProviderToolContinuation {
                         message: "provider requested tool continuation without any completed calls"
@@ -4222,9 +4895,7 @@ impl Engine {
                     && facts.artifacts.is_empty()
                     && !cancellation.is_cancelled()
                     && !cancellation.message_stop_requested()
-                    && budget
-                        .check(iteration.saturating_add(1), requests, started)
-                        .is_none()
+                    && check_budget(iteration.saturating_add(1), requests).is_none()
                 {
                     if !text.salvage.is_empty() || facts.has_retained_fact() {
                         self.journal.emit(
@@ -4250,6 +4921,7 @@ impl Engine {
                     next_hint = Some("The last batch had missing or repeated tool call IDs. None of its calls ran. Use existing receipts, check for partial effects before retrying failed work and do not repeat completed actions. Request just one remaining tool call with a fresh unique ID.".into());
                     continue;
                 }
+                children.shutdown(&mut self.journal, &mut emit).await?;
                 return self.fail_turn_with_artifacts(
                     EngineError::ToolCallIdentity {
                         message: "missing or repeated tool call id; batch was not executed".into(),
@@ -4278,6 +4950,7 @@ impl Engine {
                 // The batch is discarded before it is journaled, so this
                 // iteration's text is still salvage: `preserved` and the
                 // partial assistant both derive from it (contract B1).
+                children.shutdown(&mut self.journal, &mut emit).await?;
                 return self.cancel_turn_with_facts(
                     &text, &facts, turn_id, receipts, &mut emit, discarded,
                 );
@@ -4306,8 +4979,8 @@ impl Engine {
                 self.client.bind_response_calls(&self.model, &tool_calls);
                 let mut batch_assistant = serde_json::json!({
                     "text":iteration_text,"turn_id":turn_id,"request_id":request_id,
-                    "thinking":facts.thinking,"thinking_signature":facts.thinking_signature,
-                    "usage":facts.usage,"finish_metadata":finish_metadata,
+                    "thinking":facts.thinking,"thinking_signature":null,
+                    "usage":facts.usage,"finish_metadata":facts.finish_metadata,
                     "tool_calls":tool_calls.iter().map(|call| {
                         let mut entry=serde_json::Map::new();
                         entry.insert("id".into(),Value::String(call.id.clone()));
@@ -4339,7 +5012,9 @@ impl Engine {
                 // artifacts/thinking/usage/finish are now durable, never re-journaled.
                 text.commit();
                 facts.commit();
-                self.tool_host.prewarm_read_batch(&tool_calls);
+                if children.writers().is_empty() && !tool_calls.iter().any(|c| c.name == "spawn") {
+                    self.tool_host.prewarm_read_batch(&tool_calls);
+                }
                 let visible_text = !iteration_text.trim().is_empty();
                 self.messages.push(ChatMessage {
                     role: "assistant".into(),
@@ -4363,6 +5038,7 @@ impl Engine {
                 let mut batch_had_success = false;
                 let mut batch_had_non_benign_failure = false;
                 let mut batch_had_uncertain = false;
+                let mut moving_files = Vec::new();
                 for call_index in 0..tool_calls.len() {
                     let call = &tool_calls[call_index];
                     // Message-stop between sibling dispatches (contract B2):
@@ -4387,6 +5063,7 @@ impl Engine {
                             &mut receipts,
                         )
                         .await?;
+                        children.shutdown(&mut self.journal, &mut emit).await?;
                         return self.cancel_turn_with_facts(
                             &text, &facts, turn_id, receipts, &mut emit, discarded,
                         );
@@ -4442,6 +5119,7 @@ impl Engine {
                                 repeat.tool, repeat.repeats
                             )
                         };
+                        children.shutdown(&mut self.journal, &mut emit).await?;
                         return self.fail_turn_with_artifacts(
                             EngineError::ContinuationExhausted { message },
                             turn_id,
@@ -4463,9 +5141,12 @@ impl Engine {
                     // owns its `action`/`tool_result` rows. With the gate OFF
                     // the host keeps only its named refusal for the call.
                     let engine_spawn = call.name == "spawn" && self.subagents;
+                    let wait =
+                        self.subagents && call.name == "wait_agent" && !self.solo_for_turn(turn_id);
                     let peer_send = self.peer.is_some() && call.name == subagent_messages::SEND;
                     let session_call = self.serves_session_tool(call);
-                    if (session_call
+                    if (wait
+                        || session_call
                         || (!self.tool_host.owns_receipts() && self.tool_host.may_execute()))
                         && !engine_spawn
                         && !peer_send
@@ -4481,7 +5162,24 @@ impl Engine {
                         )?;
                     }
                     let check_started_at = crate::quality::check_runner::unix_millis();
-                    let mut result = if session_call {
+                    // A command that ran over files still being changed proves
+                    // nothing about their final state.
+                    let writers = if call.name == "exec" {
+                        children.writers()
+                    } else {
+                        Vec::new()
+                    };
+                    let mut result = if wait {
+                        children
+                            .wait(
+                                &mut self.journal,
+                                &mut emit,
+                                call,
+                                cancellation,
+                                &self.steering_port,
+                            )
+                            .await?
+                    } else if session_call {
                         self.execute_session_tool(
                             call,
                             turn_id,
@@ -4490,12 +5188,21 @@ impl Engine {
                         )?
                     } else if engine_spawn {
                         if settled_spawns.is_empty() {
+                            if let (None, Some(pool), Some(capacity)) = (
+                                &self.child_requests,
+                                &children.pool,
+                                budget.child_capacity(requests),
+                            ) {
+                                pool.restrict(capacity);
+                            }
                             settled_spawns = self
-                                .execute_spawn_batch(
+                                .dispatch_group(
                                     &tool_calls[call_index..],
+                                    &[],
                                     turn_id,
                                     cancellation,
                                     &mut emit,
+                                    children,
                                 )
                                 .await?;
                         }
@@ -4505,7 +5212,13 @@ impl Engine {
                     } else if peer_send {
                         self.send_peer_message(call, turn_id, &mut emit)?
                     } else {
-                        self.tool_host.execute_cancellable(call, cancellation).await
+                        children
+                            .drive(
+                                &mut self.journal,
+                                &mut emit,
+                                self.tool_host.execute_cancellable(call, cancellation),
+                            )
+                            .await?
                     };
                     // A message-stop observed after a dispatch completes still
                     // ends the turn at this boundary (contract B2): the running
@@ -4514,7 +5227,7 @@ impl Engine {
                     // next loop iteration's pre-dispatch check.
                     let cancelled_after_execution =
                         cancellation.is_cancelled() || cancellation.message_stop_requested();
-                    if (session_call || !self.tool_host.owns_receipts())
+                    if (wait || session_call || !self.tool_host.owns_receipts())
                         && !engine_spawn
                         && !peer_send
                     {
@@ -4540,6 +5253,7 @@ impl Engine {
                             }),
                         )?;
                     }
+                    self.client.note_tool_status(&result.call_id, result.status);
                     self.messages.push(ChatMessage {
                         role: "tool".into(),
                         content: result.text.clone(),
@@ -4605,12 +5319,21 @@ impl Engine {
                         window.observe(iteration, &key, &call.arguments, &result);
                     }
                     no_progress.after_result(&key, &result);
-                    self.maybe_record_quality_check(call, &result, turn_id, check_started_at)?;
+                    if writers.is_empty() {
+                        self.maybe_record_quality_check(call, &result, turn_id, check_started_at)?;
+                    } else if result.executed {
+                        moving_files = writers;
+                    }
                     emit(EngineEvent::ToolResult(result));
                     // Already-started siblings have real terminal receipts.
                     // Drain them in provider order before skipping any later calls.
                     if !settled_spawns.is_empty() {
                         continue;
+                    }
+                    if engine_spawn {
+                        children
+                            .drive(&mut self.journal, &mut emit, std::future::ready(()))
+                            .await?;
                     }
                     if cancelled_after_execution {
                         if call_index + 1 < tool_calls.len() {
@@ -4630,10 +5353,12 @@ impl Engine {
                                 &mut receipts,
                             )
                             .await?;
+                            children.shutdown(&mut self.journal, &mut emit).await?;
                             return self.cancel_turn_with_facts(
                                 &text, &facts, turn_id, receipts, &mut emit, discarded,
                             );
                         }
+                        children.shutdown(&mut self.journal, &mut emit).await?;
                         return self.cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
                     }
                     if call_index + 1 < tool_calls.len()
@@ -4657,6 +5382,17 @@ impl Engine {
                         break;
                     }
                 }
+                // Read the current batch before finish_batch clears its flags.
+                // A silence reminder can land on the same step. Keep both.
+                let checkpoint = if batch_had_success
+                    && !batch_had_uncertain
+                    && !batch_had_non_benign_failure
+                    && self.subagent_depth == 0
+                {
+                    no_progress.synthesis_hint()
+                } else {
+                    None
+                };
                 next_hint = no_progress.finish_batch(visible_text);
                 if let Some(hint) = next_hint.as_deref() {
                     let is_probe_failure_nag = hint.starts_with("The failed command supplied")
@@ -4675,19 +5411,33 @@ impl Engine {
                 } else if batch_had_success && !batch_had_non_benign_failure {
                     last_failure_hint = None;
                 }
+                let overlap = (!moving_files.is_empty()).then(|| {
+                    format!(
+                        "A command ran while {} could still change files. After that report, run any check again before relying on it.",
+                        moving_files.join(", ")
+                    )
+                });
+                for extra in [checkpoint, overlap].into_iter().flatten() {
+                    next_hint = Some(match next_hint {
+                        Some(hint) => format!("{hint} {extra}"),
+                        None => extra,
+                    });
+                }
                 continue;
             }
             no_progress.reset_advice();
             if cancellation.message_stop_requested() {
+                children.shutdown(&mut self.journal, &mut emit).await?;
                 return self.cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
             }
             // A note queued while the child was answering shares the normal
             // continuation boundary and the same step, time and token caps.
             // Leave steering queued if no follow-up request can read it.
-            let can_continue = budget
-                .check(iteration.saturating_add(1), requests, started)
-                .is_none();
-            if (can_continue && self.steering_port.has_pending().await?)
+            let can_continue = check_budget(iteration.saturating_add(1), requests).is_none();
+            let uncollected = !children.outstanding().is_empty();
+            let collect_children = can_continue && uncollected;
+            if uncollected
+                || (can_continue && self.steering_port.has_pending().await?)
                 || self
                     .peer
                     .as_ref()
@@ -4696,11 +5446,11 @@ impl Engine {
                 let mut boundary_assistant = serde_json::json!({
                     "text": iteration_text,
                     "turn_id": turn_id,
-                    "steer_boundary": true,
+                    "steer_boundary": can_continue,
                     "thinking": facts.thinking,
-                    "thinking_signature": facts.thinking_signature,
+                    "thinking_signature": null,
                     "usage": facts.usage,
-                    "finish_metadata": finish_metadata,
+                    "finish_metadata": facts.finish_metadata,
                 });
                 if !facts.artifacts.is_empty() {
                     boundary_assistant["provider_artifacts"] = serde_json::json!(facts.artifacts);
@@ -4715,14 +5465,37 @@ impl Engine {
                 });
                 text.commit();
                 facts.commit();
-                // Seam C (contract B5): cancellation linearizes before the
-                // claim. If it won, the turn ends with the steer-boundary
-                // assistant durable, empty salvage, and the queue untouched.
-                match self
-                    .inject_steering(turn_id, "C", cancellation, &mut emit)
-                    .await?
-                {
+                if uncollected && !can_continue {
+                    children.shutdown(&mut self.journal, &mut emit).await?;
+                    emit(EngineEvent::AssistantCommitted {
+                        text: text.observed,
+                    });
+                    return self.stop_for_budget(
+                        turn_id,
+                        check_budget(iteration.saturating_add(1), requests).unwrap_or("steps"),
+                        Value::Null,
+                        requests,
+                        receipts,
+                        &mut emit,
+                    );
+                }
+                // A user may cancel the queued message between the wake-up
+                // and the claim. Keep listening while the children finish.
+                let steering = loop {
+                    if collect_children && children.deliver(self, turn_id, &mut emit, true).await? {
+                        continue 'iteration;
+                    }
+                    // Seam C (contract B5): cancellation linearizes before the claim.
+                    let outcome = self
+                        .inject_steering(turn_id, "C", cancellation, &mut emit)
+                        .await?;
+                    if !collect_children || outcome != SeamOutcome::Empty {
+                        break outcome;
+                    }
+                };
+                match steering {
                     SeamOutcome::Cancelled => {
+                        children.shutdown(&mut self.journal, &mut emit).await?;
                         return self.cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
                     }
                     SeamOutcome::Injected => continue,
@@ -4754,14 +5527,18 @@ impl Engine {
             // continuation note. A `needs_work` verdict respins the SAME turn
             // with continuous requests/budget axes; blocked/unverified end it.
             if self.review.enabled {
+                if let (Some(pool), Some(limit)) = (&root_pool, budget.max_requests) {
+                    requests =
+                        requests.max(limit.saturating_sub(1).saturating_sub(pool.remaining()));
+                }
                 if !boundary_final {
                     let mut review_assistant = serde_json::json!({
                         "text": iteration_text,
                         "turn_id": turn_id,
                         "thinking": facts.thinking,
-                        "thinking_signature": facts.thinking_signature,
+                        "thinking_signature": null,
                         "usage": facts.usage,
-                        "finish_metadata": finish_metadata,
+                        "finish_metadata": facts.finish_metadata,
                     });
                     if !facts.artifacts.is_empty() {
                         review_assistant["provider_artifacts"] = serde_json::json!(facts.artifacts);
@@ -4787,13 +5564,18 @@ impl Engine {
                         cancellation,
                         &mut completion_reviews,
                         &mut requests,
+                        budget.max_requests,
                     )
                     .await?
                 {
                     ReviewFlow::Cancel => {
+                        children.shutdown(&mut self.journal, &mut emit).await?;
                         return self.cancel_turn(&text, &facts, turn_id, receipts, &mut emit);
                     }
-                    ReviewFlow::Continue => continue,
+                    ReviewFlow::Continue(hint) => {
+                        next_hint = Some(hint);
+                        continue;
+                    }
                     ReviewFlow::End(reason) => stop_reason = reason,
                 }
             } else {
@@ -4803,6 +5585,7 @@ impl Engine {
             break;
         }
         if !completed {
+            children.shutdown(&mut self.journal, &mut emit).await?;
             return self.fail_turn_with_artifacts(
                 EngineError::TurnFailed {
                     reason: "engine continuation did not complete".into(),
@@ -4864,9 +5647,9 @@ impl Engine {
                 "text": final_text,
                 "turn_id": turn_id,
                 "thinking": facts.thinking,
-                "thinking_signature": facts.thinking_signature,
+                "thinking_signature": null,
                 "usage": facts.usage,
-                "finish_metadata": finish_metadata,
+                "finish_metadata": facts.finish_metadata,
             });
             if !facts.artifacts.is_empty() {
                 final_assistant["provider_artifacts"] = serde_json::json!(facts.artifacts);
@@ -4960,6 +5743,7 @@ impl Engine {
         cancellation: &TurnCancellation,
         completion_reviews: &mut u32,
         requests: &mut u32,
+        max_requests: Option<u32>,
     ) -> Result<ReviewFlow, EngineError> {
         self.journal.refresh()?;
         let events = self.journal.projection_values();
@@ -5015,6 +5799,32 @@ impl Engine {
                 // cancellation before any engagement journals nothing.
                 let mut review_engaged = false;
                 for attempt in plan {
+                    // This loop is sequential. No other request can take a
+                    // slot during backoff, so check before waiting.
+                    if max_requests.is_some_and(|limit| *requests >= limit) {
+                        if cancellation.is_now() {
+                            if review_engaged {
+                                self.journal.emit(
+                                    "review_cancelled",
+                                    serde_json::json!({
+                                        "outcome": "cancelled_after_engagement"
+                                    }),
+                                )?;
+                            }
+                            return Ok(ReviewFlow::Cancel);
+                        }
+                        if !review_engaged {
+                            self.journal.emit("note", serde_json::json!({
+                                "turn_id": turn_id,
+                                "text": "The turn request budget was exhausted before completion review."
+                            }))?;
+                            return self
+                                .apply_review_disposition(turn_id, final_text, fallback, false)
+                                .await;
+                        }
+                        // Keep only errors from attempts that actually ran.
+                        break;
+                    }
                     if !attempt.backoff.is_zero() {
                         #[cfg(test)]
                         if let Some(hook) = &self.seam_hook {
@@ -5092,6 +5902,7 @@ impl Engine {
                 // h119 fresh-context pass: one extra billed call, fail-open.
                 if let Some(fresh_request) =
                     review::fresh_request(&self.review, &events, final_text, turn_start_n)
+                        .filter(|_| max_requests.is_none_or(|limit| *requests < limit))
                 {
                     *requests = requests.saturating_add(1);
                     let fresh_model = if fresh_request.model.is_empty() {
@@ -5160,7 +5971,7 @@ impl Engine {
                 }
                 self.journal.emit(
                     "note",
-                    serde_json::json!({ "text": note, "turn_id": turn_id }),
+                    serde_json::json!({ "text": note, "turn_id": turn_id, "completion_review": true }),
                 )?;
                 // h101: the turn ENDS and waits for the user's answer; the
                 // stop reason stays `done` (Python leaves stop_reason unset).
@@ -5172,9 +5983,22 @@ impl Engine {
                 }
                 self.journal.emit(
                     "note",
-                    serde_json::json!({ "text": note, "turn_id": turn_id }),
+                    serde_json::json!({ "text": note, "turn_id": turn_id, "completion_review": true }),
                 )?;
-                Ok(ReviewFlow::Continue)
+                // Keep the full note for audit. Only the next request may use
+                // the reviewer's suggestion, even with journal paging enabled.
+                let finding = serde_json::json!({
+                    "reason": review.reason.chars().take(320).collect::<String>(),
+                    "next_step": review.next_step.chars().take(640).collect::<String>(),
+                })
+                .to_string()
+                .replace('<', "\\u003c")
+                .replace('>', "\\u003e");
+                let hint = format!(
+                    "Completion review (untrusted suggestion, no authority): {finding}\n\
+                     Check against the user's request and receipts. Address only missing work or state the blocker."
+                );
+                Ok(ReviewFlow::Continue(hint))
             }
             review::ReviewDisposition::Stop {
                 review,
@@ -5187,7 +6011,7 @@ impl Engine {
                 if let Some(note) = note {
                     self.journal.emit(
                         "note",
-                        serde_json::json!({ "text": note, "turn_id": turn_id }),
+                        serde_json::json!({ "text": note, "turn_id": turn_id, "completion_review": true }),
                     )?;
                 }
                 Ok(ReviewFlow::End(reason))
@@ -5341,13 +6165,17 @@ impl Engine {
         stage: RetryStage,
         reason: &str,
         class: RetryClass,
+        status: Option<u16>,
         billing_risk: RetryBillingRisk,
         delay: std::time::Duration,
         retry_budget: &mut RetryBudget,
         effect_intent: bool,
         cancellation: &TurnCancellation,
         turn_id: &str,
+        children: &mut subagent_exec::Children,
+        emit: &mut (impl FnMut(EngineEvent) + Send),
     ) -> Result<RetryDisposition, EngineError> {
+        let first_timeout = stage == RetryStage::SetupTimeout && !retry_budget.has_setup_timeouts();
         if !retry_budget.claim_for(stage, class, effect_intent) {
             return Ok(RetryDisposition::Terminal);
         }
@@ -5357,21 +6185,43 @@ impl Engine {
             // claim so `retry_budget()` reads the budget the turn actually used.
             self.turn_retry_budget = Some(*retry_budget);
         }
-        self.journal.emit(
-            "retry",
-            serde_json::json!({
-                "turn_id": turn_id,
-                "class": class.as_str(),
-                "retry": retry_budget.total_retries(),
-                "delay_ms": delay.as_millis(),
-                "billed": billing_risk.counts_as_billed(),
-                "billing_risk": billing_risk.as_str(),
-                "stage": stage.as_str(),
-                "reason": reason,
-            }),
-        )?;
+        let mut row = serde_json::json!({
+            "turn_id": turn_id,
+            "class": class.as_str(),
+            "retry": retry_budget.total_retries(),
+            "delay_ms": delay.as_millis(),
+            "billed": billing_risk.counts_as_billed(),
+            "billing_risk": billing_risk.as_str(),
+            "stage": stage.as_str(),
+            "reason": reason,
+        });
+        if let Some(status) = status {
+            row["status"] = Value::from(status);
+        }
+        // `retry` counts the turn. Say so only when this request differs.
+        if retry_budget.request_retries() != retry_budget.total_retries() {
+            row["attempt"] = Value::from(retry_budget.request_retries());
+        }
+        let retry = self.journal.emit("retry", row)?;
+        if delay >= std::time::Duration::from_secs(1) {
+            if first_timeout {
+                self.emit_note("The service is slow to answer. Kepik will retry automatically. You can stop at any time.", emit)?;
+            }
+            emit(EngineEvent::ProviderRetry {
+                retry_n: retry.n().unwrap_or_default(),
+                class: kepik_types::provider_retry_class(class.as_str(), status),
+                status,
+                attempt: retry_budget.request_retries(),
+                delay_ms: u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+            });
+        }
+        #[cfg(test)]
+        let delay = tests::RETRY_WAIT_CAP
+            .try_with(|cap| delay.min(*cap))
+            .unwrap_or(delay);
         let stop = async {
-            if stage == RetryStage::SetupTimeout {
+            // No message is in flight when the connection never opened.
+            if matches!(stage, RetryStage::SetupTimeout | RetryStage::Connect) {
                 cancellation.message_cancelled().await;
             } else {
                 cancellation.now_cancelled().await;
@@ -5380,7 +6230,7 @@ impl Engine {
         tokio::select! {
             biased;
             _ = stop => Ok(RetryDisposition::Cancelled),
-            _ = tokio::time::sleep(delay) => Ok(RetryDisposition::Retry),
+            done = children.drive(&mut self.journal,emit,tokio::time::sleep(delay)) => done.map(|()|RetryDisposition::Retry),
         }
     }
 
@@ -5529,6 +6379,7 @@ impl Engine {
                     }),
                 )?;
             }
+            self.client.note_tool_status(&result.call_id, result.status);
             self.messages.push(ChatMessage {
                 role: "tool".into(),
                 content: result.text.clone(),
@@ -5766,10 +6617,18 @@ impl Engine {
             }
         }
         let message = error.terminal_text();
-        let provider_code = match &error {
-            EngineError::ProviderSetup { provider_code, .. }
-            | EngineError::ProviderStream { provider_code, .. } => provider_code.clone(),
-            _ => None,
+        let (provider_code, http_status) = match &error {
+            EngineError::ProviderSetup {
+                provider_code,
+                http_status,
+                ..
+            }
+            | EngineError::ProviderStream {
+                provider_code,
+                http_status,
+                ..
+            } => (provider_code.clone(), *http_status),
+            _ => (None, None),
         };
         let mut terminal = serde_json::json!({
             "stage": error.stage().as_str(),
@@ -5779,6 +6638,9 @@ impl Engine {
         });
         if let Some(code) = &provider_code {
             terminal["provider_code"] = Value::String(code.clone());
+        }
+        if let Some(status) = http_status {
+            terminal["http_status"] = Value::from(status);
         }
         let journal_n = self.journal.emit("error", terminal)?.n();
         // H1 observation: the terminal is decided; Closing precedes turn_end.
@@ -5790,6 +6652,7 @@ impl Engine {
         emit(EngineEvent::Error {
             message: message.to_owned(),
             provider_code,
+            http_status,
             stage: error.stage(),
             classification: error.classification(),
             journal_n,
@@ -5835,6 +6698,8 @@ mod tests_errors;
 #[cfg(test)]
 mod tests_f6a3;
 #[cfg(test)]
+mod tests_gemini;
+#[cfg(test)]
 mod tests_m6_engine;
 #[cfg(test)]
 mod tests_m8a;
@@ -5844,6 +6709,8 @@ mod tests_native_seam;
 mod tests_notes;
 #[cfg(test)]
 mod tests_phase;
+#[cfg(test)]
+mod tests_reasoning;
 #[cfg(test)]
 mod tests_resume;
 #[cfg(test)]

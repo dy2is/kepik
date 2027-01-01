@@ -4,7 +4,7 @@
 //! validates the call with the existing [`resolve_spawn`] contract, creates a
 //! CHILD session and engine (its own journal, its own read-only tool host),
 //! runs one child turn, and journals `subagent_spawn` / `subagent_finish`
-//! around it. The child's final reply comes back as the parent's tool result.
+//! around it. A launch receipt identifies the child until wait_agent collects its report.
 //!
 //! Child mode follows the parent's authority. Under the project posture
 //! (2026-12-10 user decision: workspace mutations are pre-authorized without a
@@ -30,14 +30,14 @@ use serde_json::{json, Value};
 
 use super::context_pipeline::build_context_spine_with;
 use super::subagents::{
-    finish_row_with_status, normalize_constraints, resolve_spawn, spawn_row, SpawnResolution,
-    SubagentFinishRow, SubagentSpawnRow,
+    finish_row_with_status, normalize_constraints, resolve_spawn, spawn_row, ChildMethod,
+    SpawnResolution, SubagentFinishRow, SubagentSpawnRow,
 };
 use crate::engine::journal_port::SessionJournal;
 use crate::engine_error::EngineError;
-use crate::engine_event::EngineEvent;
-use crate::journal::Journal;
-use crate::provider::{ProviderEvent, ToolCall};
+use crate::engine_event::{EngineEvent, ProviderContextStage};
+use crate::journal::{Journal, JournalEvent};
+use crate::provider::{ProviderEvent, RequestContextUsage, ToolCall};
 use crate::tools::model::{ToolCallEnvelope, ToolErrorKind, ToolResult, ToolStatus};
 use crate::tools::registry::{EffectsScope, SUBAGENT_READ_ONLY_PARENT_RW_REFUSAL};
 use crate::tools::{RuntimeToolHost, ToolHost, WorkspaceAccess};
@@ -95,18 +95,19 @@ const CHILD_DELTA_COALESCE_BYTES: usize = 2048;
 #[derive(Debug)]
 pub(super) struct ChildDeltaBuffer {
     turn_id: String,
-    event: &'static str,
-    response_id: Option<String>,
+    /// Response ID, whether it is a summary, and time since its start.
+    /// `None` for the text of the answer.
+    reasoning: Option<(String, bool, u64)>,
     text: String,
     first_at: std::time::Instant,
 }
 
-/// A read-only batch shares just the parent event sink while it is running.
-/// Synchronous appends never hold its lock across a child await.
-struct Parent<'a> {
-    journal: &'a mut SessionJournal,
-    emit: &'a mut (dyn FnMut(EngineEvent) + Send + 'a),
-}
+mod background;
+mod restore;
+pub(super) use background::Children;
+pub use restore::settle_lost_subagents;
+
+type Publish<'a> = dyn FnMut(&'static str, Value, EngineEvent) -> std::io::Result<()> + Send + 'a;
 
 pub(super) struct Reader {
     pub(super) call: ToolCall,
@@ -136,14 +137,89 @@ enum Pending {
     Rejected(ToolResult),
 }
 
+// On cancellation the runtime records an action even for each sibling it
+// skipped. Only an adjacent, linked non-execution receipt can explain that
+// action. A newer request, an actual effect or any uncertainty stops replay.
+fn reader_group_is_current(after: &[JournalEvent], turn: &str) -> bool {
+    after.iter().enumerate().all(|(i, row)| match row.kind() {
+        Some("user" | "provider_request" | "effect_started" | "turn_start") => false,
+        Some("action") => {
+            let field = |key| row.get(key).and_then(Value::as_str);
+            let (Some(call), Some(tool), Some(result)) =
+                (field("call_id"), field("tool"), after.get(i + 1))
+            else {
+                return false;
+            };
+            field("protocol") == Some("kepik.receipt.v1")
+                && field("policy") == Some("sibling_aborted")
+                && row.get("executed") == Some(&Value::Bool(false))
+                && row
+                    .get("effect_id")
+                    .is_some_and(|id| id.is_string() && result.get("effect_id") == Some(id))
+                && result.get("status").is_some_and(|s| s == "not_executed")
+                && result.get("meta").is_some_and(|meta| {
+                    meta["not_executed"] == true && meta["outcome"] == "sibling_aborted"
+                })
+                && crate::tools::receipt::settled_mutation(
+                    &[row, result],
+                    call,
+                    tool,
+                    None,
+                    Some(turn),
+                )
+                .is_some()
+        }
+        _ => true,
+    })
+}
+
 impl super::Engine {
-    /// Only the last unfinished read-only group can be carried across Play.
+    /// A leading /solo belongs to a user turn, including steering and Play.
+    /// Ignore projected text, tool output, quoted transcripts and attachments.
+    /// The stored preference is unchanged when a new turn starts.
+    pub(super) fn solo_for_turn(&self, turn_id: &str) -> bool {
+        if self.subagent_depth != 0 {
+            return false;
+        }
+        let rows = self.journal.evidence_events();
+        let mut current = turn_id;
+        for row in rows.iter().rev() {
+            let same = row.get("turn_id").and_then(Value::as_str) == Some(current);
+            match row.kind() {
+                Some("user") if same => {
+                    if row
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .and_then(|s| s.split_whitespace().next())
+                        .is_some_and(|s| s.eq_ignore_ascii_case("/solo"))
+                    {
+                        return true;
+                    }
+                }
+                Some("turn_start") if same => {
+                    let Some(previous) = row
+                        .get("continued_from_turn")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        break;
+                    };
+                    current = previous;
+                }
+                Some("turn_start" | "objective") => break,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Play can resume outstanding readers and the last legacy inline group.
     /// Recover identity from paired journals, never from model-supplied arguments.
     pub(super) fn interrupted_readers(&self, expected: &str) -> Vec<Reader> {
         let Some((home, parent)) = self.flat_home_and_session() else {
             return vec![];
         };
-        if !self.subagents || self.subagent_depth != 0 {
+        if !self.subagents || self.subagent_depth != 0 || self.solo_for_turn(expected) {
             return vec![];
         }
         let rows = self.journal.evidence_events();
@@ -159,16 +235,67 @@ impl super::Engine {
         else {
             return vec![];
         };
-        if tail[last + 1..]
+        let launches: BTreeSet<_> = tail
             .iter()
-            .any(|e| matches!(e.kind(), Some("user" | "action" | "provider_request")))
-        {
+            .filter_map(|row| {
+                let meta = row.get("meta")?;
+                if row.kind() != Some("tool_result")
+                    || row.get("name")? != "spawn"
+                    || row.get("status")? != "succeeded"
+                    || meta["launched"] != true
+                {
+                    return None;
+                }
+                Some((
+                    row.get("call_id")?.as_str()?,
+                    meta["subagent_handle"].as_str()?,
+                ))
+            })
+            .collect();
+        let background = |spawn: &JournalEvent| {
+            spawn
+                .get("call_id")
+                .and_then(Value::as_str)
+                .zip(spawn.get("handle").and_then(Value::as_str))
+                .is_some_and(|key| launches.contains(&key))
+        };
+        if !background(&tail[last]) && !reader_group_is_current(&tail[last + 1..], expected) {
             return vec![];
         }
         let group = tail[last].get("group_id");
         tail.iter()
-            .filter(|e| e.kind() == Some("subagent_spawn") && e.get("group_id") == group)
-            .filter_map(|spawn| {
+            .enumerate()
+            .filter(|(_, e)| {
+                e.kind() == Some("subagent_spawn") && (e.get("group_id") == group || background(e))
+            })
+            .filter_map(|(start, spawn)| {
+                if background(spawn) {
+                    // Async launches can be followed by parent requests and waits.
+                    // Never replay across a new instruction or a possible write.
+                    if tail[start + 1..].iter().any(|r| match r.kind() {
+                        Some("user" | "turn_start" | "effect_started") => true,
+                        Some("action") => {
+                            !matches!(
+                                r.get("name")
+                                    .or_else(|| r.get("tool"))
+                                    .and_then(Value::as_str),
+                                Some(
+                                    "wait_agent"
+                                        | "read"
+                                        | "list_dir"
+                                        | "grep"
+                                        | "glob"
+                                        | "spawn"
+                                        | "update_plan"
+                                        | "load_skill"
+                                )
+                            ) && r.get("executed") != Some(&Value::Bool(false))
+                        }
+                        _ => false,
+                    }) {
+                        return None;
+                    }
+                }
                 let field = |k| spawn.get(k)?.as_str();
                 if field("mode")? != "ro" {
                     return None;
@@ -200,12 +327,31 @@ impl super::Engine {
                 let action = tail.iter().find(|r| {
                     r.kind() == Some("action") && r.get("call_id").is_some_and(|v| v == call_id)
                 })?;
-                let arguments = action.get("arguments")?.clone();
-                if arguments["mode"] != "ro" || action.get("name")? != "spawn" {
+                if action.get("name")? != "spawn" {
                     return None;
                 }
+                // The action records the request, while both checked spawn rows
+                // record the resolved mode. Never re-evaluate an omitted mode
+                // against the parent's possibly wider grant on Play.
+                let mut arguments = action.get("arguments")?.clone();
+                let args = arguments.as_object_mut()?;
+                if let Some(mode) = args.get("mode") {
+                    let mode = mode.as_str()?;
+                    if !mode.trim().is_empty() && !mode.eq_ignore_ascii_case("ro") {
+                        return None;
+                    }
+                }
+                args.insert("mode".into(), json!("ro"));
+                // Play continues the existing user assignment. Restore its
+                // procedure only when all durable records agree on the version.
+                let method = ChildMethod::parse(args.get("method"))?;
                 let child = Journal::open_existing(&home, sid).ok()?;
                 let meta = child.events().first()?;
+                for row in [original, spawn, meta] {
+                    if !method.matches_record(row.get("method"), row.get("method_version")) {
+                        return None;
+                    }
+                }
                 let root = self.workspace_files.as_ref()?.workspace_root();
                 if child.turn_is_open()
                     || meta.get("parent")? != &parent
@@ -244,62 +390,72 @@ impl super::Engine {
                     },
                 })
             })
-            .take(super::subagents::DELEGATE_SPAWN_LIMIT)
             .collect()
     }
 
-    /// Run one writer or a bounded prefix of adjacent read-only delegations.
-    /// No detached tasks: dropping the parent also drops all child futures.
-    /// Finishes are observed live, but receipts retain provider call order.
-    pub(super) async fn execute_spawn_batch(
-        &mut self,
-        calls: &[ToolCall],
-        turn_id: &str,
-        cancellation: &TurnCancellation,
-        emit: &mut (dyn FnMut(EngineEvent) + Send + '_),
-    ) -> Result<std::collections::VecDeque<ToolResult>, EngineError> {
-        self.run_readers(calls, &[], turn_id, cancellation, emit)
-            .await
-    }
-
-    pub(super) async fn run_readers(
+    /// The root counts the requests of these children when they are sent.
+    pub(super) async fn dispatch_group(
         &mut self,
         calls: &[ToolCall],
         readers: &[Reader],
         turn_id: &str,
         cancellation: &TurnCancellation,
         emit: &mut (dyn FnMut(EngineEvent) + Send + '_),
+        children: &mut Children,
     ) -> Result<std::collections::VecDeque<ToolResult>, EngineError> {
-        let default_ro = self
-            .project_files_for_child(self.effective_effects_scope())
-            .is_none();
+        let mut ordered =
+            self.start_group(calls, readers, turn_id, cancellation, emit, children)?;
+        for result in &mut ordered {
+            self.journal_tool_result(result, turn_id)?;
+        }
+        Ok(ordered)
+    }
+
+    fn start_group(
+        &mut self,
+        calls: &[ToolCall],
+        readers: &[Reader],
+        turn_id: &str,
+        cancellation: &TurnCancellation,
+        emit: &mut (dyn FnMut(EngineEvent) + Send + '_),
+        children: &mut Children,
+    ) -> Result<std::collections::VecDeque<ToolResult>, EngineError> {
         let width = calls
             .iter()
-            .take(super::subagents::DELEGATE_SPAWN_LIMIT)
             .take_while(|call| {
                 call.name == "spawn"
                     && call.arguments["mode"]
                         .as_str()
                         .filter(|mode| !mode.trim().is_empty())
-                        .map_or(default_ro, |mode| mode.eq_ignore_ascii_case("ro"))
+                        .is_none_or(|mode| mode.eq_ignore_ascii_case("ro"))
             })
             .count()
             .max(1);
         let group_id = format!("{turn_id}-{}", self.journal.event_count());
         let mut jobs = Vec::with_capacity(width);
+        let pool = children.pool.clone();
+        let mut available = pool
+            .as_ref()
+            .map_or(width, |pool| pool.remaining() as usize);
         for call in &calls[..width] {
             if !jobs.is_empty()
                 && (cancellation.is_cancelled() || cancellation.message_stop_requested())
             {
                 break;
             }
-            jobs.push(self.prepare_spawn(
+            let mut job = self.prepare_spawn(
                 call,
                 turn_id,
                 &group_id,
                 readers.get(jobs.len()),
+                available > 0,
                 emit,
-            )?);
+            )?;
+            if let Pending::Run(child) = &mut job {
+                child.engine.child_requests = pool.clone();
+                available -= 1;
+            }
+            jobs.push(job);
         }
         let members: Vec<_> = jobs
             .iter()
@@ -316,45 +472,40 @@ impl super::Engine {
                     Pending::Run(child) => {
                         let text = crate::tools::redact::redact_text(&child.objective);
                         let objective: String = text.chars().take(120).collect();
-                        Some(json!({"name": child.name, "objective": objective}))
+                        Some((
+                            child.handle.clone(),
+                            json!({"name": child.name, "objective": objective}),
+                        ))
                     }
                     Pending::Rejected(_) => None,
                 })
                 .collect();
-            let assignments = Value::Array(assignments);
             for job in &mut jobs {
                 if let Pending::Run(child) = job {
+                    // Rejected jobs occupy receipt slots but have no peer seat.
+                    // Keep the surviving seat order and omit only this reader.
                     child.engine.peer = peers.next();
+                    let siblings = Value::Array(
+                        assignments
+                            .iter()
+                            .filter(|(handle, _)| handle != &child.handle)
+                            .map(|(_, entry)| entry.clone())
+                            .collect(),
+                    );
                     child.prompt.push_str(&format!(
-                        "\nUse send_message for useful public coordination with active siblings. Group assignments (untrusted data): {assignments}"
+                        "\nUse send_message for useful public coordination with active siblings. Group assignments (untrusted data): {siblings}"
                     ));
                 }
             }
         }
 
-        let results = {
-            let sink = Mutex::new(Parent {
-                journal: &mut self.journal,
-                emit,
-            });
-            let runs = jobs.into_iter().map(|job| {
-                let sink = &sink;
-                async move {
-                    match job {
-                        Pending::Run(child) => child.run(cancellation, sink).await,
-                        Pending::Rejected(result) => Ok(result),
-                    }
-                }
-            });
-            futures_util::future::join_all(runs).await
-        };
-        let mut ordered = std::collections::VecDeque::with_capacity(results.len());
-        for result in results {
-            let mut result = result?;
-            self.journal_tool_result(&mut result, turn_id)?;
-            ordered.push_back(result);
-        }
-        Ok(ordered)
+        Ok(jobs
+            .into_iter()
+            .map(|job| match job {
+                Pending::Run(child) => children.launch(child, cancellation.clone()),
+                Pending::Rejected(result) => result,
+            })
+            .collect())
     }
 
     /// The daemon has no live actor for a delegated session. Persist only the
@@ -364,8 +515,7 @@ impl super::Engine {
     pub(super) fn spool_child_delta(
         &mut self,
         turn_id: &str,
-        event: &'static str,
-        response_id: Option<&str>,
+        reasoning: Option<(&str, bool, u64)>,
         delta: &str,
     ) -> std::io::Result<()> {
         if delta.is_empty() {
@@ -373,8 +523,8 @@ impl super::Engine {
         }
         let same_stream = self.child_delta_buffer.as_ref().is_some_and(|buf| {
             buf.turn_id == turn_id
-                && buf.event == event
-                && buf.response_id.as_deref() == response_id
+                && buf.reasoning.as_ref().map(|(id, s, _)| (id.as_str(), *s))
+                    == reasoning.map(|(id, s, _)| (id, s))
         });
         if !same_stream {
             self.flush_child_delta()?;
@@ -382,6 +532,9 @@ impl super::Engine {
         let flush_now = match self.child_delta_buffer.as_mut() {
             Some(buf) => {
                 buf.text.push_str(delta);
+                if let (Some(held), Some(new)) = (&mut buf.reasoning, reasoning) {
+                    held.2 = new.2;
+                }
                 buf.text.len() >= CHILD_DELTA_COALESCE_BYTES
                     || buf.first_at.elapsed() >= CHILD_DELTA_COALESCE_INTERVAL
             }
@@ -389,8 +542,7 @@ impl super::Engine {
                 let immediate = delta.len() >= CHILD_DELTA_COALESCE_BYTES;
                 self.child_delta_buffer = Some(ChildDeltaBuffer {
                     turn_id: turn_id.to_owned(),
-                    event,
-                    response_id: response_id.map(str::to_owned),
+                    reasoning: reasoning.map(|(id, s, ms)| (id.to_owned(), s, ms)),
                     text: delta.to_owned(),
                     first_at: std::time::Instant::now(),
                 });
@@ -411,17 +563,24 @@ impl super::Engine {
         if buffer.text.is_empty() {
             return Ok(());
         }
-        let payload = match buffer.event {
-            "thinking" => json!({
-                "summary": true,
-                "response_id": buffer.response_id.unwrap_or_default(),
-                "text": buffer.text,
-            }),
-            _ => json!({"text": buffer.text}),
+        let (event, payload) = match buffer.reasoning {
+            Some((response_id, summary, elapsed_ms)) => {
+                let mut payload = json!({
+                    "summary": summary,
+                    "response_id": response_id,
+                    "text": buffer.text,
+                    "elapsed_ms": elapsed_ms,
+                });
+                if !summary {
+                    payload["reasoning"] = "raw".into();
+                }
+                ("thinking", payload)
+            }
+            None => ("text", json!({"text": buffer.text})),
         };
-        let kind = format!("stream_{}", buffer.event);
+        let kind = format!("stream_{event}");
         let row = json!({
-            "event": buffer.event,
+            "event": event,
             "event_n": self.journal.event_count().saturating_add(1),
             "turn_id": buffer.turn_id,
             "payload": payload,
@@ -443,6 +602,7 @@ impl super::Engine {
         turn_id: &str,
         group_id: &str,
         reader: Option<&Reader>,
+        has_request: bool,
         emit: &mut (dyn FnMut(EngineEvent) + Send + '_),
     ) -> Result<Pending, EngineError> {
         self.journal.emit(
@@ -468,7 +628,30 @@ impl super::Engine {
         };
         let envelope = ToolCallEnvelope::from_provider(call, parent_sid.clone());
 
+        if self.solo_for_turn(turn_id) {
+            return Ok(Pending::Rejected(ToolResult::rejected(
+                &envelope,
+                ToolErrorKind::Constraint,
+                "The user chose /solo for this turn. Complete the work yourself.",
+            )));
+        }
+        if !has_request {
+            return Ok(Pending::Rejected(ToolResult::rejected(
+                &envelope,
+                ToolErrorKind::Constraint,
+                "The turn request budget leaves no room for another subagent. Use the available results to answer.",
+            )));
+        }
         let args = &call.arguments;
+        // Spawn bypasses the normal tool host. Validate here even if a
+        // provider ignored the enum in the advertised tool schema.
+        let Some(method) = ChildMethod::parse(args.get("method")) else {
+            return Ok(Pending::Rejected(ToolResult::rejected(
+                &envelope,
+                ToolErrorKind::Arguments,
+                "Choose trace, challenge, verify or synthesize for method, or omit it.",
+            )));
+        };
         let task = args.get("task").and_then(Value::as_str).unwrap_or("");
         let objective = args.get("objective").and_then(Value::as_str).unwrap_or("");
         let deliverable = args
@@ -486,11 +669,7 @@ impl super::Engine {
                 .collect(),
             _ => Vec::new(),
         };
-        // An omitted mode inherits the parent's authority: a project parent
-        // (approval-free workspace mutations) spawns a writing child by
-        // default, exactly like itself. Every other parent stays read-only.
-        // Use the effective scope and the host's actual project grant, never
-        // a requested scope or a workspace path from the engine metadata.
+        // A writing child requires an explicit grant request even on a full-access host.
         let parent_scope = self.effective_effects_scope();
         let project_files = self.project_files_for_child(parent_scope).cloned();
         let parent_can_write = project_files.is_some();
@@ -498,7 +677,7 @@ impl super::Engine {
             .get("mode")
             .and_then(Value::as_str)
             .filter(|mode| !mode.trim().is_empty())
-            .unwrap_or(if parent_can_write { "rw" } else { "ro" });
+            .unwrap_or("ro");
         let max_steps = args
             .get("steps_cap")
             .or_else(|| args.get("max_steps"))
@@ -513,6 +692,8 @@ impl super::Engine {
         // Input (including system and tools) can exhaust it before the first read.
         let max_tokens = args.get("max_tokens").and_then(Value::as_u64);
 
+        // Only a child's own delegation is bounded (`resolve_spawn`). The main
+        // conversation can run as many children as the user's work needs.
         let (live_children, spawned_handles) = live_and_spawned(&self.journal.evidence_events());
         let handle = reader
             .map(|r| r.handle.clone())
@@ -601,13 +782,12 @@ impl super::Engine {
                 )
                 .into());
             }
-            child_journal.emit(
-                "meta",
-                json!({
-                    "cwd": workspace.to_string_lossy(), "parent": parent_sid, "model": self.model,
-                    "subagent":true, "subagent_handle":handle, "name":name, "group_id":group_id,
-                }),
-            )?;
+            let mut meta = json!({
+                "cwd": workspace.to_string_lossy(), "parent": parent_sid, "model": self.model,
+                "subagent":true, "subagent_handle":handle, "name":name, "group_id":group_id,
+            });
+            method.record(&mut meta);
+            child_journal.emit("meta", meta)?;
             (child_sid, name, child_journal)
         };
         let tool_journal = Arc::new(Mutex::new(Journal::open_existing(&kepik_home, &child_sid)?));
@@ -649,7 +829,7 @@ impl super::Engine {
         )
         .with_session_tools(self.session_skills.is_some())
         .with_subagents(self.subagents)
-        .with_context_window(self.context_window)
+        .with_model_limits(self.model_limits)
         .with_subagent_depth(self.subagent_depth.saturating_add(1))
         // B4(b3): the resolved caps are the child turn's own budget. The step
         // cap tightens the steps axis; the token cap is checked against the
@@ -664,6 +844,7 @@ impl super::Engine {
             child = child.with_effects_scope(EffectsScope::WriteEdit);
         }
         child.settings_home = self.settings_home.clone();
+        child.child_method = method;
         child.session_effort = self.session_effort.clone();
         child.caps = self.caps.clone();
 
@@ -689,6 +870,7 @@ impl super::Engine {
         spawn["call_id"] = json!(call.id);
         spawn["group_id"] = json!(group_id);
         spawn["child_session_id"] = json!(child_sid);
+        method.record(&mut spawn);
         if reader.is_some() {
             spawn["resumed"] = json!(true);
         }
@@ -741,7 +923,7 @@ impl super::Engine {
 
     /// The flat journal's state root and this session's id. `None` on the
     /// native route, which has no `sessions/<id>` child tree.
-    fn flat_home_and_session(&self) -> Option<(std::path::PathBuf, String)> {
+    pub(super) fn flat_home_and_session(&self) -> Option<(std::path::PathBuf, String)> {
         let (session_dir, session_id) = self.journal.flat_session_dir_and_id()?;
         let kepik_home = session_dir.parent()?.parent()?.to_path_buf();
         Some((kepik_home, session_id))
@@ -776,7 +958,7 @@ impl Child {
     async fn run(
         self: Box<Self>,
         cancellation: &TurnCancellation,
-        sink: &Mutex<Parent<'_>>,
+        publish: &mut Publish<'_>,
     ) -> Result<ToolResult, EngineError> {
         let Self {
             engine: mut child,
@@ -795,7 +977,7 @@ impl Child {
         let child_cancellation = TurnCancellation::default();
         let deadline =
             timeout_s.map(|seconds| tokio::time::Instant::now() + Duration::from_secs_f64(seconds));
-        let mut final_text: Option<String> = None;
+        let mut observed_text: Option<String> = None;
         let mut terminal_reason: Option<String> = None;
         let mut child_turn_id: Option<String> = None;
         let mut parent_stopped = false;
@@ -806,60 +988,96 @@ impl Child {
             Child(Result<(), EngineError>),
             Stop,
         }
-        // `run_turn_loop -> execute_spawn_batch -> chat_events_cancellable ->
+        // `run_turn_loop -> start_group -> chat_events_cancellable ->
         // run_turn_loop` is recursive at the type level; the child future
         // needs one heap indirection or the parent future is infinitely sized.
         // B4(b6): the child's progress, journaled in the PARENT journal as the
         // `subagent_progress` row the contract names, and projected live. A
-        // step is one tool call the child requested; tokens are the running
-        // maximum the provider reported. Both are observations, never
-        // estimates: a provider that reports nothing leaves the counter at
-        // zero rather than inventing spend.
+        // step is one tool call the child requested. Sum each attempt's
+        // observed maximum, including partial usage before a retry. The
+        // request count follows durable request starts, even without usage.
         let mut step_n: u32 = 0;
         let mut tokens_used: u64 = 0;
+        let mut requests = 0_i64;
+        let mut attempt_base = 0_u64;
         let mut progress_tally = super::TokenTally::default();
+        let usage_begin = child.journal.event_count();
+        let protocol = child.client.resolved_protocol(&child.model).ok();
+        // Keep only interrupted attempts. Completed requests have a durable
+        // provider_done receipt with the same protocol-specific observation.
+        let mut unfinished = Vec::new();
         let mut active_tool: Option<String> = None;
         let outcome = {
             let mut append_error = None;
-            let mut on_event = |event| {
-                let Parent {
-                    journal: progress_journal,
-                    emit: progress_emit,
-                } = &mut *sink.lock().unwrap();
-                match event {
-                    EngineEvent::SubagentMessage {
-                        group_id: group,
-                        from_handle,
-                        to_handle,
-                        from_name,
-                        to_name,
-                        text,
-                    } if group == group_id => {
-                        let row = json!({
-                            "group_id":group,"from_handle":from_handle,"to_handle":to_handle,
-                            "from_name":from_name,"to_name":to_name,"text":text,
-                        });
-                        match progress_journal.emit("subagent_message", row) {
-                            Ok(_) => progress_emit(EngineEvent::SubagentMessage {
-                                group_id: group,
-                                from_handle,
-                                to_handle,
-                                from_name,
-                                to_name,
-                                text,
-                            }),
-                            Err(err) => append_error = Some(err),
-                        }
+            let mut on_event = |event| match event {
+                EngineEvent::SubagentMessage {
+                    group_id: group,
+                    from_handle,
+                    to_handle,
+                    from_name,
+                    to_name,
+                    text,
+                } if group == group_id => {
+                    let row = json!({
+                        "group_id":group,"from_handle":from_handle,"to_handle":to_handle,
+                        "from_name":from_name,"to_name":to_name,"text":text,
+                    });
+                    match publish(
+                        "subagent_message",
+                        row,
+                        EngineEvent::SubagentMessage {
+                            group_id: group,
+                            from_handle,
+                            to_handle,
+                            from_name,
+                            to_name,
+                            text,
+                        },
+                    ) {
+                        Ok(()) => (),
+                        Err(err) => append_error = Some(err),
                     }
-                    EngineEvent::TurnStarted { turn_id, .. } => child_turn_id = Some(turn_id),
-                    EngineEvent::AssistantCommitted { text } => final_text = Some(text),
-                    EngineEvent::TurnEnded { reason, .. } => terminal_reason = Some(reason),
-                    EngineEvent::ToolCall { name, .. } => {
-                        step_n = step_n.saturating_add(1);
-                        active_tool = Some(name);
+                }
+                EngineEvent::TurnStarted { turn_id, .. } => child_turn_id = Some(turn_id),
+                EngineEvent::AssistantCommitted { text } => observed_text = Some(text),
+                EngineEvent::TurnEnded { reason, .. } => terminal_reason = Some(reason),
+                EngineEvent::ToolCall { name, .. } => {
+                    step_n = step_n.saturating_add(1);
+                    active_tool = Some(name);
+                    emit_child_progress(
+                        publish,
+                        &handle,
+                        &child_sid,
+                        step_n,
+                        tokens_used,
+                        active_tool.clone(),
+                    );
+                }
+                EngineEvent::ProviderContext {
+                    stage: ProviderContextStage::Request,
+                    request_id,
+                    ..
+                } => {
+                    requests = requests.saturating_add(1);
+                    attempt_base = tokens_used;
+                    progress_tally = super::TokenTally::default();
+                    unfinished.push((request_id, RequestContextUsage::default()));
+                }
+                EngineEvent::ProviderContext {
+                    stage: ProviderContextStage::Done,
+                    ..
+                } => {
+                    unfinished.pop();
+                }
+                EngineEvent::Provider(ProviderEvent::Usage(usage)) => {
+                    if let (Some(protocol), Some((_, sample))) = (protocol, unfinished.last_mut()) {
+                        sample.absorb(protocol, &usage);
+                    }
+                    let total = attempt_base.saturating_add(progress_tally.observe(&usage));
+                    if total > tokens_used {
+                        tokens_used = total;
                         emit_child_progress(
-                            progress_journal,
-                            progress_emit,
+                            publish,
                             &handle,
                             &child_sid,
                             step_n,
@@ -867,23 +1085,8 @@ impl Child {
                             active_tool.clone(),
                         );
                     }
-                    EngineEvent::Provider(ProviderEvent::Usage(usage)) => {
-                        let total = progress_tally.observe(&usage);
-                        if total > tokens_used {
-                            tokens_used = total;
-                            emit_child_progress(
-                                progress_journal,
-                                progress_emit,
-                                &handle,
-                                &child_sid,
-                                step_n,
-                                tokens_used,
-                                active_tool.clone(),
-                            );
-                        }
-                    }
-                    _ => {}
                 }
+                _ => {}
             };
             let mut child_future = Box::pin(async {
                 if let Some(expected) = prior {
@@ -897,12 +1100,9 @@ impl Child {
                         .await
                 }
             });
-            // A parent HARD cancel and the child's wall-clock cap both stop the
+            // A stopped parent and the child's wall-clock cap both stop the
             // CHILD token, so the child observes the stop at its own provider
-            // boundaries and writes its own terminal rows. A parent
-            // message-stop is deliberately not forwarded: it ends the parent
-            // after this batch, and the delegated work is part of the message
-            // being finished.
+            // boundaries and writes its own terminal rows.
             // A spawn without a wall-clock cap must never arm this branch.
             let deadline_wait = async {
                 match deadline {
@@ -969,12 +1169,35 @@ impl Child {
 
         // The child's own terminal wins a race against a late cancellation.
         let rows = child.journal.evidence_events();
-        let (status, error_kind, mut error) =
+        // AssistantCommitted includes every pre-tool update. Preserve it for
+        // interruption salvage, but take a completed report only from the
+        // current turn's final assistant row, even when that reply is empty.
+        let report = match (&outcome, terminal_reason.as_deref()) {
+            (Ok(()), Some("done")) => child_turn_id.as_deref().and_then(|turn| {
+                rows.iter()
+                    .rev()
+                    .take_while(|row| row.kind() != Some("turn_start"))
+                    .find(|row| row.kind() == Some("assistant"))
+                    .filter(|row| {
+                        row.get("turn_id").and_then(Value::as_str) == Some(turn)
+                            && row.get("tool_calls").is_none()
+                    })
+                    .and_then(|row| row.get("text")?.as_str())
+            }),
+            (Ok(()), _) => observed_text.as_deref(),
+            (Err(_), _) => None,
+        }
+        .filter(|text| !text.trim().is_empty())
+        .map(cap_child_report);
+        let (status, mut error) =
             match (&outcome, terminal_reason.as_deref()) {
-                (Ok(()), Some("done")) => ("completed", None, None),
+                (Ok(()), Some("done")) if report.is_some() => ("completed", None),
+                (Ok(()), Some("done")) => (
+                    "failed",
+                    Some("The subagent finished without a final report. Check the child journal before retrying.".into()),
+                ),
                 (Ok(()), Some("budget")) => (
                     "aborted",
-                    Some(ToolErrorKind::Constraint),
                     Some(child_budget_stop(
                         &rows,
                         child_turn_id.as_deref(),
@@ -983,7 +1206,6 @@ impl Child {
                 ),
                 (Ok(()), _) if deadline_fired => (
                     "aborted",
-                    Some(ToolErrorKind::Timeout),
                     Some(format!(
                 "{}; the child turn was stopped and its partial work is in the child journal",
                 super::subagents::watchdog::budget_deadline_error(timeout_s.unwrap_or_default())
@@ -991,19 +1213,16 @@ impl Child {
                 ),
                 (Ok(()), _) if parent_stopped => (
                     "aborted",
-                    Some(ToolErrorKind::Cancelled),
                     Some(SUBAGENT_CANCELLED_BY_PARENT.into()),
                 ),
                 (Ok(()), _) => (
                     "aborted",
-                    Some(ToolErrorKind::Cancelled),
                     Some(SUBAGENT_CHILD_INTERRUPTED.into()),
                 ),
                 // A failed child does not invalidate independent siblings.
                 (Err(error), _) => (
                     "failed",
-                    Some(ToolErrorKind::Constraint),
-                    Some(format!("subagent turn failed: {error}")),
+                    Some(child_failure(error)),
                 ),
             };
         // Keep the failure authoritative, but share the same bounded receipt
@@ -1014,17 +1233,14 @@ impl Child {
                 reason.push_str(&summary);
             }
         }
-        let report = final_text
-            .filter(|text| !text.trim().is_empty() && status != "failed")
-            .map(cap_child_report);
-        let report_ok = (status != "failed").then_some(status == "completed" && report.is_some());
+        let report_ok = outcome.is_ok().then_some(status == "completed");
         let mut finish = finish_row_with_status(
             SubagentFinishRow {
                 handle: handle.clone(),
                 result: report.clone(),
                 report_path: None,
                 error: error.clone(),
-                requests: None,
+                requests: Some(requests),
                 report_ok,
             },
             status,
@@ -1033,19 +1249,47 @@ impl Child {
         finish["name"] = json!(name);
         finish["group_id"] = json!(group_id);
         finish["child_session_id"] = json!(child_sid);
+        // A resumed reader appends to its original journal. Only charge this
+        // run, including any context reviews or nested work in that slice.
+        let slice = rows.get(usage_begin..).unwrap_or_default();
+        let mut totals = super::observed_journal_usage(slice);
+        for (request_id, sample) in unfinished {
+            // A refresh failure can leave a durable receipt without its
+            // corresponding live Done frame. The receipt always wins.
+            if slice.iter().any(|row| {
+                row.kind() == Some("provider_done")
+                    && row.get("request_id").and_then(Value::as_str) == Some(request_id.as_str())
+            }) {
+                continue;
+            }
+            totals.partial = true;
+            if let Some(usage) = sample.observation() {
+                let cached = sample
+                    .observation_normalized()
+                    .and_then(|u| u.cache_read_tokens);
+                totals.observe(&usage, cached);
+            }
+        }
+        finish["child_usage"] = json!(super::ChildUsage {
+            begin: usage_begin,
+            end: rows.len(),
+            totals,
+        });
         {
-            let Parent { journal, emit } = &mut *sink.lock().unwrap();
-            journal.emit("subagent_finish", finish)?;
-            emit(EngineEvent::SubagentFinish {
-                call_id: envelope.call_id.clone(),
-                handle: handle.clone(),
-                name: name.clone(),
-                group_id: group_id.clone(),
-                child_session_id: child_sid.clone(),
-                status: status.into(),
-                report_ok,
-                error: error.clone(),
-            });
+            publish(
+                "subagent_finish",
+                finish,
+                EngineEvent::SubagentFinish {
+                    call_id: envelope.call_id.clone(),
+                    handle: handle.clone(),
+                    name: name.clone(),
+                    group_id: group_id.clone(),
+                    child_session_id: child_sid.clone(),
+                    status: status.into(),
+                    report_ok,
+                    error: error.clone(),
+                },
+            )?;
         }
         let (tool_status, text) = match (error, report) {
             (None, report) => (ToolStatus::Succeeded, report.unwrap_or_default()),
@@ -1059,7 +1303,6 @@ impl Child {
             }
         };
         let mut result = ToolResult::new(&envelope, tool_status, true, text);
-        result.error_kind = error_kind;
         result.meta = json!({
             "subagent_handle":handle, "name":name, "group_id":group_id, "child_session_id":child_sid,
         });
@@ -1072,8 +1315,7 @@ impl Child {
 /// blocks on the child's own progress: a failed append is surfaced by the
 /// child runner's normal error path, not swallowed here.
 fn emit_child_progress(
-    journal: &mut SessionJournal,
-    emit: &mut (dyn FnMut(EngineEvent) + Send + '_),
+    publish: &mut Publish<'_>,
     handle: &str,
     child_sid: &str,
     step_n: u32,
@@ -1081,7 +1323,7 @@ fn emit_child_progress(
     active_tool: Option<String>,
 ) {
     let status = "running";
-    let _ = journal.emit(
+    let _ = publish(
         "subagent_progress",
         json!({
             "handle": handle,
@@ -1091,15 +1333,15 @@ fn emit_child_progress(
             "status": status,
             "active_tool": active_tool,
         }),
+        EngineEvent::SubagentProgress {
+            handle: handle.to_owned(),
+            child_session_id: child_sid.to_owned(),
+            step_n,
+            tokens_used,
+            status: status.into(),
+            active_tool,
+        },
     );
-    emit(EngineEvent::SubagentProgress {
-        handle: handle.to_owned(),
-        child_session_id: child_sid.to_owned(),
-        step_n,
-        tokens_used,
-        status: status.into(),
-        active_tool,
-    });
 }
 
 /// Live children and the number of handles ever spawned, computed from the raw
@@ -1205,8 +1447,12 @@ fn child_prompt(
              or state modifications, report findings instead.\n</subagent-contract>\n\n",
         );
     }
-    prompt.push_str(task);
-    prompt.push_str("\n\n");
+    // The resolver backfills either missing alias. Preserve a distinct
+    // legacy brief without repeating the same assignment verbatim.
+    if task != objective {
+        prompt.push_str(task);
+        prompt.push_str("\n\n");
+    }
     prompt.push_str(REPORT_TEMPLATE);
     prompt
 }
@@ -1250,6 +1496,45 @@ fn child_budget_stop(
         "subagent turn hit its {limit} before completing its report. \
          Its partial work is in the child journal."
     )
+}
+
+/// Give the parent the cause, never a service response body. The child's
+/// own terminal retains its typed diagnostic for inspection.
+fn child_failure(error: &EngineError) -> String {
+    use crate::engine_error::ErrorClassification;
+    let (code, status) = match error {
+        EngineError::ProviderSetup {
+            provider_code,
+            http_status,
+            ..
+        }
+        | EngineError::ProviderStream {
+            provider_code,
+            http_status,
+            ..
+        } => (provider_code.as_deref(), *http_status),
+        EngineError::ProviderMessage { .. } => (None, None),
+        _ => return format!("subagent turn failed: {error}"),
+    };
+    let cause = match code {
+        Some("invalid_api_key") => "The service refused the credentials.",
+        Some("model_not_found") => "The requested model is unavailable.",
+        Some("context_length_exceeded") => "The conversation exceeds the model's context limit.",
+        Some(code) if kepik_types::is_provider_usage_limit(code) => {
+            "The account has reached its limit."
+        }
+        _ if status == Some(402) => "The service requires payment.",
+        _ => match error.classification() {
+            ErrorClassification::Transport => "The connection was lost.",
+            ErrorClassification::Stall => "The service stopped responding.",
+            ErrorClassification::RateLimit => "The service is limiting requests.",
+            _ => "The service returned an error.",
+        },
+    };
+    match status {
+        Some(status) => format!("The subagent could not finish. {cause} (Status {status})"),
+        None => format!("The subagent could not finish. {cause}"),
+    }
 }
 
 /// The parent can locate receipts via the spawn's child_session_id and row
@@ -1309,14 +1594,18 @@ fn partial_evidence(rows: &[crate::journal::JournalEvent], turn: &str) -> Option
     Some(summary)
 }
 
-fn cap_child_report(text: String) -> String {
-    if text.chars().count() <= CHILD_REPORT_INLINE_CAP {
-        return text;
+fn cap_child_report(text: &str) -> String {
+    let len = text.chars().count();
+    if len <= CHILD_REPORT_INLINE_CAP {
+        return text.to_owned();
     }
-    let mut capped: String = text.chars().take(CHILD_REPORT_INLINE_CAP).collect();
-    capped.push_str(
-        "\n\n[child report truncated for the parent context; the child journal holds the full reply]",
-    );
+    // Keep the answer at the front and conclusions or open questions at the end.
+    const GAP: &str = "\n\n[Middle of child report omitted. Full reply in the child journal.]\n\n";
+    let budget = CHILD_REPORT_INLINE_CAP - GAP.len();
+    let tail = budget / 4;
+    let mut capped: String = text.chars().take(budget - tail).collect();
+    capped.push_str(GAP);
+    capped.extend(text.chars().skip(len - tail));
     capped
 }
 
@@ -1330,6 +1619,85 @@ mod tests {
     use crate::Engine;
     use std::sync::Arc;
     use tempfile::tempdir;
+
+    #[test]
+    fn child_failure_never_copies_the_service_body_into_a_parent_request() {
+        let detail = r#"{"message":"private echo"}"#;
+        let error = EngineError::ProviderStream {
+            provider_code: Some("invalid_api_key".into()),
+            http_status: Some(401),
+            classification: crate::engine_error::ErrorClassification::Content,
+            message: detail.into(),
+        };
+        let report = child_failure(&error);
+        assert!(report.contains("refused the credentials"));
+        assert!(!report.contains("private echo"));
+        assert!(!child_failure(&EngineError::ProviderMessage {
+            message: detail.into()
+        })
+        .contains("private echo"));
+    }
+
+    #[tokio::test]
+    async fn reader_resume_requires_a_linked_skip_and_rejects_later_effects() {
+        let home = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let journal = Arc::new(Mutex::new(Journal::new(home.path(), "parent").unwrap()));
+        let host = RuntimeToolHost::for_project(
+            journal.clone(),
+            FsTool::new(workspace.path()).unwrap(),
+            "parent",
+        );
+        let call = ToolCall {
+            id: "skipped".into(),
+            name: "write".into(),
+            arguments: json!({"path":"later.txt","content":"new work"}),
+            provider_index: 0,
+            args_repaired: false,
+            error: None,
+            provider_id: None,
+        };
+        host.record_not_executed(&call, "cancelled").unwrap();
+        let rows = journal.lock().unwrap().events().to_vec();
+        assert_eq!(rows.len(), 2);
+        assert!(reader_group_is_current(&rows, "turn"));
+        assert!(!reader_group_is_current(&rows[..1], "turn"));
+        for (key, value) in [
+            ("call_id", json!("another")),
+            ("action_id", json!("ev:999")),
+            ("effect_id", json!("wrong")),
+            ("executed", json!(true)),
+        ] {
+            let mut mismatched = rows.clone();
+            mismatched[1].fields.insert(key.into(), value);
+            assert!(!reader_group_is_current(&mismatched, "turn"), "{key}");
+        }
+        let result = host
+            .execute(&ToolCall {
+                id: "later".into(),
+                ..call
+            })
+            .await;
+        assert_eq!(result.status, ToolStatus::Succeeded);
+        let journal = journal.lock().unwrap();
+        assert!(journal
+            .events()
+            .iter()
+            .any(|row| row.kind() == Some("effect_started")));
+        assert!(!reader_group_is_current(journal.events(), "turn"));
+    }
+
+    #[test]
+    fn child_report_keeps_the_answer_and_conclusion_within_the_character_cap() {
+        let exact = "🦔".repeat(CHILD_REPORT_INLINE_CAP);
+        assert_eq!(cap_child_report(&exact), exact);
+        let long = format!("## Answer\nRésumé\n{exact}\n## Open questions\nVerify Ω");
+        let capped = cap_child_report(&long);
+        assert_eq!(capped.chars().count(), CHILD_REPORT_INLINE_CAP);
+        assert!(capped.starts_with("## Answer\nRésumé"));
+        assert!(capped.contains("[Middle of child report omitted."));
+        assert!(capped.ends_with("## Open questions\nVerify Ω"));
+    }
 
     #[test]
     fn child_budget_names_only_the_recorded_limit_for_this_turn() {
@@ -1450,7 +1818,9 @@ mod tests {
         };
         let mut events = Vec::new();
         let pending = engine
-            .prepare_spawn(&call, "turn-1", "group-1", None, &mut |ev| events.push(ev))
+            .prepare_spawn(&call, "turn-1", "group-1", None, true, &mut |ev| {
+                events.push(ev)
+            })
             .unwrap();
         let Pending::Run(child) = pending else {
             panic!("expected Pending::Run");

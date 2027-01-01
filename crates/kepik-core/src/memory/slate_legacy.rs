@@ -636,6 +636,14 @@ pub(super) fn runtime_lines(runtime: &SlateRuntimeView, native: bool) -> Vec<Str
             let remaining = tb.requests_max.saturating_sub(tb.requests);
             ratios.push(remaining as f64 / tb.requests_max as f64);
         }
+        // An idle streak can call for a change of approach without implying
+        // the user configured a step limit. Keep the legacy gauge byte-exact.
+        let remaining = [(tb.steps, tb.step), (tb.requests_max, tb.requests)]
+            .into_iter()
+            .filter(|(limit, _)| *limit > 0)
+            .map(|(limit, used)| limit.saturating_sub(used))
+            .min();
+        let low_budget = ratios.iter().any(|ratio| *ratio <= 0.25);
         let no_eff_max = tb.no_effect_max.unwrap_or(40);
         if no_eff_max != 0 && tb.no_effect as f64 >= no_eff_max as f64 * 0.7 {
             ratios.push(0.15);
@@ -646,7 +654,16 @@ pub(super) fn runtime_lines(runtime: &SlateRuntimeView, native: bool) -> Vec<Str
             ""
         } else {
             let min_ratio = ratios.iter().copied().fold(f64::INFINITY, f64::min);
-            if min_ratio <= 0.15 {
+            // A turn can reach this point after reading a lot and producing
+            // nothing. Suggesting checks and a report would then end it with
+            // the requested file still missing.
+            if native && !low_budget && min_ratio <= 0.25 {
+                " | pressure: repeated work without new evidence. Change approach or report the specific blocker"
+            } else if native && min_ratio <= 0.15 {
+                " | pressure: critical — the budget is nearly spent. If the requested file or answer does not exist yet, produce it now from what you have and mark what is missing. Check it only with what remains"
+            } else if native && min_ratio <= 0.25 {
+                " | pressure: high — most of the budget is spent. Produce what the user asked for before any further checks"
+            } else if min_ratio <= 0.15 {
                 " | pressure: critical — the budget is nearly spent; verification and a closing report fit what is left"
             } else if min_ratio <= 0.25 {
                 " | pressure: high — most of the budget is spent; the remaining room fits verification and wrap-up best"
@@ -655,8 +672,15 @@ pub(super) fn runtime_lines(runtime: &SlateRuntimeView, native: bool) -> Vec<Str
             }
         };
         if native {
+            // Include the current request. Never force a text-only response:
+            // a last authorized action can be more useful than a promise.
+            let pacing = match remaining {
+                Some(1) => " Last opportunity. Give the answer now or use the remaining action if essential. Do not promise another step or claim unchecked results.",
+                Some(2..=4) => " Each tool batch and the final reply need separate steps. Prioritize the requested result now, its essential check, then the reply.",
+                _ => "",
+            };
             lines.push(format!(
-                "Current turn budget: {}{pressure_alert}. Earlier budget reports do not apply to this turn.",
+                "Current turn budget: {}{pressure_alert}. Earlier budget reports do not apply to this turn.{pacing}",
                 parts.join(", ")
             ));
         } else {
@@ -2652,6 +2676,54 @@ mod tests {
         );
         assert!(!zero[0].contains("steps without a verified effect"));
         assert!(!zero[0].contains("pressure:"));
+    }
+
+    #[test]
+    fn native_idle_and_final_action_have_distinct_guidance() {
+        let line = |steps, requests_max| {
+            let view = SlateRuntimeView {
+                turn_budget: Some(TurnBudgetView {
+                    step: 30,
+                    steps,
+                    requests: 35,
+                    requests_max,
+                    no_effect: 30,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            runtime_lines(&view, true).remove(0)
+        };
+        let idle = line(0, 0);
+        assert!(idle.contains("pressure: repeated work") && !idle.contains("nearly spent"));
+        assert!(!line(35, 0).contains("separate steps"));
+        assert!(line(34, 0).contains("separate steps"));
+        assert!(line(200, 38).contains("separate steps"));
+        assert!(line(31, 100).contains("remaining action if essential"));
+        assert!(line(0, 36).contains("Last opportunity"));
+    }
+
+    #[test]
+    fn native_pressure_asks_for_the_missing_result_before_more_checks() {
+        let line = |step| {
+            let view = SlateRuntimeView {
+                turn_budget: Some(TurnBudgetView {
+                    step,
+                    steps: 20,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            runtime_lines(&view, true).remove(0)
+        };
+        assert!(!line(14).contains("pressure:"));
+        let high = line(15);
+        assert!(high.contains("pressure: high") && high.contains("before any further checks"));
+        let critical = line(17);
+        assert!(critical.contains("pressure: critical") && critical.contains("produce it now"));
+        for text in [high, critical] {
+            assert!(!text.contains("closing report") && !text.contains("wrap-up"));
+        }
     }
 
     // Report test 8. The pressure gauge takes the MIN ratio across axes: steps

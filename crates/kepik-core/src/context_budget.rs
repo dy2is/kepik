@@ -1,6 +1,7 @@
 //! Pure context-size and derived-budget contracts. All calibration and clock
 //! inputs are explicit; this module reads no environment, health file, journal,
 //! or daemon state.
+use crate::provider::MediaKind;
 use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -10,35 +11,142 @@ pub struct ContextEstimate {
     pub tokens: u64,
 }
 
+/// Planning allowance for one attachment of each kind, not measured usage:
+/// the journal has no duration or page count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MediaTokens([u64; 4]);
+
+impl Default for MediaTokens {
+    fn default() -> Self {
+        Self::from(8_192)
+    }
+}
+
+/// Choose the image cost, with the usual allowance for the other kinds.
+impl From<u64> for MediaTokens {
+    fn from(image: u64) -> Self {
+        let mut costs = [0; 4];
+        costs[MediaKind::Image as usize] = image;
+        costs[MediaKind::Audio as usize] = 4_096;
+        costs[MediaKind::Video as usize] = 16_384;
+        costs[MediaKind::File as usize] = 8_192;
+        Self(costs)
+    }
+}
+
+impl MediaTokens {
+    /// A kind replaced by a short text marker before sending costs nothing more.
+    pub(crate) fn only(mut self, sent: impl Fn(MediaKind) -> bool) -> Self {
+        for kind in MediaKind::ALL {
+            if !sent(kind) {
+                self.0[kind as usize] = 0;
+            }
+        }
+        self
+    }
+}
+
 pub fn estimate_context(
     messages: &Value,
     system: &str,
     tools: &Value,
-    image_tokens: u64,
+    media: impl Into<MediaTokens>,
     bytes_per_token: Option<f64>,
 ) -> std::io::Result<ContextEstimate> {
-    let mut images = 0_u64;
     let message_values = messages.as_array().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "messages must be an array",
         )
     })?;
-    let mut bytes = system.len() as u64;
+    let mut volume = ContextVolume::new(system, tools)?;
     for message in message_values {
-        bytes = bytes
-            .saturating_add(8)
-            .saturating_add(count_value(message, &mut images)?);
+        volume.add_message(message)?;
     }
-    // Python serializes tools once with ensure_ascii=False and default compact
-    // separators (including spaces after commas/colons).
-    bytes = bytes.saturating_add(python_json_len(tools)?);
-    let base = estimate_tokens(bytes, bytes_per_token)?;
-    Ok(ContextEstimate {
-        bytes,
-        images,
-        tokens: base.saturating_add(images.saturating_mul(image_tokens)),
-    })
+    volume.estimate(media, bytes_per_token)
+}
+
+/// This label travels with the resized message, never with the original journal row.
+pub(crate) fn omission_note(omitted: usize, total: usize, images_only: bool) -> String {
+    let noun = if images_only { "images" } else { "attachments" };
+    format!("\n[Kepik: the first {omitted} of {total} {noun} were omitted to fit the input allowance. Do not infer their contents.]")
+}
+
+/// Give positions only when the submitted images and the exact retained
+/// suffix are known. Compare in place to avoid copying large image bodies.
+pub(crate) fn input_image_omission<T>(
+    media: Option<&Value>,
+    attachments: Option<&Value>,
+    retained: &[T],
+    same: impl Fn(&Value, &T) -> bool,
+) -> Option<kepik_types::InputImageOmission> {
+    let images = media?.as_array()?;
+    let omitted = images.len().checked_sub(retained.len())?;
+    let counts = kepik_types::InputImageOmission::new(omitted as u64, images.len() as u64)?;
+    if !images.iter().all(|image| {
+        matches!(
+            image["media_type"].as_str(),
+            Some("image/png" | "image/jpeg" | "image/webp" | "image/gif")
+        ) && image["data"].as_str().is_some_and(|s| !s.is_empty())
+    }) {
+        return None;
+    }
+    if let Some(items) = attachments {
+        let items = items.as_array()?;
+        if items.len() != images.len()
+            || !items.iter().zip(images).all(|(item, image)| {
+                item["is_image"] == true && item["media_type"] == image["media_type"]
+            })
+        {
+            return None;
+        }
+    }
+    images[omitted..]
+        .iter()
+        .zip(retained)
+        .all(|(original, sent)| same(original, sent))
+        .then_some(counts)
+}
+
+/// Unrounded estimator inputs. Assemble whole candidate histories by
+/// extending a suffix instead of serializing the same large messages for
+/// every possible cut. Round only once, on exactly the messages sent.
+#[derive(Clone, Copy)]
+pub(crate) struct ContextVolume {
+    bytes: u64,
+    media: [u64; 4],
+}
+
+impl ContextVolume {
+    pub(crate) fn new(system: &str, tools: &Value) -> std::io::Result<Self> {
+        // Tools are serialized once with spaces after commas and colons.
+        Ok(Self {
+            bytes: (system.len() as u64).saturating_add(python_json_len(tools)?),
+            media: [0; 4],
+        })
+    }
+
+    pub(crate) fn add_message(&mut self, message: &Value) -> std::io::Result<()> {
+        let bytes = count_value(message, self, Field::Message)?;
+        self.bytes = self.bytes.saturating_add(8).saturating_add(bytes);
+        Ok(())
+    }
+
+    pub(crate) fn estimate(
+        self,
+        media: impl Into<MediaTokens>,
+        bytes_per_token: Option<f64>,
+    ) -> std::io::Result<ContextEstimate> {
+        let base = estimate_tokens(self.bytes, bytes_per_token)?;
+        let MediaTokens(costs) = media.into();
+        Ok(ContextEstimate {
+            bytes: self.bytes,
+            images: self.media[MediaKind::Image as usize],
+            tokens: self.media.iter().zip(costs).fold(base, |sum, (n, cost)| {
+                sum.saturating_add(n.saturating_mul(cost))
+            }),
+        })
+    }
 }
 
 fn python_json_len(value: &Value) -> std::io::Result<u64> {
@@ -80,23 +188,48 @@ fn python_json_len(value: &Value) -> std::io::Result<u64> {
     })
 }
 
-fn count_value(value: &Value, images: &mut u64) -> std::io::Result<u64> {
+// Native attachments carry MIME + data, without the legacy type tag.
+// Restrict that interpretation to a user message's media field. An ordinary
+// tool argument or result containing the same keys still costs text bytes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Field {
+    Message,
+    UserMedia,
+    Other,
+}
+
+fn count_value(value: &Value, volume: &mut ContextVolume, field: Field) -> std::io::Result<u64> {
     Ok(match value {
         Value::String(text) => text.len() as u64,
-        Value::Object(map)
-            if matches!(
-                map.get("type").and_then(Value::as_str),
-                Some("image" | "image_url")
-            ) =>
-        {
-            *images = images.saturating_add(1);
-            40
+        Value::Object(map) => {
+            let kind = if matches!(value["type"].as_str(), Some("image" | "image_url")) {
+                Some(MediaKind::Image)
+            } else if field == Field::UserMedia && value["data"].is_string() {
+                map.get("media_type")
+                    .or_else(|| map.get("mime"))
+                    .and_then(Value::as_str)
+                    .and_then(MediaKind::of)
+            } else {
+                None
+            };
+            if let Some(kind) = kind {
+                // Charge 40 bytes of framing plus the allowance of its kind,
+                // independent of base64 and compression.
+                volume.media[kind as usize] = volume.media[kind as usize].saturating_add(1);
+                return Ok(40);
+            }
+            let user = field == Field::Message && value["role"] == "user";
+            map.iter().try_fold(8_u64, |sum, (key, value)| {
+                let child = if user && key == "media" {
+                    Field::UserMedia
+                } else {
+                    Field::Other
+                };
+                Ok::<_, std::io::Error>(sum.saturating_add(count_value(value, volume, child)?))
+            })?
         }
-        Value::Object(map) => map.values().try_fold(8_u64, |sum, value| {
-            Ok::<_, std::io::Error>(sum.saturating_add(count_value(value, images)?))
-        })?,
         Value::Array(values) => values.iter().try_fold(2_u64, |sum, value| {
-            Ok::<_, std::io::Error>(sum.saturating_add(count_value(value, images)?))
+            Ok::<_, std::io::Error>(sum.saturating_add(count_value(value, volume, field)?))
         })?,
         Value::Null => 4,
         Value::Bool(_) => 5,
@@ -513,6 +646,100 @@ pub fn known_model_context_window(model: &str) -> Option<u64> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn image_positions_require_an_exact_suffix_of_an_image_only_submission() {
+        use kepik_types::InputImageOmission;
+        let batch = ["AQID", "QkJC", "QUJD", "QUFB"]
+            .map(|data| json!({"media_type":"image/png","data":data}));
+        let images = json!(batch);
+        let sent = images.as_array().unwrap();
+        let attachments = json!(vec![json!({"is_image":true,"media_type":"image/png"}); 4]);
+        let check = |original: &Value, items: Option<&Value>, retained: &[Value]| {
+            input_image_omission(Some(original), items, retained, Value::eq)
+        };
+        assert_eq!(
+            check(&images, Some(&attachments), &sent[2..]),
+            InputImageOmission::new(2, 4)
+        );
+        assert_eq!(check(&images, None, &[]), InputImageOmission::new(4, 4));
+        assert_eq!(check(&images, None, sent), None);
+        assert_eq!(check(&images, None, &sent[..2]), None);
+        assert_eq!(
+            check(&images, None, &[sent[3].clone(), sent[2].clone()]),
+            None
+        );
+        let mut mixed = attachments.clone();
+        mixed[0] = json!({"is_image":false,"media_type":"text/plain"});
+        assert_eq!(check(&images, Some(&mixed), &sent[2..]), None);
+        mixed.as_array_mut().unwrap().remove(0);
+        assert_eq!(check(&images, Some(&mixed), &sent[2..]), None);
+        for unknown in [
+            json!({"data":"AQID"}),
+            json!({"media_type":"image/png"}),
+            json!({"media_type":"text/plain","data":"AQID"}),
+        ] {
+            let mut original = images.clone();
+            original[0] = unknown;
+            assert_eq!(check(&original, None, &sent[2..]), None);
+        }
+    }
+
+    #[test]
+    fn media_reserves_are_additive_and_only_apply_to_user_parts() {
+        let large = "AQID".repeat(5 * 1024 * 1024 / 4);
+        let measure = |role: &str, media: Value| {
+            estimate_context(
+                &json!([{"role":role,"media":media}]),
+                "",
+                &json!([]),
+                0,
+                None,
+            )
+            .unwrap()
+        };
+        let mut mixed = Vec::new();
+        for (mime, reserve) in [
+            ("audio/mpeg", 4096),
+            ("video/mp4", 16384),
+            ("application/pdf", 8192),
+        ] {
+            let part = json!({"media_type":mime,"data":large});
+            let short = json!({"media_type":mime,"data":"AQID"});
+            let cost = measure("user", json!([part]));
+            assert_eq!(cost, measure("user", json!([short])));
+            assert_eq!(cost.images, 0);
+            assert_eq!(cost.tokens, cost.bytes.div_ceil(3) + reserve);
+            assert!(measure("tool", json!([part])).bytes >= large.len() as u64);
+            mixed.push(short);
+        }
+        let cost = measure("user", json!(mixed));
+        assert_eq!(cost.tokens, cost.bytes.div_ceil(3) + 4096 + 16384 + 8192);
+    }
+
+    #[test]
+    fn native_user_images_cost_image_tokens_only_in_message_media() {
+        let photo = json!({"media_type":"image/png","data":"AAAA".repeat(20_000)});
+        let second = json!({"media_type":"image/jpeg","data":"AA=="});
+        let estimate = |value| estimate_context(&value, "", &json!([]), 8192, Some(3.0)).unwrap();
+        let native = estimate(json!([{"role":"user","text":"Compare.","media":[photo,second]}]));
+        let tagged = estimate(json!([{"role":"user","text":"Compare.","media":[
+            {"type":"image","data":"raw"},{"type":"image","data":"b"}]}]));
+        assert_eq!(native, tagged);
+        assert_eq!(native.images, 2);
+        let single = estimate(json!([{"role":"user","media":{"mime":"image/png","data":"AAAA"}}]));
+        assert_eq!(single.images, 1);
+        for payload in [
+            json!({"role":"tool","text":"data","media":[photo]}),
+            json!({"role":"assistant","tool_calls":[{"arguments":{"media":[photo]}}]}),
+            json!({"role":"user","media":[{"media_type":"text/plain","data":"x".repeat(80_000)}]}),
+        ] {
+            let plain = estimate(json!([payload]));
+            assert_eq!(plain.images, 0);
+            assert!(plain.bytes >= 80_000);
+        }
+    }
+
     #[test]
     fn recursive_estimate_counts_images_unicode_and_python_rounding() {
         let messages = json!([{"role":"user","text":"café","media":{"type":"image","data":"ignored"}},{"role":"tool","text":null,"ok":true,"n":3}]);

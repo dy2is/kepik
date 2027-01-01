@@ -100,7 +100,8 @@ fn w178_usage_metadata() -> Value {
 fn w178_usage_event() -> ProviderEvent {
     ProviderEvent::Usage(Usage {
         prompt_tokens: Some(17),
-        completion_tokens: Some(4),
+        // Thinking is billed as output, on top of the visible answer.
+        completion_tokens: Some(7),
         total_tokens: Some(24),
         raw: w178_usage_metadata(),
     })
@@ -151,8 +152,7 @@ async fn w178_stream(layout: WireLayout, body: &str) -> Vec<Result<ProviderEvent
                 &listener,
                 &request_line,
                 Some(json!({
-                    "contents": [{"role": "user", "parts": [{"text": W178_PROMPT}]}],
-                    "generationConfig": {"maxOutputTokens": 8192}
+                    "contents": [{"role": "user", "parts": [{"text": W178_PROMPT}]}]
                 })),
                 "text/event-stream",
                 body,
@@ -283,9 +283,57 @@ async fn w178_gemini_length_or_eof_does_not_commit_pending_call() {
 }
 
 #[tokio::test]
-async fn w178_gemini_unbound_signature_and_schemas_are_still_refused() {
+async fn gemini_failed_generation_never_reports_partial_text_as_success() {
+    for layout in [WireLayout::Legacy, WireLayout::Projected] {
+        for reason in [
+            "MALFORMED_FUNCTION_CALL",
+            "UNEXPECTED_TOOL_CALL",
+            "MISSING_THOUGHT_SIGNATURE",
+            "TOO_MANY_TOOL_CALLS",
+            "MALFORMED_RESPONSE",
+            "UNKNOWN_W178_PRIVATE",
+            "CONTINUATION",
+        ] {
+            let frame = json!({
+                "candidates": [{
+                    "content": {"parts":[
+                        {"text":"partial"},
+                        {"functionCall":{"name":"read","args":{}},"thoughtSignature":"W178_PRIVATE"}
+                    ]},
+                    "finishReason":reason, "finishMessage":"W178_PRIVATE"
+                }],
+                "usageMetadata":w178_usage_metadata()
+            });
+            let stop = json!({"candidates":[{"finishReason":"STOP"}]});
+            let raw = format!("data: {frame}\n\ndata: {stop}\n\n");
+            let events = w178_stream(layout, &raw).await;
+            assert!(matches!(&events[..2], [
+                Ok(ProviderEvent::Text(text)), Ok(usage)
+            ] if text == "partial" && usage == &w178_usage_event()));
+            if reason == "CONTINUATION" {
+                assert!(matches!(
+                    &events[2..],
+                    [
+                        Ok(ProviderEvent::FinishMetadata(_)),
+                        Ok(ProviderEvent::Finish(FinishReason::Length)),
+                        Ok(ProviderEvent::Done)
+                    ]
+                ));
+            } else {
+                assert!(
+                    matches!(&events[2..], [Err(ProviderError::Protocol(_))]),
+                    "{reason}"
+                );
+                assert!(events[2].as_ref().unwrap_err().retry_class().is_none());
+            }
+            assert!(!format!("{events:?}").contains("W178_PRIVATE"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn w178_gemini_unbound_signature_is_still_refused() {
     const SIGNATURE: &str = "W178_STAGED_SIGNATURE";
-    const SCHEMA: &str = "w178_unqualified_schema";
 
     // A bound but unserved listener detects any connection attempt.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -301,55 +349,41 @@ async fn w178_gemini_unbound_signature_and_schemas_are_still_refused() {
             reasoning_signature: Some(SIGNATURE.into()),
             ..message("assistant", "Fixture prior answer.")
         };
-        let schemas = RequestOptions {
+        // The same turn with a tool: the signature alone is refused.
+        let options = RequestOptions {
             tools: vec![ToolSchema {
-                name: SCHEMA.into(),
+                name: "fixture_tool".into(),
                 description: "Synthetic schema control.".into(),
                 input_schema: json!({"type": "object"}),
             }],
             ..RequestOptions::default()
         };
-        for (messages, options, sentinel, refusal) in [
-            (
-                vec![
-                    message("user", "Fixture prior prompt."),
-                    signed,
-                    message("user", W178_PROMPT),
-                ],
-                RequestOptions::default(),
-                SIGNATURE,
-                "issuer-bound artifact",
-            ),
-            (
-                vec![message("user", W178_PROMPT)],
-                schemas,
-                SCHEMA,
-                "native tool schemas are unsupported",
-            ),
-        ] {
-            let result = timeout(
-                Duration::from_secs(2),
-                w178_request(&client, layout, messages, &options),
-            )
-            .await;
-            assert!(
-                matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
-                "{layout:?}: attempted transport for {refusal}"
-            );
-            let error = result
-                .expect("preflight must finish without opening a connection")
-                .err()
-                .expect("unqualified inputs must be refused");
-            assert!(
-                matches!(&error, ProviderError::Configuration(reason) if reason.contains(refusal)),
-                "{layout:?}: unexpected preflight result: {error:?}"
-            );
-            assert_eq!(error.retry_class(), None);
-            assert!(!format!("{error} {error:?}").contains(sentinel));
-        }
+        let messages = vec![
+            message("user", "Fixture prior prompt."),
+            signed,
+            message("user", W178_PROMPT),
+        ];
+        let result = timeout(
+            Duration::from_secs(2),
+            w178_request(&client, layout, messages, &options),
+        )
+        .await;
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+            "{layout:?}: attempted transport with a staged signature"
+        );
+        let error = result
+            .expect("preflight must finish without opening a connection")
+            .err()
+            .expect("unqualified inputs must be refused");
+        assert!(
+            matches!(&error, ProviderError::Configuration(reason) if reason.contains("issuer-bound artifact")),
+            "{layout:?}: unexpected preflight result: {error:?}"
+        );
+        assert_eq!(error.retry_class(), None);
+        assert!(!format!("{error} {error:?}").contains(SIGNATURE));
     }
 }
-
 async fn streamed_turn(
     client: &ProviderClient,
     model: &str,
@@ -420,8 +454,7 @@ async fn serve_fixture(listener: &TcpListener) {
         listener,
         &request_line,
         Some(json!({
-            "contents": [{"role": "user", "parts": [{"text": FIRST_PROMPT}]}],
-            "generationConfig": {"maxOutputTokens": 8192}
+            "contents": [{"role": "user", "parts": [{"text": FIRST_PROMPT}]}]
         })),
         "text/event-stream",
         &sse("The red planet ", "is Mars."),
@@ -435,8 +468,7 @@ async fn serve_fixture(listener: &TcpListener) {
                 {"role": "user", "parts": [{"text": FIRST_PROMPT}]},
                 {"role": "model", "parts": [{"text": FIRST_REPLY}]},
                 {"role": "user", "parts": [{"text": SECOND_PROMPT}]}
-            ],
-            "generationConfig": {"maxOutputTokens": 8192}
+            ]
         })),
         "text/event-stream",
         &sse("It is the ", "fourth planet."),

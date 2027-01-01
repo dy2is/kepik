@@ -214,6 +214,7 @@ async fn rejected_summary_is_retried_once_without_losing_effort() {
                 ..Default::default()
             },
             None,
+            None,
         )
         .await;
     let err = result.err().expect("second rejection").to_string();
@@ -372,6 +373,7 @@ async fn null_code_and_invalid_value_hint_rejections_retry_once_and_preserve_dia
                 reasoning: Some(ReasoningConfig::Effort(ReasoningEffort::High)),
                 ..Default::default()
             },
+            None,
             None,
         )
         .await;

@@ -1012,6 +1012,20 @@ mod tests {
     }
 
     #[test]
+    fn builtins_respect_the_requested_method_and_relevance_of_source_details() {
+        let catalog = SkillCatalog::builtins();
+        let math = catalog.load("math-science").unwrap().instructions;
+        assert!(math.contains("the user allows commands"));
+        assert!(math.contains("a solution by hand"));
+        assert!(math.contains("Check derivations independently"));
+        assert!(!math.contains("Whenever `exec` is available"));
+        let research = catalog.load("research-synthesis").unwrap().instructions;
+        assert!(research.contains("when they affect the answer"));
+        assert!(research.contains("only when tracing specific source changes"));
+        assert!(!research.contains("for every technical or factual claim"));
+    }
+
+    #[test]
     fn builtins_load_all_nine_embedded_playbooks() {
         assert_eq!(SkillSource::Builtin.as_str(), "builtin");
         assert_eq!(

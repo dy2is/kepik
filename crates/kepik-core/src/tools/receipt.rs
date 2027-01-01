@@ -435,13 +435,11 @@ impl ReceiptLedger {
     }
 
     pub fn recover_call(&self, call: &ToolCallEnvelope) -> io::Result<DurableCallState> {
-        let events = {
-            let mut journal = self.journal.lock().expect("journal lock poisoned");
-            journal.refresh_for_receipt()?;
-            journal.read_all()?
-        };
         let fingerprint = call.fingerprint();
         let expected_effect_id = effect_id(call);
+        let mut journal = self.journal.lock().expect("journal lock poisoned");
+        journal.refresh_for_receipt()?;
+        let events = journal.events();
         if is_workspace_mutation(&call.tool) {
             let call_rows = |event: &&JournalEvent| {
                 event.get("call_id").and_then(Value::as_str) == Some(call.call_id.as_str())
@@ -471,6 +469,19 @@ impl ReceiptLedger {
                         }))
                 })
                 .collect();
+            // Only the candidate receipt needs to outlive the borrowed prefix.
+            // The recovery log takes the same mutex to resolve its directory.
+            let unseen = rows.is_empty();
+            let completed = linked_mutation_result(
+                &rows,
+                &call.call_id,
+                &call.tool,
+                Some((&fingerprint, &expected_effect_id, attempt(call))),
+                None,
+                true,
+            )
+            .map(|event| journal_result(event, call));
+            drop(journal);
             let spool_evidence = self.recovery_records()?.iter().any(|record| {
                 record.get("call_id").and_then(Value::as_str) == Some(call.call_id.as_str())
                     || record.get("effect_id").and_then(Value::as_str)
@@ -479,18 +490,11 @@ impl ReceiptLedger {
             // The emergency spool is evidence against retrying, not a
             // sequenced terminal receipt or proof of a mutation's outcome.
             if !spool_evidence {
-                if rows.is_empty() {
+                if unseen {
                     return Ok(DurableCallState::NotSeen);
                 }
-                if let Some(result) = linked_mutation_result(
-                    &rows,
-                    &call.call_id,
-                    &call.tool,
-                    Some((&fingerprint, &expected_effect_id, attempt(call))),
-                    None,
-                    true,
-                ) {
-                    return Ok(DurableCallState::Completed(journal_result(result, call)));
+                if let Some(result) = completed {
+                    return Ok(DurableCallState::Completed(result));
                 }
             }
             return Ok(DurableCallState::InDoubt {
@@ -590,11 +594,12 @@ impl ReceiptLedger {
                             args_hash: result_hash.unwrap_or_default().into(),
                         });
                     }
-                    completed = Some(journal_result(&event, call));
+                    completed = Some(journal_result(event, call));
                 }
                 _ => {}
             }
         }
+        drop(journal);
         if let Some(result) = completed {
             return Ok(DurableCallState::Completed(result));
         }
@@ -843,6 +848,54 @@ mod tests {
         let dir = tempdir().unwrap();
         let journal = Arc::new(Mutex::new(Journal::new(dir.path(), "session").unwrap()));
         (ReceiptLedger::new(journal.clone()), journal, dir)
+    }
+
+    #[test]
+    fn receipt_recovery_keeps_legacy_status_and_duplicate_evidence() {
+        let (ledger, _journal, dir) = ledger();
+        let call = envelope("read-1", "read", json!({"path":"a.txt"}));
+        let action = ledger.action(&call, "allow").unwrap();
+        assert!(matches!(
+            ledger.recover_call(&call).unwrap(),
+            DurableCallState::InDoubt { .. }
+        ));
+        let mut writer = Journal::open_existing(dir.path(), "session").unwrap();
+        let legacy = json!({
+            "call_id":call.call_id, "name":"read", "action_id":action,
+            "executed":true, "status":{"invalid":true}, "text":"partial"
+        });
+        writer.emit("tool_result", legacy.clone()).unwrap();
+        assert!(matches!(
+            ledger.recover_call(&call).unwrap(),
+            DurableCallState::Completed(result)
+                if result.status == ToolStatus::Uncertain && result.text == "partial"
+        ));
+        writer.emit("tool_result", legacy).unwrap();
+        assert!(matches!(
+            ledger.recover_call(&call).unwrap(),
+            DurableCallState::InDoubt { .. }
+        ));
+    }
+
+    #[test]
+    fn mutation_recovery_checks_spool_even_after_a_complete_receipt() {
+        let (ledger, _journal, _dir) = ledger();
+        let call = envelope("edit-1", "edit", json!({"path":"a.txt"}));
+        let action = ledger.action(&call, "allow").unwrap();
+        ledger.effect_started(&call, &action).unwrap();
+        let result = ToolResult::new(&call, ToolStatus::Succeeded, true, "edited".into());
+        ledger.result(&result, &action).unwrap();
+        assert!(matches!(
+            ledger.recover_call(&call).unwrap(),
+            DurableCallState::Completed(result) if result.status == ToolStatus::Succeeded
+        ));
+        ledger
+            .emergency_recovery(&call, &result, Some(&action), &io::Error::other("missing"))
+            .unwrap();
+        assert!(matches!(
+            ledger.recover_call(&call).unwrap(),
+            DurableCallState::InDoubt { action_id, .. } if action_id == action
+        ));
     }
 
     #[test]

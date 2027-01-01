@@ -702,6 +702,9 @@ impl VolatileTail {
 pub struct Projection {
     prefix: StaticPrefix,
     history: Vec<ContextMessage>,
+    /// Synthesized episode or its omission banner in messages(), before provider filtering.
+    /// No text supplied by a user or tool can claim this position.
+    pub(crate) episode_index: Option<usize>,
     /// S1: the single volatile `<execution-evidence>` seat rendered AFTER the
     /// dialogue and BEFORE the tail (Python default layout). It is NOT a
     /// fourth tail slot: it is outside `TAIL_TOTAL_CHARS` (Python's block is
@@ -723,10 +726,15 @@ impl Projection {
         Self {
             prefix,
             history: Vec::new(),
+            episode_index: None,
             evidence: None,
             tail: VolatileTail::default(),
             active_instruction: None,
         }
+    }
+
+    pub(crate) fn mark_next_episode(&mut self) {
+        self.episode_index = Some(self.prefix.messages().len() + self.history.len());
     }
 
     pub fn push_history(&mut self, message: ContextMessage) {
@@ -980,16 +988,23 @@ mod tests {
         fs::write(root.path().join("data.lock"), "secret").unwrap();
         fs::create_dir(root.path().join("target")).unwrap();
         fs::write(root.path().join("target/ignored.py"), "x").unwrap();
+        fs::File::create(root.path().join("oversize.py"))
+            .unwrap()
+            .set_len(MAX_DISCOVERABLE_BYTES + 1)
+            .unwrap();
         fs::write(outside.path().join("secret.py"), "secret").unwrap();
         let engine = ContextEngine::new(root.path()).unwrap();
         let files = engine.discover_relevant_files(
             &format!(
-                "inspect app.py and {}",
+                "inspect app.py data.lock target/ignored.py oversize.py and {}",
                 outside.path().join("secret.py").display()
             ),
             5,
         );
-        assert_eq!(files, vec![root.path().join("app.py")]);
+        assert_eq!(
+            files,
+            vec![root.path().join("app.py").canonicalize().unwrap()]
+        );
     }
     #[test]
     fn hydration_is_bounded_and_records_only_the_injected_slice() {

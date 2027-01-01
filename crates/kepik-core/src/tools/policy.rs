@@ -277,6 +277,14 @@ impl PolicyEngine {
                         super::machine::WINDOWS_ABSOLUTE_FILE_SCOPE
                     ));
                 }
+                if machine.is_some()
+                    && context.active_lease.is_none()
+                    && std::path::Path::new(path).is_absolute()
+                {
+                    // Explain the failed machine grant without looking up or
+                    // revealing anything about the target on disk.
+                    return reject(super::machine::MACHINE_PATH_GUIDANCE);
+                }
                 return reject(if mutation && context.active_lease.is_some() {
                     "territory lease requires a workspace-relative path without parent traversal"
                 } else {
@@ -402,7 +410,14 @@ impl PolicyEngine {
 }
 
 fn is_rooted_relative_path(path: &str) -> bool {
-    if path.is_empty() || path.contains('\0') || std::path::Path::new(path).is_absolute() {
+    use std::path::Component;
+    // On Windows `/etc`, `\dir` and `C:file` are not `is_absolute`, yet leave the workspace.
+    if path.is_empty()
+        || path.contains('\0')
+        || std::path::Path::new(path)
+            .components()
+            .any(|part| matches!(part, Component::RootDir | Component::Prefix(_)))
+    {
         return false;
     }
     !path.split('/').any(|part| part == "..") && !path.split('\\').any(|part| part == "..")
@@ -1447,6 +1462,37 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn protected_machine_paths_keep_the_denial_and_offer_actionable_guidance() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        let access = crate::tools::machine::MachineAccess {
+            // MachineAccess joins all normal components to a volume root.
+            roots: vec![base.ancestors().last().unwrap().to_owned()],
+            denied: vec![base.join("state")],
+        };
+        let path = base.join("state").join("secret.txt");
+        let ctx = PolicyContext {
+            workspace_write: true,
+            mutation_approval: MutationApproval::Granted,
+            ..PolicyContext::default()
+        };
+        for tool in ["read", "write", "edit", "list_dir", "glob", "grep"] {
+            let item = call(tool, json!({"path": path}));
+            for (grant, machine) in [(Some(&access), true), (None, false)] {
+                let PolicyDecision::Reject { error_kind, reason } =
+                    PolicyEngine.evaluate_with_access(&item, ctx.clone().into(), grant)
+                else {
+                    panic!("protected path allowed for {tool} with machine grant {machine}");
+                };
+                assert_eq!(error_kind, ToolErrorKind::Permission);
+                assert_eq!(reason.contains("outside protected state"), machine);
+                assert!(!reason.contains("secret.txt"));
+            }
+        }
+        assert!(!path.exists());
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_machine_file_tools_explain_ungranted_drives_without_extending_access() {
@@ -1608,6 +1654,16 @@ mod tests {
             ..PolicyContext::default()
         };
         for path in ["/etc/passwd", "../outside", "a/../outside", ""] {
+            assert!(
+                matches!(
+                    policy.evaluate(&call("write", json!({"path": path})), granted.clone()),
+                    PolicyDecision::Reject { .. }
+                ),
+                "path {path:?} must be refused before the grant is consulted"
+            );
+        }
+        #[cfg(windows)]
+        for path in [r"\outside", "C:outside", r"C:\outside", r"\\host\share\x"] {
             assert!(
                 matches!(
                     policy.evaluate(&call("write", json!({"path": path})), granted.clone()),

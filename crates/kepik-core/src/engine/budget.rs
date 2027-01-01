@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -9,7 +11,7 @@ pub struct TurnBudget {
 
 impl TurnBudget {
     /// Missing, zero, and invalid values leave the axis unset. The engine
-    /// supplies a default step limit and honors any child step contract.
+    /// applies only explicit turn limits and child step contracts.
     /// Parse each limit at the width used by its counter or duration.
     pub fn from_env() -> Self {
         Self {
@@ -33,6 +35,46 @@ impl TurnBudget {
             return Some("wall_time");
         }
         None
+    }
+
+    /// Keep a request for the root to read the reports and answer.
+    pub(super) fn child_capacity(self, spent: u32) -> Option<u32> {
+        self.max_requests
+            .map(|limit| limit.saturating_sub(spent).saturating_sub(1))
+    }
+}
+
+/// One capped batch shares its remaining requests across all descendants.
+/// The count is independent of provider usage and never held across an await.
+#[derive(Clone, Debug)]
+pub(super) struct ChildRequests(Arc<AtomicU32>);
+
+impl ChildRequests {
+    pub(super) fn new(available: u32) -> Self {
+        Self(Arc::new(AtomicU32::new(available)))
+    }
+
+    pub(super) fn remaining(&self) -> u32 {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    /// Account for root-only work such as reviews without ever restoring a slot.
+    pub(super) fn restrict(&self, available: u32) {
+        self.0.fetch_min(available, Ordering::Relaxed);
+    }
+
+    pub(super) fn claim(&self) -> bool {
+        let mut left = self.remaining();
+        while left > 0 {
+            match self
+                .0
+                .compare_exchange_weak(left, left - 1, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => return true,
+                Err(now) => left = now,
+            }
+        }
+        false
     }
 }
 

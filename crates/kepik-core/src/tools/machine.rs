@@ -22,8 +22,12 @@ impl WorkspaceAccess {
         match root.to_str() {
             Some("project") if machine_files => Ok(Self::MachineFiles),
             Some("project") => Ok(Self::Project),
-            Some("machine") if !machine_files => Err("KEPIK_EXEC_ROOT=machine requires KEPIK_EFFECTS=machine"),
-            Some("machine") if !cfg!(windows) => Err("KEPIK_EXEC_ROOT=machine requires Windows MXC. Use project commands on this platform."),
+            Some("machine") if !machine_files => {
+                Err("KEPIK_EXEC_ROOT=machine requires KEPIK_EFFECTS=machine")
+            }
+            Some("machine") if !cfg!(windows) => Err(
+                "KEPIK_EXEC_ROOT=machine requires Windows. Use project commands on this platform.",
+            ),
             Some("machine") => Ok(Self::MachineCommands),
             _ => Err("KEPIK_EXEC_ROOT must be project or machine"),
         }
@@ -33,6 +37,13 @@ impl WorkspaceAccess {
     /// The caller resolves the state path even if it has not been created.
     pub fn validate_machine_project(project: &Path, resolved_state: &Path) -> io::Result<()> {
         MachineAccess::for_state(resolved_state.to_owned())?.validate_project(project)
+    }
+
+    /// Windows machine commands with the full network grant run directly
+    /// on the host. A wider file grant alone cannot provide network isolation
+    /// to such a shell, so isolated commands still use MXC.
+    pub fn uses_windows_host_shell(self, network: super::NetworkMode) -> bool {
+        self == Self::MachineCommands && network == super::NetworkMode::Full
     }
 
     pub fn command_root(self) -> &'static str {
@@ -51,6 +62,9 @@ pub(super) struct MachineAccess {
 }
 
 pub(super) const LEGACY_DIR: &str = ".kern";
+
+pub(super) const MACHINE_PATH_GUIDANCE: &str =
+    "Choose a local absolute path outside protected state, without aliases or parent traversal.";
 
 pub(super) const WINDOWS_ABSOLUTE_FILE_SCOPE: &str =
     "Windows file tools accept absolute paths only on verified local fixed drives. Optical drives, including mounted ISO images, are excluded.";
@@ -158,9 +172,7 @@ impl MachineAccess {
     /// A fully qualified path selects a *known* volume. The existing rooted
     /// walkers still check every component, handle, link and edit precondition.
     pub fn target(&self, path: &str) -> io::Result<(&Path, String)> {
-        let invalid = || {
-            io::Error::new(ErrorKind::PermissionDenied, "Choose a local absolute path outside protected state, without aliases or parent traversal")
-        };
+        let invalid = || io::Error::new(ErrorKind::PermissionDenied, MACHINE_PATH_GUIDANCE);
         let input = Path::new(path);
         if !input.is_absolute() || path.chars().any(char::is_control) {
             return Err(invalid());

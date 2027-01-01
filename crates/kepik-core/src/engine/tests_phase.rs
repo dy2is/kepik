@@ -15,7 +15,7 @@
 //! its rows directly), so it contributes projection coverage and zero frames.
 
 use super::*;
-use crate::engine::tests::{Harness, Response, ScriptedProvider};
+use crate::engine::tests::{failed_connect_trace, Harness, Response, ScriptedProvider};
 use crate::engine_event::{project_phase, PhaseObservation, PhaseProjection, TurnPhase};
 use crate::journal::{Journal, JournalEvent};
 use crate::provider::ProviderProtocol;
@@ -175,28 +175,10 @@ async fn case_provider_failure() -> CaseRun {
 }
 
 async fn case_retry() -> CaseRun {
-    let provider = ScriptedProvider::start(vec![answer("unused")]).await;
-    let home = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
-    let journal = Journal::new(home.path(), "retry-test").unwrap();
-    let host_journal = Arc::new(Mutex::new(Journal::new(home.path(), "retry-test").unwrap()));
-    let host = RuntimeToolHost::new(host_journal, workspace.path(), "retry-test").unwrap();
-    let mut engine = Engine::with_parts(
-        journal,
-        FsTool::new(workspace.path()).unwrap(),
-        ProviderClient::with_protocol("http://127.0.0.1:1", "", ProviderProtocol::OpenAi),
-        Box::new(host),
-        "test-model",
-    );
-    let (result, output) = collect_chat(&mut engine).await;
-    assert!(result.unwrap_err().contains("after 3 retries"));
-    drop(provider);
+    let (_, events, output) = failed_connect_trace().await;
     CaseRun {
         id: "retry",
-        events: Journal::open_existing(home.path(), "retry-test")
-            .unwrap()
-            .read_all()
-            .unwrap(),
+        events,
         phases: phase_frames(&output),
     }
 }

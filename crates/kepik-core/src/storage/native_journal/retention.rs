@@ -253,13 +253,15 @@ pub fn inspect_native_retention(
         let old = old_enough(&fs::metadata(&path)?, now, orphan_age)?;
         let orphan = !historical_user && !journal.events.iter().any(|event| event.kind == "user");
         if orphan && old && report.references_complete {
-            let externally_referenced = references
-                .iter()
-                .any(|reference| Path::new(reference).starts_with(&directory));
+            let local = retention_path(&directory);
+            let externally_referenced = references.iter().any(|reference| {
+                let path = Path::new(reference);
+                path.starts_with(&directory) || (cfg!(windows) && path.starts_with(&local))
+            });
             if !externally_referenced {
                 match tree_bytes(&directory) {
                     Ok(bytes) => report.orphan_candidates.push(NativeRetentionCandidate {
-                        path: directory.to_string_lossy().into_owned(),
+                        path: local.to_string_lossy().into_owned(),
                         session_id: id.clone(),
                         kind: "orphan_session".into(),
                         bytes,
@@ -299,8 +301,11 @@ pub fn inspect_native_retention(
             continue;
         }
         for file in files {
-            let text = file.to_string_lossy().into_owned();
-            if references.contains(&text) {
+            let local = retention_path(&file);
+            let text = local.to_string_lossy();
+            if references.contains(text.as_ref())
+                || (cfg!(windows) && references.contains(file.to_string_lossy().as_ref()))
+            {
                 report.kept_referenced += 1;
                 continue;
             }
@@ -311,12 +316,12 @@ pub fn inspect_native_retention(
             }
             if report.references_complete {
                 report.scratch_candidates.push(NativeRetentionCandidate {
-                    path: text,
+                    path: text.into_owned(),
                     session_id: id.clone(),
                     kind: "unreferenced_scratch".into(),
                     bytes: metadata.len(),
                     journal_sha256: hash.clone(),
-                    content_sha256: Some(sha256_hex(&fs::read(file)?)),
+                    content_sha256: Some(sha256_hex(&fs::read(&file)?)),
                 });
             }
         }
@@ -348,6 +353,17 @@ pub fn inspect_native_retention(
         .scratch_candidates
         .sort_by(|a, b| a.path.cmp(&b.path));
     Ok(report)
+}
+
+// Windows canonicalization adds a verbatim prefix that offload paths may lack.
+// Compare both spellings of inventoried paths, never resolving journal input.
+// Keep all filesystem operations on the original canonical tree.
+fn retention_path(path: &Path) -> std::borrow::Cow<'_, Path> {
+    #[cfg(windows)]
+    if let Ok(local) = normalize_native_target(path) {
+        return std::borrow::Cow::Owned(local);
+    }
+    std::borrow::Cow::Borrowed(path)
 }
 
 fn strict_prune_id(id: &str) -> bool {
@@ -403,7 +419,14 @@ fn lease_busy(directory: &Path) -> io::Result<bool> {
             FileExt::unlock(&file)?;
             Ok(false)
         }
-        Err(error) if error.kind() == ErrorKind::WouldBlock => Ok(true),
+        Err(error)
+            if error.kind() == ErrorKind::WouldBlock
+                || error.raw_os_error().is_some_and(|code| {
+                    Some(code) == fs2::lock_contended_error().raw_os_error()
+                }) =>
+        {
+            Ok(true)
+        }
         Err(error) => Err(error),
     }
 }
@@ -524,6 +547,35 @@ mod tests {
         assert!(!report.apply_available);
         assert_eq!(source_tree_sha256(root.path()).unwrap(), before);
         assert_eq!(fs::read(retained).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn retention_protects_local_and_canonical_references_without_matching_by_filename() {
+        let root = tempdir().unwrap();
+        let orphan = NativeJournal::create_session(root.path(), A, Map::new()).unwrap();
+        let local = orphan.offload("held", b"proof").unwrap();
+        let mut other = closed(root.path(), B);
+        let canonical = fs::canonicalize(other.offload("report", b"report").unwrap()).unwrap();
+        let candidate = other.offload("held", b"proof").unwrap();
+        assert_eq!(local.file_name(), candidate.file_name());
+        other
+            .append(
+                "note",
+                serde_json::json!({"content_ref":local, "report_path":canonical})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )
+            .unwrap();
+        let report = inspect(&fs::canonicalize(root.path()).unwrap(), &[]);
+        assert!(report.references_complete);
+        assert!(report.orphan_candidates.is_empty());
+        assert_eq!(report.kept_referenced, 2);
+        assert_eq!(report.scratch_candidates.len(), 1);
+        assert_eq!(
+            report.scratch_candidates[0].path,
+            candidate.to_string_lossy()
+        );
     }
 
     #[test]
@@ -712,7 +764,10 @@ mod tests {
         let report = inspect(root.path(), &[]);
         assert!(report.scratch_candidates.is_empty());
         assert_eq!(report.skipped_open, 1);
-        assert!(report.blocked_sessions.contains_key(A));
+        assert_eq!(
+            report.blocked_sessions.get(A).map(String::as_str),
+            Some("active turn lease")
+        );
         assert!(report.blocked_sessions.contains_key(C));
         assert!(!root
             .path()
@@ -721,6 +776,10 @@ mod tests {
             .join(".turn.lock")
             .exists());
         drop(lease);
+        let released = inspect(root.path(), &[]);
+        assert!(released.references_complete);
+        assert_eq!(released.scratch_candidates.len(), 1);
+        assert_eq!(released.scratch_candidates[0].session_id, A);
     }
 
     #[cfg(unix)]

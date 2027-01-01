@@ -149,9 +149,13 @@ impl<'a> PolicyCaller<'a> {
             .resolve_account(model, &[], None, false)
             .map_err(|error| PolicyCallError::from_provider(&error))?;
         let protocol = client.resolved_protocol(model).ok();
-        let max_output_tokens = if protocol == Some(ProviderProtocol::OpenAi)
-            || (protocol == Some(ProviderProtocol::OpenAiResponses)
-                && client.uses_stateless_responses())
+        // Gemini counts its thinking against the limit, so a small one can
+        // end the review with no verdict.
+        let max_output_tokens = if matches!(
+            protocol,
+            Some(ProviderProtocol::OpenAi | ProviderProtocol::Gemini)
+        ) || (protocol == Some(ProviderProtocol::OpenAiResponses)
+            && client.uses_stateless_responses())
         {
             None
         } else {
@@ -528,6 +532,30 @@ mod tests {
             "a cancellation observed before any send is not an engagement"
         );
         assert_eq!(error.classification, ErrorClassification::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn policy_call_sends_gemini_no_limit_its_thinking_could_spend() {
+        let reply = json!({"candidates": [{"finishReason": "STOP",
+            "content": {"parts": [{"text": "{\"verdict\":\"complete\"}"}]}}]});
+        let (url, task) = one_shot(sse(format!("data: {reply}\n\n"))).await;
+        let client = ProviderClient::with_protocol(url, "", ProviderProtocol::Gemini);
+        let answer = PolicyCaller::new(&client)
+            .policy_call(
+                "gemini-4-neon",
+                "system",
+                "payload",
+                4096,
+                &TurnCancellation::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(answer.text, "{\"verdict\":\"complete\"}");
+        let request = timeout(DEADLINE, task).await.unwrap().unwrap();
+        assert_eq!(
+            request["generationConfig"],
+            json!({"thinkingConfig": {"includeThoughts": true}})
+        );
     }
 
     #[tokio::test]

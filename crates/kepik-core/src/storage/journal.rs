@@ -64,6 +64,8 @@ impl JournalEvent {
 struct FileSignature {
     len: u64,
     modified_ns: u128,
+    #[cfg(windows)]
+    identity: Option<(u32, u64)>,
     #[cfg(unix)]
     device: u64,
     #[cfg(unix)]
@@ -79,11 +81,19 @@ impl FileSignature {
                 "journal is not a regular file",
             ));
         }
-        Ok(Self::from_metadata(&metadata))
+        let signature = Self::from_metadata(&metadata);
+        #[cfg(windows)]
+        let signature = Self {
+            identity: crate::tools::windows_file_identity(file),
+            ..signature
+        };
+        Ok(signature)
     }
 
     fn from_metadata(metadata: &fs::Metadata) -> Self {
         Self {
+            #[cfg(windows)]
+            identity: None,
             len: metadata.len(),
             modified_ns: metadata
                 .modified()
@@ -237,6 +247,16 @@ impl TurnLease {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    #[cfg(test)]
+    pub(crate) fn locked_bytes(&self) -> io::Result<Vec<u8>> {
+        // Windows locks exclude reads through a second handle, even in this process.
+        let mut reader = &self.file;
+        reader.rewind()?;
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
 }
 
 impl Drop for TurnLease {
@@ -388,7 +408,11 @@ impl Journal {
                 fields
             }
         };
-        let event = JournalEvent::for_write(self.events.len(), kind, fields);
+        // An imported journal can have gaps. A number below its last row
+        // would make this event look older than the history before it.
+        let last = self.events.last().and_then(JournalEvent::n);
+        let next = last.map_or(0, |n| n.saturating_add(1) as usize);
+        let event = JournalEvent::for_write(next.max(self.events.len()), kind, fields);
 
         #[cfg(test)]
         tests::run_race_hook("append_open", &self.events_path);
@@ -617,20 +641,34 @@ impl Journal {
         Ok(chat.is_some())
     }
 
+    /// A message opens a turn, and so does Play, which continues a stopped
+    /// turn without a new message.
     pub fn turn_is_open(&self) -> bool {
-        let last_user = self
-            .events
+        self.events
             .iter()
-            .rposition(|event| event.kind() == Some("user"));
-        let Some(last_user) = last_user else {
-            return false;
-        };
-        !self.events[last_user + 1..]
-            .iter()
-            .any(|event| event.kind() == Some("turn_end"))
+            .rev()
+            .find_map(|event| match event.kind() {
+                Some("turn_end") => Some(false),
+                Some("user") => Some(true),
+                Some("turn_start") => event
+                    .get("continued_from_turn")
+                    .and_then(Value::as_str)
+                    .map(|_| true),
+                _ => None,
+            })
+            .unwrap_or(false)
     }
 
     pub fn offload(&self, tag: &str, content: &str) -> io::Result<PathBuf> {
+        self.offload_with_names(tag, content, None)
+    }
+
+    pub(crate) fn offload_with_names(
+        &self,
+        tag: &str,
+        content: &str,
+        names: Option<&mut super::scratch::ScratchNames>,
+    ) -> io::Result<PathBuf> {
         if tag.is_empty()
             || tag.len() > 100
             || !tag
@@ -645,23 +683,12 @@ impl Journal {
         let digest = sha256_hex(content.as_bytes());
         let scratch = self.session_dir.join("scratch");
         fs::create_dir_all(&scratch)?;
-        let mut candidates = Vec::new();
-        for entry in fs::read_dir(&scratch)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if name.ends_with(&format!("-{}.txt", &digest[..24]))
-                && entry.file_type()?.is_file()
-                && fs::read(entry.path())? == content.as_bytes()
-            {
-                candidates.push(entry.path());
-            }
-        }
-        candidates.sort();
-        if let Some(path) = candidates.into_iter().next() {
-            return Ok(path);
-        }
         let path = scratch.join(format!("{tag}-{}.txt", &digest[..24]));
+        if let Some(alias) =
+            super::scratch::reusable(names, &path, &digest[..24], content.as_bytes())?
+        {
+            return Ok(alias);
+        }
         if path.exists() {
             if fs::read(&path)? != content.as_bytes() {
                 return Err(io::Error::new(
@@ -1138,7 +1165,7 @@ impl Journal {
         }
         let mut kept = self.events[..intent.cut_event_n].to_vec();
         for (n, event) in kept.iter_mut().enumerate() {
-            event.fields.insert("n".into(), Value::from(n as u64));
+            Self::renumber_after_cut(&mut event.fields, n, intent.cut_event_n);
         }
         let fields = serde_json::json!({"n":kept.len(),"ts":unix_seconds(),"kind":"turn_end",
             "reason":intent.reason,"operation_id":intent.operation_id,"checkpoint":intent.checkpoint_id});
@@ -1616,6 +1643,24 @@ impl Journal {
             .unwrap_or_else(|| self.session_dir.join(format!(".{key}.lock")))
     }
 
+    // An edit, undo or rewind can cut into the inherited prefix. Never let
+    // its old length hide new requests written at the reused positions.
+    fn renumber_after_cut(fields: &mut Map<String, Value>, n: usize, kept: usize) {
+        fields.insert("n".into(), Value::from(n));
+        if n == 0
+            && fields.get("kind").and_then(Value::as_str) == Some("meta")
+            && fields
+                .get("forked_event_count")
+                .and_then(Value::as_u64)
+                .is_some_and(|len| len >= kept as u64)
+        {
+            fields.insert(
+                "forked_event_count".into(),
+                Value::from(kept.saturating_sub(1)),
+            );
+        }
+    }
+
     /// Atomically truncate the journal to `upto` events, archiving any removed
     /// tail into a timestamped or operation-tagged JSONL file in the session
     /// directory and renumbering the kept events sequentially.
@@ -1663,7 +1708,7 @@ impl Journal {
             .enumerate()
             .map(|(n, event)| {
                 let mut fields = event.fields.clone();
-                fields.insert("n".into(), Value::from(n as u64));
+                Self::renumber_after_cut(&mut fields, n, upto);
                 serde_json::to_string(&fields).map(|line| format!("{line}\n"))
             })
             .collect::<Result<String, _>>()?;
@@ -1710,7 +1755,7 @@ impl Journal {
         meta.retain(|key, _| {
             matches!(
                 key.as_str(),
-                "model" | "title" | "connection" | "reasoning_effort"
+                "model" | "title" | "connection" | "reasoning_effort" | "model_facts"
             )
         });
         meta.insert("parent".into(), Value::from(source));
@@ -1792,7 +1837,7 @@ impl Journal {
             if kind == "user" {
                 // A delivered steering message stays in the conversation.
                 // Its queue owner, revision and claim belong to the source.
-                fields.retain(|key, _| matches!(key.as_str(), "text" | "turn_id"));
+                fields.retain(|key, _| matches!(key.as_str(), "text" | "turn_id" | "steer"));
             }
             Some((kind, fields))
         });
@@ -1849,18 +1894,24 @@ impl Journal {
             metadata.insert("cwd".into(), Value::from("."));
         }
         metadata.insert("parent".into(), Value::String(parent_id.to_owned()));
+        let copied = self.events[..upto].iter().filter(|event| {
+            !matches!(
+                event.kind(),
+                Some("meta" | "mount" | "subagent_spawn" | "subagent_finish" | "steer")
+            )
+        });
+        // Count only rows copied after the fresh meta. A nested fork has
+        // its own boundary even if the parent already carried one.
+        metadata.insert(
+            "forked_event_count".into(),
+            Value::from(copied.clone().count()),
+        );
         // Never append a copy into an existing child (or into the parent).
         // Reserve the directory atomically before writing its first event.
         fs::create_dir(kepik_home.join("sessions").join(child_session_id))?;
         let mut child = Self::new(kepik_home, child_session_id)?;
         child.emit("meta", Value::Object(metadata))?;
-        for event in &self.events[..upto] {
-            if matches!(
-                event.kind(),
-                Some("meta" | "mount" | "subagent_spawn" | "subagent_finish" | "steer")
-            ) {
-                continue;
-            }
+        for event in copied {
             let mut fields = event.fields.clone();
             fields.remove("n");
             fields.remove("ts");
@@ -1891,17 +1942,17 @@ impl Journal {
         let disk_bytes = raw.len() as u64;
         let mut events = Vec::new();
         let mut warnings = Vec::new();
-        let mut offset = 0_u64;
-        let line_count = raw.split_inclusive(|byte| *byte == b'\n').count();
-        for (index, line) in raw.split_inclusive(|byte| *byte == b'\n').enumerate() {
-            let complete = line.ends_with(b"\n");
-            let bytes = line.strip_suffix(b"\n").unwrap_or(line);
-            match parse_event(bytes) {
+        let mut valid_bytes = 0_u64;
+        // Only the final slice can lack an LF. Parse it too: a complete
+        // object without a terminator still belongs to the verified prefix.
+        for line in raw.split_inclusive(|byte| *byte == b'\n') {
+            let terminated = line.strip_suffix(b"\n");
+            match parse_event(terminated.unwrap_or(line)) {
                 Ok(event) => {
                     events.push(event);
-                    offset += line.len() as u64;
+                    valid_bytes += line.len() as u64;
                 }
-                Err(error) if !complete && index + 1 == line_count => {
+                Err(error) if terminated.is_none() => {
                     warnings.push(format!(
                         "torn final journal line; preserved before next append: {error}"
                     ));
@@ -1910,18 +1961,6 @@ impl Journal {
                 Err(error) => return Err(io::Error::new(ErrorKind::InvalidData, error)),
             }
         }
-        // split_inclusive has no item for an empty file and the final line
-        // without LF is handled above. A valid final object without LF is valid.
-        if !raw.is_empty() && !raw.ends_with(b"\n") && warnings.is_empty() {
-            if let Some(last) = raw.rsplit(|byte| *byte == b'\n').next() {
-                if !last.is_empty() {
-                    // It was parsed above; include its bytes in the readable prefix.
-                    offset = raw.len() as u64;
-                }
-            }
-        }
-        let valid_bytes = offset;
-
         // Commit a complete parse atomically. A malformed replacement must
         // not leave callers observing the valid prefix as if it were the whole
         // journal. `read_offset` deliberately stops before an incomplete tail
@@ -1952,7 +1991,9 @@ impl Journal {
         let replaced = match current {
             #[cfg(unix)]
             Some(current) => current.device != signature.device || current.inode != signature.inode,
-            #[cfg(not(unix))]
+            #[cfg(windows)]
+            Some(current) => current.identity.is_none() || current.identity != signature.identity,
+            #[cfg(not(any(unix, windows)))]
             Some(_) => false,
             None => true,
         };
@@ -1968,6 +2009,10 @@ impl Journal {
         };
         #[cfg(unix)]
         if read_signature.device != signature.device || read_signature.inode != signature.inode {
+            return self.reload_full();
+        }
+        #[cfg(windows)]
+        if read_signature.identity != signature.identity {
             return self.reload_full();
         }
         if raw.len() < self.read_offset as usize
@@ -2148,6 +2193,23 @@ fn read_journal_snapshot(path: &Path) -> io::Result<Option<(Vec<u8>, FileSignatu
     Err(journal_changed())
 }
 
+#[cfg(windows)]
+fn file_signature(path: &Path) -> io::Result<Option<FileSignature>> {
+    use crate::tools::fs::windows_containment::FILE_FLAG_OPEN_REPARSE_POINT;
+    use std::os::windows::fs::OpenOptionsExt;
+    let file = match OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    FileSignature::from_file(&file).map(Some)
+}
+
+#[cfg(not(windows))]
 fn file_signature(path: &Path) -> io::Result<Option<FileSignature>> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
@@ -2720,8 +2782,10 @@ mod tests {
                 |events| {
                     let contender = open_lock(&journal.lock_path).unwrap();
                     assert_eq!(
-                        FileExt::try_lock_exclusive(&contender).unwrap_err().kind(),
-                        ErrorKind::WouldBlock
+                        FileExt::try_lock_exclusive(&contender)
+                            .unwrap_err()
+                            .raw_os_error(),
+                        fs2::lock_contended_error().raw_os_error()
                     );
                     events.is_empty()
                 },
@@ -2951,6 +3015,38 @@ mod tests {
     }
 
     #[test]
+    fn flat_refresh_detects_a_replacement_with_the_same_length_and_modification_time() {
+        let root = tempdir().unwrap();
+        let mut journal = Journal::new(root.path(), "replaced").unwrap();
+        journal
+            .emit("user", serde_json::json!({"text":"north"}))
+            .unwrap();
+        let path = journal.events_path().to_path_buf();
+        let original = fs::metadata(&path).unwrap();
+        let next = path.with_file_name("replacement");
+        fs::write(
+            &next,
+            fs::read_to_string(&path).unwrap().replace("north", "south"),
+        )
+        .unwrap();
+        File::options()
+            .write(true)
+            .open(&next)
+            .unwrap()
+            .set_modified(original.modified().unwrap())
+            .unwrap();
+        fs::rename(&next, &path).unwrap();
+        let replaced = fs::metadata(&path).unwrap();
+        assert_eq!(original.len(), replaced.len());
+        assert_eq!(original.modified().unwrap(), replaced.modified().unwrap());
+        journal.refresh().unwrap();
+        assert_eq!(
+            journal.events[0].get("text").and_then(Value::as_str),
+            Some("south")
+        );
+    }
+
+    #[test]
     fn refresh_absorbs_complete_foreign_flat_append_without_rewriting_it() {
         let root = tempdir().unwrap();
         let mut journal = Journal::new(root.path(), "foreign").unwrap();
@@ -3006,6 +3102,60 @@ mod tests {
         assert_eq!(events.len(), 2);
         assert_eq!(events[1].get("text"), Some(&Value::String("second".into())));
         assert!(journal.warnings().is_empty());
+    }
+
+    #[test]
+    fn flat_reload_tracks_exact_prefix_through_unterminated_and_invalid_rows() {
+        let root = tempdir().unwrap();
+        let mut journal = Journal::new(root.path(), "endings").unwrap();
+        let path = journal.events_path().to_owned();
+        let first = "{\"n\":0,\"kind\":\"user\",\"text\":\"é\"}\r\n";
+        let last = r#"{"n":1,"kind":"assistant","text":"done"}"#;
+        let complete = format!("{first}{last}");
+        for (raw, prefix, count) in [
+            ("", "", 0),
+            (first, first, 1),
+            (&complete[..complete.len() - 1], first, 1),
+            (complete.as_str(), complete.as_str(), 2),
+        ] {
+            fs::write(&path, raw).unwrap();
+            journal.reload_full().unwrap();
+            assert_eq!(journal.events().len(), count);
+            assert_eq!(journal.valid_bytes, prefix.len() as u64);
+            assert_eq!(journal.read_offset, journal.valid_bytes);
+            assert_eq!(journal.disk_bytes, raw.len() as u64);
+            assert_eq!(journal.warnings().is_empty(), raw == prefix);
+            assert_eq!(
+                journal.prefix_hash.clone().finalize(),
+                Sha256::digest(prefix.as_bytes())
+            );
+        }
+        journal
+            .emit("turn_end", serde_json::json!({"reason":"done"}))
+            .unwrap();
+        let appended = fs::read_to_string(&path).unwrap();
+        assert!(appended.starts_with(&format!("{complete}\n{{")));
+        let saved = journal.events().to_vec();
+        assert_eq!(saved.len(), 3);
+        let reopened = Journal::open_existing(root.path(), "endings").unwrap();
+        assert_eq!(&reopened.events()[..2], &saved[..2]);
+        assert_eq!(reopened.events()[2].kind(), Some("turn_end"));
+        assert_eq!(reopened.events()[2].n(), Some(2));
+        // A terminated corrupt row cannot be treated as a torn tail or
+        // replace the last good in-memory view with partial state.
+        for invalid in [format!("{first}{{\n"), format!("{first}\n{last}")] {
+            fs::write(&path, invalid).unwrap();
+            assert_eq!(
+                journal.reload_full().unwrap_err().kind(),
+                ErrorKind::InvalidData
+            );
+            assert_eq!(journal.events(), saved);
+            assert_eq!(journal.valid_bytes, appended.len() as u64);
+            assert_eq!(
+                journal.prefix_hash.clone().finalize(),
+                Sha256::digest(appended.as_bytes())
+            );
+        }
     }
 
     #[test]
@@ -3784,6 +3934,7 @@ mod tests {
         let events = child.read_all().unwrap();
         assert_eq!(events[0].kind(), Some("meta"));
         assert_eq!(events[0].get("parent").unwrap(), "parent");
+        assert_eq!(events[0].get("forked_event_count").unwrap(), 2);
         // CAP-03 intentional difference: the buggy Python oracle emits
         // model=null here (kern/journal.py:857); the flat fork now carries
         // the parent's model (see fork_carries_parent_model_and_prefix_meta).
@@ -3892,6 +4043,98 @@ mod tests {
         assert!(!answer.contains("legacy-hidden"));
         let next = reopened.emit("note", serde_json::json!({})).unwrap();
         assert_eq!(next.n(), Some(5));
+    }
+
+    #[test]
+    fn a_new_event_never_sorts_before_the_rows_of_a_sparse_journal() {
+        for (numbers, next) in [(&[0, 1, 2][..], 3), (&[0, 40, 90], 91), (&[0, 1, 1], 3)] {
+            let home = tempdir().unwrap();
+            let mut journal = Journal::new(home.path(), "chat").unwrap();
+            for _ in numbers {
+                journal.emit("note", serde_json::json!({})).unwrap();
+            }
+            let path = journal.events_path().to_owned();
+            drop(journal);
+            let text = fs::read_to_string(&path).unwrap();
+            let rows = text.lines().zip(numbers).map(|(line, n)| {
+                let mut row: Value = serde_json::from_str(line).unwrap();
+                row["n"] = Value::from(*n);
+                format!("{row}\n")
+            });
+            fs::write(&path, rows.collect::<String>()).unwrap();
+            let mut journal = Journal::open_existing(home.path(), "chat").unwrap();
+            let event = journal.emit("note", serde_json::json!({})).unwrap();
+            assert_eq!(event.n(), Some(next), "{numbers:?}");
+        }
+    }
+
+    #[test]
+    fn play_opens_a_turn_without_a_new_message() {
+        use serde_json::json;
+        let home = tempdir().unwrap();
+        let mut journal = Journal::new(home.path(), "played").unwrap();
+        for (kind, fields, open) in [
+            ("turn_start", json!({"turn_id":"a"}), false),
+            ("user", json!({"turn_id":"a","text":"Count"}), true),
+            ("turn_end", json!({"turn_id":"a"}), false),
+            (
+                "turn_start",
+                json!({"turn_id":"b","continued_from_turn":"a"}),
+                true,
+            ),
+            ("assistant", json!({"turn_id":"b","text":"One"}), true),
+            ("turn_end", json!({"turn_id":"b"}), false),
+        ] {
+            journal.emit(kind, fields).unwrap();
+            assert_eq!(journal.turn_is_open(), open, "after {kind}");
+        }
+    }
+
+    /// Play in the project continues the question, not just its last nuance.
+    #[test]
+    fn a_chat_continued_in_a_project_keeps_the_request_its_corrections_refine() {
+        use serde_json::json;
+        let home = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let mut chat = Journal::new(home.path(), "chat").unwrap();
+        for (kind, fields) in [
+            (
+                "meta",
+                json!({"cwd":null,"folderless":true,"model":"fixture"}),
+            ),
+            ("turn_start", json!({"turn_id":"t"})),
+            ("user", json!({"turn_id":"t","text":"Which locker?"})),
+            ("turn_end", json!({"turn_id":"t","reason":"cancelled"})),
+            (
+                "turn_start",
+                json!({"turn_id":"u","continued_from_turn":"t"}),
+            ),
+            (
+                "user",
+                json!({"turn_id":"u","text":"Keep it brief.","steer":true,"steer_qid":"q"}),
+            ),
+            ("turn_end", json!({"turn_id":"u","reason":"cancelled"})),
+        ] {
+            chat.emit(kind, fields).unwrap();
+        }
+        let files = crate::tools::FsTool::new(workspace.path()).unwrap();
+        let mut child = chat.continue_in_project("child", &files).unwrap();
+        assert!(child.events().iter().all(|e| e.get("steer_qid").is_none()));
+        child
+            .emit(
+                "turn_start",
+                json!({"turn_id":"v","continued_from_turn":"u"}),
+            )
+            .unwrap();
+        let rows: Vec<_> = child
+            .events()
+            .iter()
+            .map(|e| Value::Object(e.fields.clone()))
+            .collect();
+        assert_eq!(
+            crate::memory::context_assembly::resolved_active_user_texts(&rows, None),
+            ["Which locker?", "Keep it brief."]
+        );
     }
 
     #[test]

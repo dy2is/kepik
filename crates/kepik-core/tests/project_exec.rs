@@ -275,6 +275,21 @@ async fn project_reads_a_redacted_log_window_without_reexecution() {
     assert!(read.text.contains("été") && read.text.contains("visible"));
     assert!(!read.text.contains("private value"));
     assert_eq!(read.meta["redacted_view"], true);
+    // The same receipt belongs to this session, but switching to a
+    // read-only host removes command-log access until exec is restored.
+    let restricted = RuntimeToolHost::for_read_only_project(
+        journal.clone(),
+        FsTool::new(workspace.path()).unwrap(),
+        "exec-test",
+    );
+    let refused = restricted.execute(&page("restricted", handle, 5)).await;
+    assert_eq!(refused.status, ToolStatus::Rejected, "{refused:?}");
+    assert_eq!(
+        refused.error_kind,
+        Some(kepik_core::tools::ToolErrorKind::Constraint)
+    );
+    assert!(!refused.executed && !refused.text.contains("visible"));
+    assert!(refused.text.contains("execution scope"));
     let reopened = RuntimeToolHost::for_project_with_exec(
         journal.clone(),
         FsTool::new(workspace.path()).unwrap(),

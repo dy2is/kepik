@@ -33,7 +33,7 @@ fn context(available: u64) -> PressureContext<'static> {
         scratch: &PartialScratch,
         available,
         chars_per_token: 3.0,
-        image_token_estimate: 8192,
+        media_tokens: Default::default(),
         objective: "Verify the working state",
         pin_texts: &[],
         constraints: &[],
@@ -48,7 +48,7 @@ fn estimate(view: &[PressureMessage], ctx: &PressureContext<'_>) -> u64 {
         view,
         ctx.system,
         ctx.tools,
-        ctx.image_token_estimate,
+        ctx.media_tokens,
         Some(ctx.chars_per_token),
     )
     .unwrap()
@@ -168,7 +168,7 @@ fn zero_and_tiny_allowances_keep_pins_and_keystone_under_saturated_image_cost() 
     let view = vec![anchor.clone(), pin.clone(), image, keystone.clone()];
     for available in [0, 1, 5] {
         let mut ctx = context(available);
-        ctx.image_token_estimate = u64::MAX;
+        ctx.media_tokens = u64::MAX.into();
         let outcome = degrade(view.clone(), &ctx);
         assert_eq!(outcome.before, u64::MAX);
         assert!(outcome.size < outcome.before);

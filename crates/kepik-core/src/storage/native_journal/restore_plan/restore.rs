@@ -6,6 +6,19 @@ use super::*;
 
 type ReceiptBytes = BTreeMap<String, Option<Vec<u8>>>;
 
+// Older Windows checkpoints can carry a canonical verbatim drive path.
+// The original spelling remains the key for hashes, modes and blob lookups.
+fn checkpoint_names_target(path: &str, target: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        normalize_native_target(Path::new(path)).is_ok_and(|name| name == target)
+    }
+    #[cfg(not(windows))]
+    {
+        Path::new(path) == target
+    }
+}
+
 fn text_only_history(events: &[NativeEvent]) -> bool {
     events.iter().all(|event| match event.kind.as_str() {
         "action" | "tool_result" => crate::storage::session_tool_row(&event.payload),
@@ -242,7 +255,7 @@ impl NativeJournal {
                 "native receipt apply supports only unambiguous exact edits without other effects",
             ));
         }
-        let workspace = fs::canonicalize(workspace)?;
+        let workspace = canonical_restore_path(workspace)?;
         evidence.workspace_identity.validate()?;
         if Path::new(&evidence.workspace_root) != workspace {
             return Err(io::Error::new(
@@ -342,8 +355,9 @@ impl NativeJournal {
                                     manifest.get(key).and_then(Value::as_array).is_some_and(
                                         |paths| {
                                             paths.iter().any(|path| {
-                                                path.as_str()
-                                                    .is_some_and(|path| Path::new(path) == target)
+                                                path.as_str().is_some_and(|path| {
+                                                    checkpoint_names_target(path, &target)
+                                                })
                                             })
                                         },
                                     )
@@ -515,7 +529,7 @@ impl NativeJournal {
                 "text-only native undo requires complete effect-free history",
             ));
         }
-        let workspace = fs::canonicalize(workspace)?;
+        let workspace = canonical_restore_path(workspace)?;
         let workspace_identity = NativeWorkspaceIdentity::capture(&workspace)?;
         let source_journal_sha256 = native_file_hash(&self.path)?;
         if source_journal_sha256 != format!("{:x}", self.prefix_hash.clone().finalize()) {
@@ -572,7 +586,7 @@ impl NativeJournal {
                 "cannot undo torn native journal",
             ));
         }
-        let workspace = fs::canonicalize(workspace)?;
+        let workspace = canonical_restore_path(workspace)?;
         let coverage_source = format!("{:x}", self.prefix_hash.clone().finalize());
         let checkpoints = self.path.parent().unwrap().join("ckpt");
         let mut selected = Vec::new();
@@ -665,8 +679,9 @@ impl NativeJournal {
                             .and_then(Value::as_array)
                             .is_some_and(|paths| {
                                 paths.iter().any(|path| {
-                                    path.as_str()
-                                        .is_some_and(|path| Path::new(path) == absolute)
+                                    path.as_str().is_some_and(|path| {
+                                        checkpoint_names_target(path, &absolute)
+                                    })
                                 })
                             })
                     })
@@ -1143,13 +1158,8 @@ impl NativeJournal {
             }
             let path = entry.path().join("manifest.json");
             let original = read_checkpoint_manifest(&path)?;
-            checkpoint_manifest_sha256.insert(
-                path.strip_prefix(session)
-                    .unwrap()
-                    .to_string_lossy()
-                    .into_owned(),
-                native_file_hash(&path)?,
-            );
+            let relative = restore_evidence_key(session, &path)?;
+            checkpoint_manifest_sha256.insert(relative.clone(), native_file_hash(&path)?);
             if original
                 .get("event_n")
                 .and_then(Value::as_u64)
@@ -1159,11 +1169,7 @@ impl NativeJournal {
                 after["inactive"] = Value::Bool(true);
                 let after_sha256 = sha256_hex(&serde_json::to_vec(&after).map_err(json_error)?);
                 checkpoints.push(CheckpointEdit {
-                    path: path
-                        .strip_prefix(session)
-                        .unwrap()
-                        .to_string_lossy()
-                        .into_owned(),
+                    path: relative,
                     original,
                     before_sha256: native_file_hash(&path)?,
                     after_sha256,
@@ -1214,14 +1220,8 @@ impl NativeJournal {
                 };
                 let blob = format!("inverse-{}.bin", sha256_hex(target.path.as_bytes()));
                 atomic_bytes(&directory.join(&blob), bytes)?;
-                target.steps[0].blob_path = Some(
-                    directory
-                        .join(blob)
-                        .strip_prefix(session)
-                        .unwrap()
-                        .to_string_lossy()
-                        .into_owned(),
-                );
+                target.steps[0].blob_path =
+                    Some(restore_evidence_key(session, &directory.join(blob))?);
             }
             Some(evidence)
         } else {
@@ -1307,10 +1307,7 @@ impl NativeJournal {
             }
             let path = entry.path().join("manifest.json");
             actual_manifests.insert(
-                path.strip_prefix(&session)
-                    .unwrap()
-                    .to_string_lossy()
-                    .into_owned(),
+                restore_evidence_key(&session, &path)?,
                 native_file_hash(&path)?,
             );
         }
@@ -1805,8 +1802,9 @@ fn validate_intent(session: &Path, intent: &NativeRestoreIntent) -> io::Result<(
                                 && manifest.get("files").and_then(Value::as_array).is_some_and(
                                     |paths| {
                                         paths.iter().any(|path| {
-                                            path.as_str()
-                                                .is_some_and(|path| Path::new(path) == target)
+                                            path.as_str().is_some_and(|path| {
+                                                checkpoint_names_target(path, &target)
+                                            })
                                         })
                                     },
                                 )
@@ -1945,14 +1943,26 @@ fn set_restore_mode(path: &Path, mode: u32) -> io::Result<()> {
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+        File::open(path)?.sync_all()
     }
     #[cfg(not(unix))]
     {
-        let mut permissions = fs::metadata(path)?.permissions();
+        // Windows FlushFileBuffers needs a writable handle. Keep the same
+        // regular file open while restoring its read-only attribute.
+        let mut options = OpenOptions::new();
+        options.read(true).write(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let file = open_native_regular(path, &mut options)?;
+        let mut permissions = file.metadata()?.permissions();
         permissions.set_readonly(mode & 0o222 == 0);
-        fs::set_permissions(path, permissions)?;
+        file.set_permissions(permissions)?;
+        file.sync_all()
     }
-    File::open(path)?.sync_all()
 }
 
 // Validate the complete checkpoint/receipt schedule independently of mutable
@@ -2065,10 +2075,13 @@ fn validate_transaction_steps(session: &Path, intent: &NativeRestoreIntent) -> i
                     },
                 }
             };
-            checkpoint_targets
-                .entry(target.to_owned())
-                .or_default()
-                .push(desired);
+            #[cfg(windows)]
+            let target = normalize_native_target(Path::new(target))?
+                .to_string_lossy()
+                .into_owned();
+            #[cfg(not(windows))]
+            let target = target.to_owned();
+            add_checkpoint_step(checkpoint_targets.entry(target).or_default(), desired)?;
         }
     }
     let receipt_targets = intent
@@ -2126,19 +2139,40 @@ fn read_regular_bytes(path: &Path) -> io::Result<Vec<u8>> {
 }
 
 fn refuse_storage_targets(session: &Path, plan: &NativeRestorePlan) -> io::Result<()> {
-    let session = fs::canonicalize(session)?;
+    let session = canonical_restore_path(session)?;
     let sessions = session
         .parent()
         .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "native session root is missing"))?;
     let home = sessions
         .parent()
         .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "native home root is missing"))?;
+    #[cfg(windows)]
+    let mut identities = HashSet::new();
     for target in &plan.targets {
         let target = normalize_native_target(Path::new(&target.path))?;
-        if target.starts_with(sessions)
+        #[cfg(windows)]
+        let protected = {
+            use crate::tools::fs::windows_containment::is_contained_in_windows_root;
+            let name = target.to_string_lossy();
+            if !identities.insert(name.to_lowercase()) {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "aliased Windows restore targets",
+                ));
+            }
+            [
+                sessions.to_owned(),
+                home.join("locks"),
+                home.join("MIGRATION.json"),
+            ]
+            .iter()
+            .any(|root| is_contained_in_windows_root(&root.to_string_lossy(), &name))
+        };
+        #[cfg(not(windows))]
+        let protected = target.starts_with(sessions)
             || target.starts_with(home.join("locks"))
-            || target == home.join("MIGRATION.json")
-        {
+            || target == home.join("MIGRATION.json");
+        if protected {
             return Err(io::Error::new(
                 ErrorKind::PermissionDenied,
                 "native restore cannot modify session storage, locks, or migration evidence",
@@ -2161,6 +2195,24 @@ fn restore_fault(boundary: &str) {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[cfg(windows)]
+    #[test]
+    fn restored_file_syncs_after_setting_the_readonly_attribute() {
+        let root = tempdir().unwrap();
+        let file = root.path().join("restored.txt");
+        for (mode, readonly) in [(0o100644, false), (0o100444, true)] {
+            atomic_bytes(&file, b"saved content").unwrap();
+            let writable = fs::metadata(&file).unwrap().permissions();
+            set_restore_mode(&file, mode).unwrap();
+            assert_eq!(fs::read(&file).unwrap(), b"saved content");
+            assert_eq!(
+                fs::metadata(&file).unwrap().permissions().readonly(),
+                readonly
+            );
+            fs::set_permissions(&file, writable).unwrap();
+        }
+    }
 
     fn verified_files_fixture() -> (tempfile::TempDir, NativeJournal, PathBuf) {
         let (root, mut journal, workspace) = mixed_edit_fixture();
@@ -3294,12 +3346,7 @@ mod tests {
                 .env("KEPIK_TEST_NATIVE_RESTORE_FAULT", boundary)
                 .output()
                 .unwrap();
-            assert_eq!(
-                output.status.code(),
-                Some(86),
-                "{boundary}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+            assert_eq!(output.status.code(), Some(86), "{boundary} {output:?}");
             let bytes = fs::read(workspace.join("a")).unwrap();
             let recovery = journal.recover_native_restore().unwrap();
             assert_eq!(
@@ -3333,7 +3380,7 @@ mod tests {
             .env("KEPIK_TEST_NATIVE_RESTORE_FAULT", "after_progress")
             .output()
             .unwrap();
-        assert_eq!(output.status.code(), Some(86));
+        assert_eq!(output.status.code(), Some(86), "{output:?}");
         let session = journal.path.parent().unwrap().to_path_buf();
         let intent: NativeRestoreIntent =
             serde_json::from_slice(&fs::read(session.join(".restore-intent.json")).unwrap())
@@ -3916,6 +3963,27 @@ mod tests {
         (root, journal, workspace, first)
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_restore_refuses_aliased_storage_and_duplicate_targets() {
+        let (home, mut journal, workspace, id) = fixture();
+        let mut plan = journal.plan_restore(id, &workspace).unwrap();
+        let session = journal.path.parent().unwrap();
+        refuse_storage_targets(session, &plan).unwrap();
+        for path in [r"SESSIONS\s\events.jsonl", r"LOCKS\held", "migration.JSON"] {
+            plan.targets[1].path = home.path().join(path).to_string_lossy().into_owned();
+            assert_eq!(
+                refuse_storage_targets(session, &plan).unwrap_err().kind(),
+                ErrorKind::PermissionDenied
+            );
+        }
+        plan.targets[1].path = workspace.join("A").to_string_lossy().into_owned();
+        assert_eq!(
+            refuse_storage_targets(session, &plan).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+    }
+
     fn pending(
         journal: &mut NativeJournal,
         workspace: &Path,
@@ -3977,8 +4045,8 @@ mod tests {
             .plan
             .targets
             .iter()
-            .position(|target| target.path.ends_with("/a"))
-            .unwrap();
+            .position(|target| Path::new(&target.path) == workspace.join("a"))
+            .expect("backup for the exact workspace file");
         assert_eq!(
             fs::read(backup.join(intent.before_blobs[a].as_ref().unwrap())).unwrap(),
             b"external edit"

@@ -69,6 +69,9 @@ fn parse_model(model: &Value) -> Result<CatalogModel, ProviderError> {
         .map(parse_methods)
         .transpose()?;
     let mut capabilities = BTreeMap::new();
+    if let Some(thinking) = model["thinking"].as_bool() {
+        capabilities.insert("thinking".into(), thinking);
+    }
     if let Some(methods) = &generation_methods {
         // These flags describe native content generation and embedding, not
         // other operations such as counting tokens or generating images.
@@ -134,6 +137,19 @@ fn invalid(field: &'static str) -> ProviderError {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn thinking_is_an_optional_fact_not_a_list_of_levels() {
+        for flag in [Some(true), Some(false), None] {
+            let mut item = json!({"name":"models/unlisted"});
+            if let Some(value) = flag {
+                item["thinking"] = json!(value);
+            }
+            let row = parse_model(&item).unwrap();
+            assert_eq!(row.capabilities.get("thinking").copied(), flag);
+            assert_eq!(row.capabilities.len(), usize::from(flag.is_some()));
+        }
+    }
 
     #[test]
     fn preserves_identity_and_metadata_and_uses_advertised_methods() {

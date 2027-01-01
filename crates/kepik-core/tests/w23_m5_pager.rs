@@ -209,7 +209,7 @@ fn pinned_facts_and_keystone_survive_the_tightest_degradation_budget() {
         scratch: &scratch,
         available: 0,
         chars_per_token: 3.0,
-        image_token_estimate: 8_192,
+        media_tokens: Default::default(),
         objective: "objective",
         pin_texts: &empty,
         constraints: &empty,

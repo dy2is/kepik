@@ -8,6 +8,7 @@ pub mod journal;
 pub mod native_journal;
 pub(crate) mod persisted_episode;
 pub mod redaction;
+pub(crate) mod scratch;
 
 pub use journal::{
     CheckpointInspection, CheckpointManifest, Journal, JournalEvent, RestoreRecovery,

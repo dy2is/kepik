@@ -412,7 +412,7 @@ impl RuntimeToolHost {
             .session_dir()
             .join("processes");
         let project = host.fs.workspace_root();
-        let mut sandbox = if access == WorkspaceAccess::MachineCommands {
+        let mut sandbox = if access.uses_windows_host_shell(network) {
             super::sandbox::SandboxConfig::detect_trusted_host(project, home)?
         } else {
             super::sandbox::SandboxConfig::detect(project, home, network)?
@@ -1151,7 +1151,7 @@ impl RuntimeToolHost {
                             end_line.clamp(start_line, hit.covered_end)
                         };
                         let cache_text = format!(
-                            "[Cached in context: {display_path} lines {start_line}-{shown_end} unchanged since ev:{} (covered {}-{}, sha256:{}). Refer directly to that earlier read — do not re-read unless the file changes.]",
+                            "[Cached in context: {display_path} lines {start_line}-{shown_end} unchanged since ev:{} (covered {}-{}, sha256:{}). Reuse visible lines. Read any missing or changed lines again.]",
                             hit.receipt_n,
                             hit.covered_start,
                             hit.covered_end,
@@ -2876,6 +2876,11 @@ fn file_mutation_error(call: &ToolCallEnvelope, error: io::Error) -> ToolResult 
             ToolErrorKind::Constraint,
             format!("{tool} failed before publication; this operation did not change the target: {error}"),
         );
+        if tool == "write" && error.kind() == io::ErrorKind::AlreadyExists {
+            result.text.push_str(
+                ". Read the current file. Use edit for a small change or supply the complete current text in expected. Without expected, write requires an absent or empty file.",
+            );
+        }
         // The receipt verifier accepts a failed mutation as settled only
         // with both this witness and an explicit no-effect execution flag.
         result.executed = false;
@@ -3039,7 +3044,9 @@ fn validate_controlled_arguments(call: &ToolCallEnvelope) -> Result<(), String> 
         "grep" if command::scratch_handle(call).is_some() => {
             validate_builtin_arguments("grep", &call.arguments)?;
             if call.arguments.get("glob").is_some() {
-                return Err("A scratch handle names one retained file. Omit glob.".into());
+                return Err(
+                    "A scratch handle already specifies the retained source. Omit glob.".into(),
+                );
             }
             Ok(())
         }
@@ -3587,6 +3594,98 @@ mod tests {
         sanitize_result(&mut view);
         assert_eq!(view.text, once);
         assert_eq!(std::fs::read_to_string(file).unwrap(), body);
+    }
+
+    #[tokio::test]
+    async fn scratch_grep_episode_index_returns_part_local_read_cursors() {
+        use serde_json::json;
+        let (primary, journal, _workspace) = host();
+        let (other, _other_journal, _other_workspace) = host();
+        let primary = primary.with_read_only_tools();
+        let offload = |tag, body: &str| {
+            let file = journal.lock().unwrap().offload(tag, body).unwrap();
+            format!(
+                "kepik-scratch://{}",
+                file.file_name().unwrap().to_str().unwrap()
+            )
+        };
+        // A 17-row projection consists of a 16-row part and a final row.
+        let first = (0..16)
+            .map(|n| {
+                let text = if n == 15 {
+                    "needle earlier [secret]hidden-detail[/secret]"
+                } else {
+                    "before"
+                };
+                format!("{}\n", json!({"n":n,"text":text}))
+            })
+            .collect::<String>();
+        let last = format!(
+            "{}\n",
+            json!({"n":16,"text":format!("{}needle later", "é".repeat(2010))})
+        );
+        let a = offload("episode-part", &first);
+        let b = offload("episode-part", &last);
+        let index = offload("episode-0-17", &format!("{a}\n{b}"));
+        let search = call(
+            "grep",
+            json!({"path":index,"pattern":"needle|hidden-detail"}),
+        );
+        let found = primary.execute(&search).await;
+        assert_eq!(found.status, ToolStatus::Succeeded, "{found:?}");
+        assert_eq!(found.meta["matches"], 2);
+        assert_eq!(found.meta["files_scanned"], 2);
+        assert_eq!(found.meta["capability_id"], "session:scratch");
+        assert_eq!(found.meta["untrusted"], true);
+        assert_eq!(found.meta["redacted_view"], true);
+        assert_eq!(found.meta["truncated"], false);
+        assert!(!found.text.contains("hidden-detail"));
+        assert!(
+            found
+                .text
+                .contains(&format!("[part {a}]\nline 16, read offset 16:")),
+            "{}",
+            found.text
+        );
+        assert!(
+            found
+                .text
+                .contains(&format!("[part {b}]\nline 1, read offset 2:")),
+            "{}",
+            found.text
+        );
+        let page = primary
+            .execute(&call("read", json!({"path":b,"offset":2,"limit":1})))
+            .await;
+        assert!(page.text.contains("needle later"));
+        let mut read_index = call("read", json!({"path":index}));
+        read_index.id = "read-index".into();
+        let raw = primary.execute(&read_index).await;
+        assert!(raw.text.contains(&format!("{a}\n{b}")));
+        assert!(!raw.text.contains("needle"));
+        let mut limited = call(
+            "grep",
+            json!({"path":index,"pattern":"needle","max_matches":1}),
+        );
+        limited.id = "limited".into();
+        let one = primary.execute(&limited).await;
+        assert_eq!(one.meta["matches"], 1);
+        assert_eq!(one.meta["truncated"], true);
+        assert!(!one.text.contains(&b));
+        assert_eq!(other.execute(&search).await.status, ToolStatus::Rejected);
+        // A changed final part must invalidate the search even if the
+        // first part contained a valid result.
+        let dir = journal.lock().unwrap().session_dir().join("scratch");
+        std::fs::write(
+            dir.join(b.strip_prefix("kepik-scratch://").unwrap()),
+            last.replace("later", "other"),
+        )
+        .unwrap();
+        let mut changed = search;
+        changed.id = "changed".into();
+        let refused = primary.execute(&changed).await;
+        assert_eq!(refused.status, ToolStatus::Rejected);
+        assert!(!refused.text.contains("needle earlier"));
     }
 
     #[tokio::test]
@@ -4226,6 +4325,7 @@ mod tests {
             ),
             ("edit", json!({"path":"a","old_str":"aa","new_str":"value"})),
             ("edit", json!({"path":"a","old_str":"b","new_str":"value"})),
+            ("write", json!({"path":"a","content":"value"})),
             (
                 "write",
                 json!({"path":"a","expected":"aaa","content":"value"}),
@@ -4239,6 +4339,11 @@ mod tests {
             assert!(!result.executed);
             assert_eq!(result.meta["file_publication"], "not_published");
             assert_eq!(std::fs::read_to_string(&target).unwrap(), "baaab");
+            assert_eq!(
+                result.text.contains("absent or empty file"),
+                name == "write"
+            );
+            assert!(!result.text.contains("baaab"));
             let events = journal.lock().unwrap().read_all().unwrap();
             assert_eq!(events.len(), 3);
             assert!(!crate::recover_events(&events)
@@ -5910,9 +6015,8 @@ line-two-v2
             r2.text
         );
         assert!(
-            r2.text.contains(
-                "Refer directly to that earlier read — do not re-read unless the file changes.]"
-            ),
+            r2.text
+                .contains("Reuse visible lines. Read any missing or changed lines again.]"),
             "{}",
             r2.text
         );

@@ -1,8 +1,9 @@
-## Work on files and projects
+## Tasks
 
-- Inspect relevant files and conventions; use tools before guessing. Load a matching skill (`load_skill`) for substantial work.
-- Choose reversible defaults and act. Batch reads and keep edits surgical and idiomatic.
-- Fix root causes structurally across sibling paths. Avoid swallowed errors, fake mocks, dead wrappers, speculative abstractions and stubs (`todo!()`, `unimplemented!()`).
-- Work autonomously to verified completion. Diagnose failures and change approach; stop after 2-3 identical environment or permission blocks.
-- Never mask pipeline exits (`$LASTEXITCODE`; no `Out-String`/`echo` hiding errors) or fake broken assets.
-- Difficulty is not a blocker. If blocked, finish safe work and report what was asked, what you tried, the blocker and the fix.
+- For personal decisions, weigh priorities. Prefer reversible defaults.
+- Use `load_skill` for substantial work when relevant.
+- For file work, inspect relevant files and conventions. Batch reads, reuse evidence and use tools before guessing.
+- Fix root causes structurally. No fake mocks, dead code or stubs (`todo!()`).
+- Never fake assets or hide errors or pipeline exits (`$LASTEXITCODE`).
+- Work autonomously to verified completion. Stop after 2-3 identical access or environment failures.
+- Difficulty is not a blocker. Finish safe work. If blocked, report what was asked, what you tried, the cause and the fix.

@@ -25,6 +25,34 @@ pub struct DiscoveredModels {
     pub detail_endpoint_unsupported: bool,
 }
 
+enum Detail {
+    Found(Value),
+    Unsupported,
+    Transient,
+    Missing,
+}
+
+impl DiscoveredModels {
+    fn record_detail(&mut self, index: usize, detail: Detail) {
+        let model = &mut self.models[index];
+        match detail {
+            Detail::Found(entry) => {
+                merge_missing(model, &entry);
+                model["detail_checked"] = Value::Bool(true);
+            }
+            Detail::Transient => {
+                // This row is eligible for a retry, not a negative cache hit.
+                model["detail_transient"] = Value::Bool(true);
+                self.partial = true;
+            }
+            Detail::Unsupported | Detail::Missing => {
+                model["detail_checked"] = Value::Bool(true);
+                model["detail_failed"] = Value::Bool(true);
+            }
+        }
+    }
+}
+
 impl ProviderClient {
     /// Use the same exact path for discovery and inference, including on
     /// gateways whose prefix is not /v1. Never attach credentials to redirects.
@@ -184,6 +212,12 @@ impl ProviderClient {
                 }
             }
         }
+        // Only a server the person added, at the root of its address, and only
+        // for IDs not seen before.
+        let own_root = root.filter(|_| {
+            source == CatalogSource::Standard && self.exact_chat_base && url.path() == "/v1/models"
+        });
+        let own_root = own_root.filter(|_| !details.is_empty());
         if !details.is_empty() && source == CatalogSource::Ollama {
             let show = root.map(|base| format!("{base}/api/show"));
             // Metadata only. Bound concurrent local work, time and the bytes
@@ -242,88 +276,128 @@ impl ProviderClient {
                 target.path_segments_mut().expect("HTTP base").push(&id);
                 let request = self.client.get(target);
                 async move {
+                    if Instant::now() >= deadline {
+                        return None;
+                    }
                     let mut budget = 512 * 1024;
-                    let data = self.catalog_json(request, &mut budget).await;
-                    (data, 512 * 1024 - budget)
+                    // Bound each attempted ID by the shared deadline. A timed-out
+                    // request can be identified even in the concurrent batch.
+                    let request = self.catalog_json(request, &mut budget);
+                    let detail = match tokio::time::timeout_at(deadline, request).await {
+                        Ok(Ok(raw))
+                            if raw.is_object() && raw["error"].is_null() && raw["id"] == id =>
+                        {
+                            Detail::Found(describe(&id, &raw, &self.api_key, source))
+                        }
+                        Ok(Err(ProviderError::Http {
+                            status: 404 | 405 | 501,
+                            ..
+                        })) => Detail::Unsupported,
+                        Ok(Err(error)) if error.retry_class().is_some() => Detail::Transient,
+                        Err(_) => Detail::Transient,
+                        _ => Detail::Missing,
+                    };
+                    Some((detail, 512 * 1024 - budget))
                 }
             };
             let mut idx = 0;
             let mut saw_success = false;
-            let mut consecutive_failures = 0usize;
+            let mut saw_transient = false;
             while idx < details.len() && !saw_success && remaining > 0 {
                 let (i, ref id, _) = details[idx];
                 idx += 1;
-                let Ok((data, used)) =
-                    tokio::time::timeout_at(deadline, fetch_detail(id.clone())).await
-                else {
-                    idx = details.len();
+                let Some((detail, used)) = fetch_detail(id.clone()).await else {
                     break;
                 };
                 remaining = remaining.saturating_sub(used);
-                match data {
-                    Ok(raw) if raw.is_object() && raw["error"].is_null() && raw["id"] == *id => {
-                        saw_success = true;
-                        let entry = describe(id, &raw, &self.api_key, source);
-                        merge_missing(&mut result.models[i], &entry);
-                        result.models[i]["detail_checked"] = Value::Bool(true);
-                        if let Some(m) = result.models[i].as_object_mut() {
-                            m.remove("detail_failed");
-                        }
-                    }
-                    Err(ProviderError::Http {
-                        status: 404 | 405 | 501,
-                        ..
-                    }) => {
-                        result.detail_endpoint_unsupported = true;
-                        idx = details.len();
-                        break;
-                    }
-                    _ => {
-                        consecutive_failures += 1;
-                        if consecutive_failures >= 3 {
-                            result.detail_endpoint_unsupported = true;
-                            idx = details.len();
-                            break;
-                        }
-                    }
+                if matches!(detail, Detail::Unsupported) {
+                    result.detail_endpoint_unsupported = true;
+                    break;
+                }
+                saw_success = matches!(detail, Detail::Found(_));
+                saw_transient |= matches!(detail, Detail::Transient);
+                if saw_success || matches!(detail, Detail::Transient) {
+                    result.record_detail(i, detail);
+                }
+                if !saw_success && idx >= 3 {
+                    result.detail_endpoint_unsupported = !saw_transient;
+                    break;
                 }
             }
             if saw_success && idx < details.len() && remaining > 0 {
                 let requests = futures_util::stream::iter(details.into_iter().skip(idx))
                     .map(|(index, id, _)| {
-                        let fut = fetch_detail(id.clone());
-                        async move {
-                            let (data, used) = fut.await;
-                            (index, id, data, used)
-                        }
+                        let fut = fetch_detail(id);
+                        async move { (index, fut.await) }
                     })
                     .buffer_unordered(3);
                 futures_util::pin_mut!(requests);
                 while remaining > 0 {
-                    match tokio::time::timeout_at(deadline, requests.next()).await {
-                        Ok(Some((i, id, data, used))) => {
-                            remaining = remaining.saturating_sub(used);
-                            if let Some(raw) = data
-                                .ok()
-                                .filter(|v| v.is_object() && v["error"].is_null() && v["id"] == id)
-                            {
-                                let entry = describe(&id, &raw, &self.api_key, source);
-                                merge_missing(&mut result.models[i], &entry);
-                                result.models[i]["detail_checked"] = Value::Bool(true);
-                                if let Some(m) = result.models[i].as_object_mut() {
-                                    m.remove("detail_failed");
-                                }
-                            } else {
-                                result.models[i]["detail_checked"] = Value::Bool(true);
-                                result.models[i]["detail_failed"] = Value::Bool(true);
-                            }
-                        }
-                        Ok(None) | Err(_) => break,
-                    }
+                    let Some((i, attempt)) = requests.next().await else {
+                        break;
+                    };
+                    let Some((detail, used)) = attempt else {
+                        continue;
+                    };
+                    remaining = remaining.saturating_sub(used);
+                    result.record_detail(i, detail);
                 }
             }
         }
+        if let Some(root) =
+            own_root.filter(|_| !result.partial && result.models.iter().all(is_bare))
+        {
+            let search = self.fill_from_native_lists(root, &mut result.models);
+            let _ = tokio::time::timeout_at(deadline, search).await;
+        }
         Ok(result)
+    }
+
+    /// LiteLLM, LM Studio and Ollama list bare IDs on their OpenAI route and
+    /// keep the facts on a route of their own. Ask each once, at the same
+    /// address, until one knows these IDs.
+    async fn fill_from_native_lists(&self, root: &str, models: &mut [Value]) {
+        let mut fill = |known: &BTreeMap<String, Value>| {
+            let mut found = false;
+            for model in models.iter_mut() {
+                if let Some(facts) = model["id"].as_str().and_then(|id| known.get(id)) {
+                    merge_missing(model, facts);
+                    // Automatic refreshes reuse these facts.
+                    model["detail_checked"] = Value::Bool(true);
+                    if let Some(row) = model.as_object_mut() {
+                        row.remove("detail_failed");
+                    }
+                    found = true;
+                }
+            }
+            found
+        };
+        let mut budget = MAX_MODEL_CATALOG_BYTES;
+        let groups = self.client.get(format!("{root}/model_group/info"));
+        if let Ok(list) = self.catalog_json(groups, &mut budget).await {
+            let rows = list["data"].as_array().into_iter().flatten();
+            let known = rows
+                .filter_map(|raw| {
+                    let id = raw["model_group"].as_str()?;
+                    let facts = describe(id, raw, &self.api_key, CatalogSource::Standard);
+                    Some((id.to_owned(), facts))
+                })
+                .collect();
+            if fill(&known) {
+                return;
+            }
+        }
+        for source in [CatalogSource::LmStudio, CatalogSource::Ollama] {
+            let list = Box::pin(self.discover_chat_models_cached(source, &[], true)).await;
+            let rows = list.map(|list| list.models).unwrap_or_default();
+            let known = rows
+                .into_iter()
+                .filter_map(|row| Some((row["id"].as_str()?.to_owned(), row)))
+                .collect();
+            if fill(&known) {
+                return;
+            }
+        }
     }
 
     async fn catalog_json(
@@ -363,6 +437,21 @@ impl ProviderClient {
     }
 }
 
+/// The service gave the ID and nothing a person or a turn could use.
+fn is_bare(row: &Value) -> bool {
+    [
+        "context_length",
+        "max_input_tokens",
+        "input_modalities",
+        "vision",
+        "tools",
+        "reasoning",
+        "chat",
+    ]
+    .iter()
+    .all(|field| row[*field].is_null())
+}
+
 fn needs_details(row: &Value) -> bool {
     row["chat"] != false
         && (row["context_length"].is_null()
@@ -373,6 +462,13 @@ fn needs_details(row: &Value) -> bool {
 
 fn merge_missing(row: &mut Value, details: &Value) {
     if let (Some(row), Some(extra)) = (row.as_object_mut(), details.as_object()) {
+        // Levels the service lists beat the usual ones assumed from a flag.
+        // They only make sense together, so replace them as a whole.
+        if row.get("reasoning_origin") == Some(&"standard".into())
+            && extra.get("reasoning_origin") == Some(&"reported".into())
+        {
+            row.retain(|key, _| !key.starts_with("reasoning_"));
+        }
         for (key, value) in extra {
             row.entry(key).or_insert_with(|| value.clone());
         }
@@ -454,7 +550,7 @@ fn next_page(base: &reqwest::Url, page: &Value) -> Result<Option<reqwest::Url>, 
 
 fn valid_text(value: &str, max: usize, key: &str) -> bool {
     is_valid_catalog_model_id(value) && value.chars().count() <= max
-        && (key.is_empty() || (value!=key && (key.len()<6 || !value.contains(key))))
+        && !echoes_credential(value, key)
         && !value.chars().any(|c| matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'))
 }
 
@@ -515,13 +611,7 @@ fn ollama_num_ctx(raw: &Value) -> Option<u64> {
     })
 }
 
-pub(super) struct ExtractedLimits {
-    pub context_length: Option<u64>,
-    pub max_input_tokens: Option<u64>,
-    pub max_output_tokens: Option<u64>,
-}
-
-pub(super) fn extract_limits(raw: &Value, ollama_parameters: bool) -> ExtractedLimits {
+pub(super) fn extract_limits(raw: &Value, ollama_parameters: bool) -> ModelLimits {
     let info = &raw["model_info"];
     let top = &raw["top_provider"];
     let limit = &raw["limit"];
@@ -560,6 +650,7 @@ pub(super) fn extract_limits(raw: &Value, ollama_parameters: bool) -> ExtractedL
         &raw["output_token_limit"],
         &raw["outputTokenLimit"],
         &raw["max_new_tokens"],
+        &raw["maximum_output_tokens"],
         &info["max_output_tokens"],
         &limit["output"],
         &limit["max_output_tokens"],
@@ -575,9 +666,18 @@ pub(super) fn extract_limits(raw: &Value, ollama_parameters: bool) -> ExtractedL
         &top["max_tokens"],
     ]);
 
+    // LM Studio also lists the window each copy in memory was started with.
+    // A request can reach any of them.
+    let loaded = raw["loaded_instances"].as_array().and_then(|instances| {
+        instances
+            .iter()
+            .filter_map(|copy| positive_limit(copy["config"].get("context_length")))
+            .min()
+    });
     let explicit_context = ollama_parameters
         .then(|| ollama_num_ctx(raw))
         .flatten()
+        .or(loaded)
         .or_else(|| {
             number(&[
                 &raw["context_length"],
@@ -589,6 +689,7 @@ pub(super) fn extract_limits(raw: &Value, ollama_parameters: bool) -> ExtractedL
                 &raw["max_model_len"],
                 &raw["maxModelLen"],
                 &raw["max_context_window"],
+                &raw["context_window_tokens"],
                 &raw["context"],
                 &limit["context"],
                 &limit["context_length"],
@@ -602,17 +703,19 @@ pub(super) fn extract_limits(raw: &Value, ollama_parameters: bool) -> ExtractedL
                 &top["context_window"],
                 &metadata["context_length"],
                 &metadata["context_window"],
+                // The window a llama.cpp server was started with, before the
+                // longer one its model was trained on.
+                &meta["n_ctx"],
+                &raw["n_ctx"],
+                &info["n_ctx"],
                 &meta["n_ctx_train"],
                 &raw["n_ctx_train"],
-                &raw["n_ctx"],
-                &meta["n_ctx"],
                 &raw["ctx_len"],
                 &raw["max_seq_len"],
                 &raw["max_sequence_length"],
                 &raw["max_position_embeddings"],
                 &raw["max_total_tokens"],
                 &info["n_ctx_train"],
-                &info["n_ctx"],
                 &info["max_seq_len"],
                 &info["max_position_embeddings"],
             ])
@@ -633,14 +736,15 @@ pub(super) fn extract_limits(raw: &Value, ollama_parameters: bool) -> ExtractedL
             .flatten()
     });
 
-    ExtractedLimits {
+    ModelLimits {
         context_length,
         max_input_tokens,
         max_output_tokens,
+        ..Default::default()
     }
 }
 
-fn describe(id: &str, raw: &Value, key: &str, source: CatalogSource) -> Value {
+pub(super) fn describe(id: &str, raw: &Value, key: &str, source: CatalogSource) -> Value {
     let mut entry = serde_json::json!({"id":id});
     let caps = &raw["capabilities"];
     let features = &raw["features"];
@@ -697,12 +801,15 @@ fn describe(id: &str, raw: &Value, key: &str, source: CatalogSource) -> Value {
         list.as_array().is_some_and(|a| {
             a.iter()
                 .filter_map(Value::as_str)
-                .any(|s| names.contains(&s))
+                .any(|s| names.iter().any(|name| name.eq_ignore_ascii_case(s)))
         })
     };
     let params = &raw["supported_parameters"];
     let advertised = |names: &[&str]| -> Option<bool> {
-        if has(caps, names) || has(features, names) || has(params, names) {
+        if [caps, features, &raw["supported_features"], params]
+            .into_iter()
+            .any(|list| has(list, names))
+        {
             Some(true)
         } else {
             None
@@ -773,6 +880,8 @@ fn describe(id: &str, raw: &Value, key: &str, source: CatalogSource) -> Value {
                 "image_input",
                 "supports_vision",
                 "supports_image_input",
+                "supports_image_in",
+                "supportsImageInput",
             ])
             .or_else(|| modality("image"))
             .or_else(|| advertised(&["vision", "image", "image_input"])),
@@ -784,6 +893,7 @@ fn describe(id: &str, raw: &Value, key: &str, source: CatalogSource) -> Value {
                 "video_input",
                 "supports_video",
                 "supports_video_input",
+                "supports_video_in",
             ])
             .or_else(|| modality("video"))
             .or_else(|| advertised(&["video", "video_input"])),
@@ -800,6 +910,20 @@ fn describe(id: &str, raw: &Value, key: &str, source: CatalogSource) -> Value {
             .or_else(|| advertised(&["audio", "audio_input"])),
         ),
         (
+            "file",
+            flag(&[
+                "pdf_input",
+                "supports_pdf_input",
+                "file_input",
+                "supports_file_input",
+            ])
+            .or_else(|| match (modality("file"), modality("pdf")) {
+                (Some(true), _) | (_, Some(true)) => Some(true),
+                (file, _) => file,
+            })
+            .or_else(|| advertised(&["pdf_input", "file_input"])),
+        ),
+        (
             "tools",
             flag(&[
                 "tools",
@@ -810,6 +934,7 @@ fn describe(id: &str, raw: &Value, key: &str, source: CatalogSource) -> Value {
                 "supports_function_calling",
                 "supports_tools",
                 "supports_tool_choice",
+                "supportsTools",
             ])
             .or_else(|| {
                 advertised(&[
@@ -883,6 +1008,10 @@ fn describe(id: &str, raw: &Value, key: &str, source: CatalogSource) -> Value {
         if !list.contains(&"pdf") {
             list.push("pdf");
         }
+    }
+    if let Some(control) = super::chat_reasoning::reported(raw, entry["reasoning"].as_bool()) {
+        entry["reasoning"] = true.into();
+        control.describe(&mut entry);
     }
     if let Some(list) = inputs {
         entry["input_modalities"] = serde_json::json!(list);

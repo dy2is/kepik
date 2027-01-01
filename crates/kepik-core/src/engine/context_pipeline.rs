@@ -15,9 +15,9 @@
 //! # Seat model (no second one)
 //! Classification reads ONLY the shipped `ContextStats` seats and the shipped
 //! text markers: `breakpoints.static_prefix_end`, `breakpoints.
-//! volatile_tail_start`, `evidence.rendered`, `is_work_state_message` and
-//! `starts_with("known:\n")`. Nothing here re-derives a seat model, and
-//! `ContextStats` is not extended.
+//! volatile_tail_start`, `evidence.rendered`, `is_work_state_message`,
+//! `KNOWN_SLOT_PREFIX` and `DEFAULT_RECALL_HEADER`. Nothing here re-derives
+//! a seat model, and `ContextStats` is not extended.
 //!
 //! # Edge choice (recorded)
 //! This file physically lives at `engine/context_pipeline.rs`. F6a2 declared it
@@ -59,6 +59,7 @@
 //! and in `docs/history/kern-python/RUST-PORT-STATUS.md`.
 use crate::memory::context_assembly::{is_work_state_message, ContextStats, KNOWN_SLOT_PREFIX};
 use crate::memory::project_reader::ContextMessage;
+use crate::memory::recall::DEFAULT_RECALL_HEADER;
 use crate::provider::{ChatMessage, ChatToolCall, ProjectedRequest};
 use serde_json::Value;
 
@@ -153,16 +154,18 @@ impl std::error::Error for ProjectionError {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IrSeat {
     /// The frozen tools-text block (`"[]"` when no tools are declared).
-    /// IR role `system`. Never empty, so it always survives.
+    /// IR role `system`. Native tools omit the empty catalog.
     ToolsText,
     /// The genuine system prompt: HOISTED out of `messages` into
     /// `ProjectedRequest.system`. Empty => omitted entirely.
     System,
     /// The content-hashed `<work-anchor>` block. IR role `user`.
     Anchor,
-    /// A volatile-tail harness block (`known:` or the recall block).
-    /// IR role `system`.
+    /// Harness-authored `known:` and legacy tail blocks. IR role `system`.
     TailBlock,
+    /// Historical dialogue and notes retrieved by the recall renderer.
+    /// Preserve the budgeted text, with at most user authority.
+    Recall,
     /// The `<work-state>` tail seat. IR role `user`.
     WorkState,
     /// A shipped dialogue message (`user` / `assistant` / `tool`), including
@@ -182,7 +185,9 @@ impl IrSeat {
         match self {
             IrSeat::System => None,
             IrSeat::ToolsText | IrSeat::TailBlock => Some("system"),
-            IrSeat::Anchor | IrSeat::WorkState | IrSeat::ActiveInstruction => Some("user"),
+            IrSeat::Anchor | IrSeat::Recall | IrSeat::WorkState | IrSeat::ActiveInstruction => {
+                Some("user")
+            }
             IrSeat::History => None, // caller uses the message's own role
         }
     }
@@ -227,7 +232,11 @@ fn is_kept_despite_empty_text(message: &ContextMessage) -> bool {
 /// Only an objective that survived intact as a user message can stand in for
 /// its own anchor. Keep the anchor if pressure removed the original, or if it
 /// contains even one additional constraint, task, or prior-session note.
-fn visible_objective(anchor: &str, history: &[ContextMessage]) -> bool {
+fn visible_objective(
+    anchor: &str,
+    history: &[ContextMessage],
+    original_user: Option<&str>,
+) -> bool {
     let Some((_, body)) = anchor.split_once("\">\n") else {
         return false;
     };
@@ -237,12 +246,27 @@ fn visible_objective(anchor: &str, history: &[ContextMessage]) -> bool {
     else {
         return false;
     };
-    !objective.is_empty()
-        && !objective.contains(['\n', '\r'])
-        && crate::memory::context_engine::anchor_version_is_valid(anchor)
-        && history
-            .iter()
-            .any(|m| m.role == "user" && m.text == objective)
+    if objective.is_empty()
+        || objective.contains(['\n', '\r'])
+        || !crate::memory::context_engine::anchor_version_is_valid(anchor)
+    {
+        return false;
+    }
+    // The anchor flattens whitespace. Compare its entire untruncated
+    // contents against the source, then require that exact original in
+    // history. A later message with different indentation cannot replace it.
+    let original = original_user.unwrap_or(objective);
+    if original != objective
+        && !original
+            .split(crate::memory::pager::is_py_space)
+            .filter(|s| !s.is_empty())
+            .eq(objective.split(' '))
+    {
+        return false;
+    }
+    history
+        .iter()
+        .any(|m| m.role == "user" && m.text == original)
 }
 
 /// Map a projection view plus its assembly report into a provider-neutral
@@ -256,6 +280,16 @@ pub fn map_projection(
     view: &[ContextMessage],
     stats: &ContextStats,
 ) -> Result<ProjectedRequest, ProjectionError> {
+    map_projection_with_source(view, stats, None, None).map(|(projection, _)| projection)
+}
+
+fn map_projection_with_source(
+    view: &[ContextMessage],
+    stats: &ContextStats,
+    original_user: Option<&str>,
+    episode_index: Option<usize>,
+) -> Result<(ProjectedRequest, Option<usize>), ProjectionError> {
+    let mut after_episode = None;
     let static_prefix_end = stats.breakpoints.static_prefix_end;
     let volatile_tail_start = stats.breakpoints.volatile_tail_start;
     // Static seat = the anchor = the last static-prefix block, when the
@@ -302,7 +336,7 @@ pub fn map_projection(
         if is_static_seat
             && view
                 .get(static_prefix_end..volatile_tail_start)
-                .is_some_and(|history| visible_objective(&message.text, history))
+                .is_some_and(|history| visible_objective(&message.text, history, original_user))
         {
             continue;
         }
@@ -343,6 +377,9 @@ pub fn map_projection(
             reasoning: message.thinking.clone(),
             reasoning_signature: message.thinking_signature.clone(),
         });
+        if episode_index == Some(index) && seat == IrSeat::History {
+            after_episode = Some(messages.len());
+        }
         let ir_index = messages.len() - 1;
         if is_static_seat && !cache_breakpoints.contains(&ir_index) {
             cache_breakpoints.push(ir_index);
@@ -362,11 +399,14 @@ pub fn map_projection(
         }
     }
 
-    Ok(ProjectedRequest {
-        system,
-        messages,
-        cache_breakpoints,
-    })
+    Ok((
+        ProjectedRequest {
+            system,
+            messages,
+            cache_breakpoints,
+        },
+        after_episode,
+    ))
 }
 
 /// Classify one projection message's seat from the shipped `ContextStats`
@@ -408,13 +448,23 @@ fn classify_seat(
         if message.text.starts_with(KNOWN_SLOT_PREFIX) {
             return IrSeat::TailBlock;
         }
+        // The native renderer seats a prefix under pressure. The opening
+        // line survives whenever any recalled text does, even if the closing
+        // tag or the evidence seat has been dropped.
+        if let Some((DEFAULT_RECALL_HEADER, _)) = message
+            .text
+            .strip_prefix('<')
+            .and_then(|text| text.split_once(">\n"))
+        {
+            return IrSeat::Recall;
+        }
         // The evidence seat is a projection `user` message at exactly
         // `volatile_tail_start` when rendered: passthrough, NOT a tail block
         // (its text is neither `<work-state>` nor `known:`).
         if index == volatile_tail_start && stats.evidence.rendered {
             return IrSeat::History;
         }
-        // The recall block (and any other surviving tail harness text).
+        // Preserve the legacy role for unrecognized tail harness text.
         return IrSeat::TailBlock;
     }
     IrSeat::History
@@ -567,6 +617,8 @@ pub(crate) mod fixture {
                 micro_compact: Default::default(),
                 micro_note: None,
                 rungs: vec![],
+                omitted_input_media_n: None,
+                input_image_omission: None,
                 banner: None,
                 anchor_dropped: false,
                 pins_survive: true,
@@ -625,6 +677,33 @@ mod tests {
     }
 
     #[test]
+    fn handoff_position_follows_real_episode_through_provider_omissions() {
+        let mut view = scenario_view();
+        let stats = scenario_stats();
+        // One earlier user message deliberately imitates the pager markup.
+        let fake = "<historical-episodes index='unrelated'>".to_owned();
+        view[4].text = fake;
+        view[8].text = "<historical-episodes index='journal'>".to_owned();
+        let (plain, slot) = map_projection_with_source(&view, &stats, None, None).unwrap();
+        assert_eq!(slot, None);
+        let (bound, slot) = map_projection_with_source(&view, &stats, None, Some(8)).unwrap();
+        assert_eq!(plain, bound);
+        assert_eq!(slot, Some(8));
+        assert_eq!(bound.messages[slot.unwrap() - 1].content, view[8].text);
+        view[0].text.clear();
+        let (mapped, slot) = map_projection_with_source(&view, &stats, None, Some(8)).unwrap();
+        assert_eq!(slot, Some(7));
+        assert_eq!(mapped.messages[slot.unwrap() - 1].content, view[8].text);
+        view[8].text.clear();
+        assert_eq!(
+            map_projection_with_source(&view, &stats, None, Some(8))
+                .unwrap()
+                .1,
+            None
+        );
+    }
+
+    #[test]
     fn visible_objective_replaces_only_an_exact_single_purpose_anchor() {
         let mut view = scenario_view();
         let stats = scenario_stats();
@@ -657,6 +736,49 @@ mod tests {
         let folded = map_projection(&view, &stats).unwrap();
         assert_eq!(folded.messages[1].content, view[2].text);
         assert_eq!(folded.cache_breakpoints, [1, 7]);
+    }
+
+    #[test]
+    fn normalized_objective_requires_the_original_user_formatting() {
+        let mut view = scenario_view();
+        let stats = scenario_stats();
+        let original = "if ready:\n    print(\"A  B\")";
+        let flattened = "if ready: print(\"A B\")";
+        let anchor = |body: &str| crate::memory::context_engine::render_anchor(body, 1200).0;
+        view[2].text = anchor(&format!("objective: {flattened}"));
+        view[4].text = original.into();
+        // A mapper without source provenance must not guess from whitespace.
+        assert_eq!(
+            map_projection(&view, &stats).unwrap().cache_breakpoints,
+            [1, 7]
+        );
+        let map = |view: &[ContextMessage]| {
+            map_projection_with_source(view, &stats, Some(original), None)
+                .unwrap()
+                .0
+        };
+        let projected = map(&view);
+        assert_eq!(projected.cache_breakpoints, [6]);
+        assert_eq!(projected.messages[2].content, original);
+        assert_eq!(projected.messages[6].content, "second question");
+
+        // A later goal can equal the rendered anchor while the original
+        // formatted user row is no longer visible.
+        view[8].text = flattened.into();
+        let both = map(&view);
+        assert_eq!(both.messages[2].content, original);
+        assert_eq!(both.messages[6].content, flattened);
+        view[4].text = "if ready:\n\tprint(\"A  B\")".into();
+        assert_eq!(map(&view).cache_breakpoints, [1, 7]);
+
+        view[4].text = original.into();
+        for body in [
+            "objective: if ready: print…",
+            "objective: if ready: print(\"A B\")\nconstraints (user):\n- keep data",
+        ] {
+            view[2].text = anchor(body);
+            assert_eq!(map(&view).cache_breakpoints, [1, 7]);
+        }
     }
 
     #[test]
@@ -965,6 +1087,180 @@ mod tests {
         assert_eq!(ev.role, "user", "evidence passthrough must be user");
     }
 
+    #[test]
+    fn borrowed_workstate_matches_the_probe_for_every_snapshot_prefix() {
+        use crate::memory::workstate_projection::TaskProjection;
+        use serde_json::json;
+
+        let rows = vec![
+            Value::Null,
+            json!({"kind":["objective"], "text":"Not an objective", "n":-1}),
+            json!({"kind":"user", "n":900, "text":"Compare the documents", "media":[{"data":"ignored"}]}),
+            json!({"kind":"wstate", "n":900, "ts":42, "conflicts":3, "pending":true, "ignored":[]}),
+            json!({"kind":"task", "op":"replace", "n":"bogus", "ts":true,
+                "items":[{"id":"t7","text":"Check consistency","status":"pending"}]}),
+            json!({"kind":"todo", "n":0, "items":[]}),
+            json!({"kind":"todo", "items":[{"id":"t7","text":"Check consistency"}],
+                "notes":[{"id":1,"kind":"constraint","text":"Keep the original."}]}),
+            json!({"kind":"action", "name":"exec", "call_id":"c",
+                "arguments":{"cmd":"fixture", "n":5, "kind":"nested", "ts":7}}),
+            json!({"kind":"effect_started", "call_id":"c"}),
+            json!({"kind":"tool_result","n":1234,"call_id":"c","status":"failed","exit_code":2,"text":"fixture failure"}),
+            json!({"kind":"attempt", "tool":"exec", "fp":"outside"}),
+            json!({"kind":"attempt", "tool":"exec", "fp":"inside"}),
+            json!(["ignored", "but still occupies a live slot"]),
+        ];
+        let snapshot = ContextJournalSnapshot::without_episodes(rows, "events.jsonl");
+        let rows = snapshot.raw_events();
+        let probe = to_native_events(rows);
+        for end in 0..=rows.len() {
+            let actual = TaskProjection::reduce_snapshot(&rows[..end]).unwrap();
+            let expected = TaskProjection::reduce(&probe[..end]).unwrap();
+            assert_eq!(actual, expected, "prefix of {end} rows");
+            assert_eq!(actual.watermark, end as u64);
+        }
+        let task = TaskProjection::reduce_snapshot(rows).unwrap();
+        assert_eq!(task.objective_ev, 2);
+        assert_eq!(task.last_census.len(), 2);
+        assert_eq!(task.conflicts, 3);
+        assert_eq!(task.tasks["t7"].text, "Check consistency");
+        assert_eq!(task.notes["1"].kind, "constraint");
+        assert_eq!(task.attempts["a1"].evs, [9]);
+        assert_eq!(task.attempts["a1"].exit_code, Some(2));
+        assert_eq!(task.attempts["a2"].sigs_src, "rehydrated");
+        assert_eq!(task.attempts["a3"].sigs_src, "live");
+    }
+
+    #[test]
+    fn native_workstate_keeps_payload_timestamps_and_rejects_sparse_tails() {
+        use crate::memory::workstate_projection::TaskProjection;
+        use serde_json::json;
+
+        let mut events = to_native_events(&[
+            json!({"kind":"wstate", "ts":7}),
+            json!({"kind":"user", "text":"next"}),
+        ]);
+        events[0].payload.insert("ts".into(), json!(99));
+        let mut task = TaskProjection::reduce(&events[..1]).unwrap();
+        assert!(task.last_census.contains_key("ts"));
+        events[1].seq = 2;
+        let error = task.reduce_tail(&events[1..]).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(task.watermark, 1);
+        assert!(task.objective.is_empty());
+    }
+
+    #[test]
+    fn native_recall_keeps_folded_user_decision_out_of_system_messages() {
+        use crate::memory::workstate_projection::TaskProjection;
+        use serde_json::json;
+
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let cwd = root.path().join("cwd");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir(&cwd).unwrap();
+        let memory = MemoryStore::open(&home, &cwd).unwrap();
+        let events = [
+            json!({"n":1,"kind":"objective","text":"Keep the release stable."}),
+            json!({"n":2,"kind":"user","text":"Decided to use port 8080 for the staging deploy."}),
+            json!({"n":3,"kind":"assistant","text":"Noted."}),
+            json!({"n":4,"kind":"episode","start":2,"end":4,"text":"Earlier work."}),
+            json!({"n":5,"kind":"user","text":"Which staging deploy port did we decide to use?"}),
+        ];
+        let task = TaskProjection::reduce(&to_native_events(&events)).unwrap();
+        let (projection, stats) = ContextAssembler::new()
+            .assemble_with_native_tools(AssembleInputs {
+                events: &events,
+                task: &task,
+                memory: &memory,
+                known: KnownState::default(),
+                scratch: &JournalScratch::default(),
+                staged: None,
+                profile: &ModelProfile {
+                    window: 18432,
+                    default_max_output: 1024,
+                    chars_per_token: Some(3.0),
+                    model: "",
+                },
+                settings: &AssemblySettings {
+                    tools: &[],
+                    system: "Keep the user's current instruction in scope.",
+                    turn_id: "t2",
+                    now: 1_700_000_000.0,
+                    sid: "recall-authority",
+                    prior_session: "",
+                    constraints: &[],
+                    render: Default::default(),
+                    strict_memory: false,
+                    tool_budget: None,
+                    pressure: Default::default(),
+                    recall: Default::default(),
+                    journal_path: None,
+                    slate: Default::default(),
+                },
+            })
+            .unwrap();
+        let view = projection.messages();
+        let recall = view
+            .iter()
+            .find(|row| row.text.starts_with("<recalled memory"))
+            .expect("a folded user decision remains retrievable");
+        assert_eq!(
+            recall.role, "system",
+            "pure projection keeps its cache seats"
+        );
+        assert!(recall.text.contains("port 8080"));
+        let request = map_projection(&view, &stats).unwrap();
+        assert!(!request.system.contains("8080"));
+        let roles: Vec<_> = request
+            .messages
+            .iter()
+            .filter(|message| message.content == recall.text)
+            .map(|message| message.role.as_str())
+            .collect();
+        assert_eq!(roles, ["user"], "send the budgeted recall exactly once");
+    }
+
+    #[test]
+    fn native_recall_precedes_stale_evidence_classification_and_preserves_cache_seats() {
+        let mut view = scenario_view();
+        let stats = scenario_stats();
+        let header = format!("<{DEFAULT_RECALL_HEADER}>\n");
+        let partial = format!("{header}- [event:2] [episodic] Use the old");
+        // A quotation in the history does not identify a recall seat.
+        view[7].text.clone_from(&partial);
+        let baseline = map_projection(&view, &stats).unwrap();
+        let mut recall = view[10].clone();
+        recall.text = partial.clone();
+        view.insert(11, recall);
+        for dropped in [false, true] {
+            if dropped {
+                // Pressure removed evidence and Known but left the flag set.
+                view.drain(9..11);
+            }
+            let request = map_projection(&view, &stats).unwrap();
+            assert_eq!(request.cache_breakpoints, baseline.cache_breakpoints);
+            let last = *request.cache_breakpoints.last().unwrap();
+            assert_eq!(request.messages[..=last], baseline.messages[..=last]);
+            let roles: Vec<_> = request
+                .messages
+                .iter()
+                .filter(|row| row.content == partial)
+                .map(|row| row.role.as_str())
+                .collect();
+            assert_eq!(roles, ["assistant", "user"]);
+            if !dropped {
+                let known = request
+                    .messages
+                    .iter()
+                    .find(|row| row.content.starts_with(KNOWN_SLOT_PREFIX))
+                    .unwrap();
+                assert_eq!(known.role, "system");
+            }
+        }
+    }
+
     // ---- M7: the assembled prefix stays byte-identical across tail changes ----
 
     #[test]
@@ -1093,6 +1389,7 @@ use crate::memory::pager::ScratchWriter;
 use crate::memory::project_writer::{RememberNote, StagedProjectMemory};
 use crate::memory::promotion::{apply_fold_promotions, PromotionOutcome};
 use crate::memory::MemoryStore;
+#[cfg(test)]
 use crate::native_journal::NativeEvent;
 
 /// Errors the assembly pipeline itself can raise (distinct from the pure
@@ -1133,26 +1430,136 @@ impl From<std::io::Error> for AssemblyError {
 /// The daemon resolves a limit for the active model and route. An explicit
 /// operator override takes precedence, and a fallback is never a model claim.
 #[derive(Debug, Clone, Copy)]
-enum ContextWindow {
+pub(super) enum ContextWindow {
     Environment(u64),
     Model(u64),
+    Input { tokens: u64, shared: Option<u64> },
     Fallback,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct RequestReserve {
+    pub output: Option<u64>,
+    pub replay: u64,
+    pub media: crate::context_budget::MediaTokens,
+}
+
+impl From<Option<u64>> for RequestReserve {
+    fn from(output: Option<u64>) -> Self {
+        Self {
+            output,
+            replay: 0,
+            media: Default::default(),
+        }
+    }
+}
+
 impl ContextWindow {
-    fn tokens(self) -> u64 {
+    fn environment() -> Option<Self> {
+        std::env::var("KEPIK_CONTEXT_WINDOW")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .map(|value| Self::Environment(value.max(2048)))
+    }
+
+    fn from_catalog(limits: crate::provider::ModelLimits) -> Self {
+        match limits.window() {
+            None => Self::Fallback,
+            Some(n) if limits.max_input_tokens == Some(n) => Self::Input {
+                tokens: n.max(2048),
+                shared: limits.context_length.filter(|w| *w > 0),
+            },
+            Some(n) => Self::Model(n.max(2048)),
+        }
+    }
+
+    pub(super) fn for_chat(limits: crate::provider::ModelLimits) -> Self {
+        Self::environment().unwrap_or_else(|| Self::from_catalog(limits))
+    }
+
+    pub(super) fn tokens(self) -> u64 {
         match self {
-            Self::Environment(n) | Self::Model(n) => n,
+            Self::Environment(n) | Self::Model(n) | Self::Input { tokens: n, .. } => n,
             Self::Fallback => 32_768,
         }
     }
 
-    fn source(self) -> &'static str {
+    pub(super) fn source(self) -> &'static str {
         match self {
             Self::Environment(_) => "environment",
-            Self::Model(_) => "model",
+            Self::Model(_) | Self::Input { .. } => "model",
             Self::Fallback => "fallback",
         }
+    }
+
+    /// The shared allowance calculator already keeps its safety margin.
+    /// Reserve output only where it competes with the input allowance.
+    pub(super) fn output_reserve(self, desired: u64) -> u64 {
+        match self {
+            Self::Input {
+                tokens,
+                shared: Some(total),
+            } => desired.saturating_sub(total.saturating_sub(tokens)),
+            Self::Input { shared: None, .. } => 0,
+            _ => desired,
+        }
+    }
+
+    pub(super) fn input_room(self, output: Option<u64>) -> u64 {
+        let (window, max_output) = self.for_assembly(output.into());
+        crate::context_budget::input_allowance(window, max_output).map_or(0, |(_, room)| room)
+    }
+
+    /// The projection can drop whole reasoning batches. Only their unused
+    /// reservation can fund a history card. Do not spend room earmarked for
+    /// output, a surviving batch or a smaller economic target.
+    pub(super) fn handoff_allowance(
+        self,
+        reserve: RequestReserve,
+        assembled: u64,
+        target: Option<u64>,
+        returned: u64,
+    ) -> u64 {
+        let unused = reserve.replay.saturating_sub(returned);
+        if unused == 0 {
+            return assembled;
+        }
+        assembled
+            .saturating_add(unused)
+            .min(self.input_room(reserve.output).saturating_sub(returned))
+            .min(target.unwrap_or(u64::MAX))
+            .max(assembled)
+    }
+
+    pub(super) fn replay_reserve(self, output: Option<u64>, tokens: u64) -> u64 {
+        let room = self.input_room(output);
+        // Keep stable buckets without rounding a small exchange to 4K.
+        let step = (room / 8)
+            .checked_next_power_of_two()
+            .unwrap_or(4096)
+            .clamp(1, 4096);
+        tokens
+            .div_ceil(step)
+            .saturating_mul(step)
+            .min(room / 4)
+            .min(room.saturating_sub(1024))
+    }
+
+    /// Replay spends input even on routes with separate output limits.
+    /// Shrinking the window can also lower the one-third output cap. In
+    /// that case leave at most two thirds of the reduced window for input.
+    pub(super) fn for_assembly(self, reserve: RequestReserve) -> (u64, u64) {
+        let output = self.output_reserve(crate::context_budget::default_max_output(
+            crate::provider::NATIVE_DEFAULT_OUTPUT_TOKENS,
+            reserve.output,
+        ));
+        let window = self.tokens();
+        if reserve.replay == 0 {
+            return (window, output);
+        }
+        let reduced = window.saturating_sub(reserve.replay);
+        let room = reduced.saturating_sub(output.min(window / 3));
+        (reduced.min(room.saturating_add(room / 2)).max(2048), output)
     }
 }
 
@@ -1160,9 +1567,11 @@ impl ContextWindow {
 /// Fully owned (no borrows): the engine holds it across `.await` points.
 #[derive(Debug, Clone)]
 pub struct PreparedContext {
-    window: ContextWindow,
+    pub(super) window: ContextWindow,
     /// The mapped provider-neutral request (genuine system hoisted, IR roles).
     pub projection: ProjectedRequest,
+    /// Provider position after the synthesized historical episode, if it survived.
+    pub(super) after_episode: Option<usize>,
     /// The assembly report the projection was mapped from (seat breakpoints).
     pub stats: ContextStats,
     #[cfg(test)]
@@ -1381,6 +1790,7 @@ struct PipelineState {
     /// Live per-turn budget counters published by the engine before each
     /// assembly (`None` until the first engine iteration sets them).
     turn_budget: Option<crate::memory::slate_legacy::TurnBudgetView>,
+    reserve_history: bool,
     /// Observability seam (F6a3 RED 5): how many assembly passes ran.
     assemble_calls: u64,
     /// Test-only deterministic assembly failure arm.
@@ -1484,11 +1894,7 @@ impl ContextPipeline {
         // catalog lookup is the F6a1-recorded deviation (ModelProfile.model
         // stays &'static; the spine leaks the session's model name ONCE, the
         // probe precedent).
-        let env_window = std::env::var("KEPIK_CONTEXT_WINDOW")
-            .ok()
-            .and_then(|raw| raw.trim().parse::<u64>().ok())
-            .map(|value| value.max(2048));
-        let window = env_window.map_or(ContextWindow::Fallback, ContextWindow::Environment);
+        let window = ContextWindow::environment().unwrap_or(ContextWindow::Fallback);
         let (mut target_input_tokens, target_from_env) = resolve_target_input_tokens_with_origin(
             std::env::var("KEPIK_CONTEXT_TARGET_INPUT_TOKENS").ok(),
         );
@@ -1511,6 +1917,7 @@ impl ContextPipeline {
                 local_endpoint: false,
                 file_slate: None,
                 turn_budget: None,
+                reserve_history: false,
                 assemble_calls: 0,
                 #[cfg(test)]
                 fail_assembly: false,
@@ -1537,10 +1944,11 @@ impl ContextPipeline {
         turn_id: &str,
         tools: &[Value],
         system: &str,
-        max_output_tokens: Option<u64>,
+        reserve: impl Into<RequestReserve>,
         journal: Option<&super::journal_port::SessionJournal>,
         route: RouteIdentity<'_>,
     ) -> Result<PreparedContext, AssemblyError> {
+        let reserve = reserve.into();
         let mut guard = self
             .state
             .lock()
@@ -1553,12 +1961,12 @@ impl ContextPipeline {
             ));
         }
         // O-2 boundary encoding lives in the consolidation helper
-        // (`consolidation_inputs`); the journal events reach the assembler in
-        // their exact durable encoding via the probe converter (T9).
-        let native = to_native_events(snapshot.raw_events());
-        let task = crate::memory::workstate_projection::TaskProjection::reduce(&native).map_err(
-            |error| AssemblyError::Structure(format!("task projection failed: {error}")),
-        )?;
+        // (`consolidation_inputs`). Borrow the original rows before episode
+        // filtering, without duplicating media or large tool results.
+        let task = crate::memory::workstate_projection::TaskProjection::reduce_snapshot(
+            snapshot.raw_events(),
+        )
+        .map_err(|error| AssemblyError::Structure(format!("task projection failed: {error}")))?;
         // History, the evidence cutoff, and pressure all receive this same
         // admissible view. Neither spill bytes nor episode prose feed WorkState.
         let ContextJournalProjection {
@@ -1568,7 +1976,7 @@ impl ContextPipeline {
         } = snapshot.into_projection();
         // These display fields never travel as generic assistant messages.
         // Exclude them before budgeting, including in older cumulative journals.
-        // Native provider replay remains bound to its own tool batches.
+        // The provider client returns the reasoning of the current turn itself.
         for event in &mut events {
             if event["kind"] == "assistant" {
                 if let Some(fields) = event.as_object_mut() {
@@ -1581,6 +1989,7 @@ impl ContextPipeline {
         // content address for recovery. Never replace that source with an index.
         let scratch = JournalScratch {
             journal,
+            names: Default::default(),
             persisted: !gaps.is_empty()
                 || events
                     .iter()
@@ -1621,9 +2030,11 @@ impl ContextPipeline {
                 }),
             tool_budget: None,
             pressure: PressureSettings {
+                reserve_history: guard.reserve_history,
                 target_input_tokens: guard.target_input_tokens,
                 cache_read_price: cache_estimates.1,
                 cache_observed_ratio: cache_estimates.0,
+                media_tokens: reserve.media,
                 ..PressureSettings::default()
             },
             recall: RecallSettings::default(),
@@ -1634,9 +2045,10 @@ impl ContextPipeline {
             },
         };
         let chars_per_token = crate::context_budget::resolve_chars_per_token(None);
+        let (window, default_max_output) = guard.window.for_assembly(reserve);
         let profile = ModelProfile {
-            window: guard.window.tokens(),
-            default_max_output: crate::context_budget::default_max_output(8192, max_output_tokens),
+            window,
+            default_max_output,
             chars_per_token: Some(chars_per_token),
             model: intern_model_name(route.model),
         };
@@ -1683,12 +2095,32 @@ impl ContextPipeline {
                 }
             }
         }
+        // WorkState numbers the original snapshot by position. Rejected
+        // episodes can shift positions in the admissible projection.
+        let original_user = usize::try_from(task.objective_ev)
+            .ok()
+            .and_then(|index| events.get(index))
+            .filter(|row| gaps.is_empty() && row["kind"] == "user")
+            .and_then(|row| row["text"].as_str())
+            .filter(|text| text.trim_matches(crate::memory::pager::is_py_space) == task.objective);
         stats.gaps.extend(gaps);
         if let Some(note) = staging_note {
             stats.gaps.push(note);
         }
-        let projection = map_projection(&view.messages(), &stats)?;
+        // The native API sends the schemas separately. Keep the static seat
+        // for classification and let the mapper skip its empty placeholder
+        // before it derives cache indices. A user's literal "[]" is data.
+        let mut messages = view.messages();
+        if let Some(tools) = messages
+            .first_mut()
+            .filter(|m| m.text == "[]" && m.role == "system")
+        {
+            tools.text.clear();
+        }
+        let (projection, after_episode) =
+            map_projection_with_source(&messages, &stats, original_user, view.episode_index)?;
         Ok(PreparedContext {
+            after_episode,
             window: guard.window,
             projection,
             stats,
@@ -1730,16 +2162,20 @@ impl ContextPipeline {
         }
     }
 
-    /// Zero means unknown for this route, even after a known model. Preserve
-    /// an operator override independently of what the daemon resolves.
+    #[cfg(test)]
     pub(crate) fn set_catalog_window(&self, window: u64) {
+        self.set_catalog_limits(crate::provider::ModelLimits {
+            context_length: Some(window),
+            ..Default::default()
+        });
+    }
+
+    /// Keep a pinned context override across selections, but clear all
+    /// previous route information on a switch to an unknown provider.
+    pub(crate) fn set_catalog_limits(&self, limits: crate::provider::ModelLimits) {
         if let Ok(mut guard) = self.state.lock() {
             if !matches!(guard.window, ContextWindow::Environment(_)) {
-                guard.window = if window == 0 {
-                    ContextWindow::Fallback
-                } else {
-                    ContextWindow::Model(window.max(2048))
-                };
+                guard.window = ContextWindow::from_catalog(limits);
             }
             guard.recompute_default_target();
         }
@@ -1763,9 +2199,11 @@ impl ContextPipeline {
     pub(crate) fn set_turn_budget_view(
         &self,
         view: Option<crate::memory::slate_legacy::TurnBudgetView>,
+        reserve_history: bool,
     ) {
         if let Ok(mut guard) = self.state.lock() {
             guard.turn_budget = view;
+            guard.reserve_history = reserve_history;
         }
     }
 
@@ -1803,6 +2241,7 @@ impl ContextPipeline {
 #[derive(Default)]
 struct JournalScratch<'a> {
     journal: Option<&'a super::journal_port::SessionJournal>,
+    names: std::cell::RefCell<crate::storage::scratch::ScratchNames>,
     persisted: bool,
 }
 
@@ -1861,7 +2300,9 @@ impl ScratchWriter for JournalScratch<'_> {
                 return Some(format!("kepik-scratch://{expected_name}"));
             }
         }
-        let path = journal.offload(tag, content).ok()?;
+        let path = journal
+            .offload_with_names(tag, content, Some(&mut self.names.borrow_mut()))
+            .ok()?;
         // Verify the actual bytes, not merely the pager's size floor (the
         // rehearsal-writer pattern): a same-size corrupt file must never
         // produce a pointer.
@@ -1941,8 +2382,6 @@ impl ScratchWriter for EpisodeRehearsalScratch<'_> {
     }
 }
 
-/// The probe's exact `Value` → `NativeEvent` converter (T9): one shape, so
-/// the spine's task projection reads the same bytes the probe corpus does.
 fn intern_model_name(model: &str) -> &'static str {
     if model.is_empty() {
         return "";
@@ -1960,6 +2399,8 @@ fn intern_model_name(model: &str) -> &'static str {
     leaked
 }
 
+/// The probe's original converter (T9), retained as the comparison oracle.
+#[cfg(test)]
 fn to_native_events(values: &[Value]) -> Vec<NativeEvent> {
     values
         .iter()
@@ -2450,13 +2891,121 @@ mod scratch_writer_tests {
         );
     }
 
+    #[tokio::test]
+    async fn scratch_grep_episode_index_from_recursive_fold() {
+        use crate::memory::context_assembly::{deterministic_episode, FoldSpan};
+        use crate::provider::ToolCall;
+        use crate::tools::{RuntimeToolHost, ToolHost, ToolStatus};
+        use std::sync::{Arc, Mutex};
+
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let journal = SessionJournal::Flat(Journal::new(home.path(), "fold").unwrap());
+        let writer = JournalScratch {
+            journal: Some(&journal),
+            ..Default::default()
+        };
+        // The previous fold is skipped. The remaining 17 rows form two
+        // parts even though the nonzero span covers 18 sequence numbers.
+        let events: Vec<_> = (5..23)
+            .map(|n| match n {
+                21 => serde_json::json!({"n":n,"kind":"episode","text":"old marker"}),
+                22 => serde_json::json!({"n":n,"kind":"user",
+                    "text":format!("new marker\nTag: first\n{}\nTag: last", "é ".repeat(2_100))}),
+                _ => serde_json::json!({"n":n,"kind":"user","text":"earlier"}),
+            })
+            .collect();
+        let span = FoldSpan {
+            start: 5,
+            end: 23,
+            event_count: events.len(),
+        };
+        let source = deterministic_episode(&events, &span, &writer, 4)
+            .unwrap()
+            .source;
+        assert!(source.starts_with("kepik-scratch://episode-5-23-"));
+        let packed = deterministic_episode(
+            &events,
+            &span,
+            &JournalScratch {
+                journal: Some(&journal),
+                persisted: true,
+                ..Default::default()
+            },
+            4,
+        )
+        .unwrap()
+        .source;
+        let SessionJournal::Flat(flat) = journal else {
+            unreachable!()
+        };
+        let host = RuntimeToolHost::new(Arc::new(Mutex::new(flat)), workspace.path(), "fold")
+            .unwrap()
+            .with_read_only_tools();
+        let call = |id: &str, name: &str, arguments| ToolCall {
+            id: id.into(),
+            name: name.into(),
+            arguments,
+            provider_index: 0,
+            args_repaired: false,
+            error: None,
+            provider_id: None,
+        };
+        let found = host
+            .execute(&call(
+                "fold-search",
+                "grep",
+                serde_json::json!({"path":source,"pattern":"marker"}),
+            ))
+            .await;
+        assert_eq!(found.status, ToolStatus::Succeeded, "{found:?}");
+        assert_eq!(found.meta["files_scanned"], 2);
+        assert_eq!(found.meta["matches"], 1);
+        assert!(found.text.contains("[part kepik-scratch://episode-part-"));
+        assert!(found.text.contains("line 1, read offset 1:"));
+        assert!(found.text.contains("new marker"));
+        assert!(!found.text.contains("old marker"));
+
+        // JSONL parts and compact JSON arrays both encode a multi-page
+        // document on one physical line. Follow the actual returned handle.
+        for (id, path, files) in [("index", source, 2), ("packed", packed, 1)] {
+            let hits = host
+                .execute(&call(
+                    id,
+                    "grep",
+                    serde_json::json!({"path":path,"pattern":"Tag: "}),
+                ))
+                .await;
+            assert_eq!(hits.status, ToolStatus::Succeeded, "{hits:?}");
+            assert_eq!(hits.meta["files_scanned"], files);
+            assert_eq!(hits.meta["matches"], 2);
+            assert_eq!(hits.meta["truncated"], false);
+            assert!(hits.text.contains("Tag: first") && hits.text.contains("Tag: last"));
+            assert!(hits.text.contains("line 1, read offset 3:"));
+            let handle = hits
+                .text
+                .lines()
+                .find_map(|line| line.strip_prefix("[part ")?.strip_suffix(']'))
+                .unwrap_or(&path);
+            let page = host
+                .execute(&call(
+                    &format!("read-{id}"),
+                    "read",
+                    serde_json::json!({"path":handle,"offset":3,"limit":1}),
+                ))
+                .await;
+            assert_eq!(page.status, ToolStatus::Succeeded, "{page:?}");
+            assert!(page.text.contains("Tag: last") && !page.text.contains("Tag: first"));
+        }
+    }
+
     #[test]
     fn episode_prefixes_reuse_verified_parts_and_keep_older_sources_readable() {
         let home = tempfile::tempdir().unwrap();
         let journal = SessionJournal::Flat(Journal::new(home.path(), "s-parts").unwrap());
         let writer = JournalScratch {
             journal: Some(&journal),
-            persisted: false,
+            ..Default::default()
         };
         let path = |token: &str| {
             journal
@@ -2505,6 +3054,7 @@ mod scratch_writer_tests {
         let persisted = JournalScratch {
             journal: Some(&journal),
             persisted: true,
+            ..Default::default()
         };
         let canonical = persisted
             .episode_source("episode-0-65", &rows[..65])
@@ -2528,12 +3078,71 @@ mod scratch_writer_tests {
     }
 
     #[test]
+    fn scratch_projection_reuses_aliases_in_one_scan_and_checks_each_read() {
+        let home = tempfile::tempdir().unwrap();
+        let journal = SessionJournal::Flat(Journal::new(home.path(), "s1").unwrap());
+        let initial = journal.offload("deg4", "body").unwrap();
+        let writer = JournalScratch {
+            journal: Some(&journal),
+            ..Default::default()
+        };
+        let original = format!(
+            "kepik-scratch://{}",
+            initial.file_name().unwrap().to_str().unwrap()
+        );
+        assert_eq!(writer.offload("t1", "body"), Some(original.clone()));
+        let mut tokens = Vec::new();
+        for n in 2..82 {
+            let text = format!("tool output {n}");
+            let saved = writer.offload(&format!("t{n}"), &text).unwrap();
+            assert_eq!(
+                writer.offload(&format!("deg{n}"), &text),
+                Some(saved.clone())
+            );
+            tokens.push(saved);
+        }
+        assert_eq!(writer.names.borrow().scans, 1);
+        assert_eq!(
+            std::fs::read_dir(journal.scratch_dir()).unwrap().count(),
+            tokens.len() + 1
+        );
+        // An existing name is a hint, never a successful verification.
+        std::fs::write(&initial, b"junk").unwrap();
+        assert_eq!(writer.offload("deg4", "body"), None);
+        let recovered = writer.offload("t1", "body").unwrap();
+        assert_ne!(recovered, original);
+        assert_eq!(std::fs::read_to_string(&initial).unwrap(), "junk");
+        assert_eq!(writer.offload("t2", "body"), Some(recovered));
+        assert_eq!(writer.names.borrow().scans, 1);
+
+        // A fresh projection discovers newly added, lexically earlier aliases.
+        let alias = initial.with_file_name(
+            initial
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .replacen("deg4-", "a-", 1),
+        );
+        std::fs::write(&alias, "body").unwrap();
+        let next = JournalScratch {
+            journal: Some(&journal),
+            ..Default::default()
+        };
+        assert!(next
+            .offload("t3", "body")
+            .unwrap()
+            .starts_with("kepik-scratch://a-"));
+        assert_eq!(next.names.borrow().scans, 1);
+    }
+
+    #[test]
     fn journal_scratch_offload_roundtrips_and_verifies_bytes() {
         let home = tempfile::tempdir().unwrap();
         let journal = SessionJournal::Flat(Journal::new(home.path(), "s1").unwrap());
         let writer = JournalScratch {
             journal: Some(&journal),
-            persisted: false,
+            ..Default::default()
         };
         let body = "retained body line one\nline two\n";
         let token = writer.offload("t7", body).expect("offload succeeds");
@@ -2726,7 +3335,33 @@ mod scratch_writer_tests {
         assert_eq!(budget["before_tokens"], next.stats.pressure.before_tokens);
         assert!(!budget.to_string().contains("private"));
 
+        // An input ceiling is not a shared context window. Only output
+        // spilling into the input region consumes any of those tokens.
+        let input = |shared| crate::provider::ModelLimits {
+            context_length: shared,
+            max_input_tokens: Some(8192),
+            fallback_window: Some(4096),
+            ..Default::default()
+        };
+        for (shared, available) in [
+            (None, 7168),
+            (Some(131072), 7168),
+            (Some(15360), 6144),
+            (Some(8192), 4438),
+        ] {
+            spine.set_catalog_limits(input(shared));
+            let budget = assemble("input").budget_metrics();
+            assert_eq!(budget["window"], 8192);
+            assert_eq!(budget["available"], available, "{shared:?}");
+        }
+        spine.set_catalog_limits(crate::provider::ModelLimits {
+            fallback_window: Some(8192),
+            ..Default::default()
+        });
+        assert_eq!(assemble("estimate").budget_metrics()["available"], 4438);
         spine.state.lock().unwrap().window = ContextWindow::Environment(32_768);
+        spine.set_catalog_limits(input(None));
+        assert_eq!(assemble("pinned").budget_metrics()["available"], 23552);
         for catalog in [1_000_000, 0] {
             spine.set_catalog_window(catalog);
             let budget = assemble("pinned").budget_metrics();
@@ -3021,7 +3656,9 @@ mod scratch_writer_tests {
                 .messages
                 .iter()
                 .any(|m| m.content.starts_with(KNOWN_SLOT_PREFIX)
-                    && m.content.contains("held in slate")),
+                    && m.content.contains("held in slate")
+                    && m.content.contains("keep.rs: held")
+                    && !m.content.contains("old.rs: held")),
             "expected known slot from FileSlate in projection messages: {:?}",
             prepared
                 .projection

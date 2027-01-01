@@ -103,6 +103,14 @@ impl ProviderClient {
         let json = serde_json::from_slice::<Value>(&body)
             .map_err(|_| ProviderError::Protocol("model catalog response is not JSON".into()))?;
         let page = parse_page(protocol, &json)?;
+        // Check the decoded fields, including any cursor sent on the next GET.
+        let fields = page.entries.iter().flat_map(|model| {
+            std::iter::once(&model.id)
+                .chain(&model.label)
+                .chain(model.generation_methods.iter().flatten())
+                .chain(model.capabilities.keys())
+        });
+        super::check_catalog_strings(fields.chain(&page.next_cursor), &self.api_key)?;
         // The Anthropic parser can skip invalid or duplicate rows. Do not let
         // a lossy page pass as complete (or hide a conflicting exact ID).
         if protocol == ProviderProtocol::Anthropic
@@ -239,6 +247,26 @@ mod tests {
             }
         });
         (ProviderClient::with_protocol(origin, KEY, protocol), server)
+    }
+
+    #[tokio::test]
+    async fn native_catalog_rejects_credential_echoes_before_returning_a_page() {
+        for body in [
+            json!({"models":[{"name": format!("models/{KEY}")}]}),
+            json!({"models":[{"name":"models/model", "displayName":format!("Model {KEY}")}]}),
+            json!({"models":[{"name":"models/model", "supportedGenerationMethods":[KEY]}]}),
+            json!({"models":[], "nextPageToken":KEY}),
+        ] {
+            let (client, server) = catalog_fixture(
+                ProviderProtocol::Gemini,
+                vec![("/v1beta/models".into(), "200 OK", body)],
+            )
+            .await;
+            let result = client.list_native_model_page(None).await;
+            server.await.unwrap();
+            assert!(matches!(result, Err(ProviderError::Protocol(ref message))
+                if message.contains("withheld") && !message.contains(KEY)));
+        }
     }
 
     #[tokio::test]

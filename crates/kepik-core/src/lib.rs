@@ -50,7 +50,7 @@ pub use budget::TurnBudget;
 pub use caps::{
     calibration_median, CapabilityProfile, CapabilityStore, CapsOptions, StoreError, View,
 };
-pub use engine::{Engine, TurnCancellation};
+pub use engine::{settle_lost_subagents, Engine, TurnCancellation};
 pub use engine_event::{EngineEvent, TurnPhase};
 pub use journal::{
     CheckpointInspection, CheckpointManifest, Journal, RestoreRecovery, RestoreReport, TurnLease,

@@ -40,9 +40,20 @@ fn invalid() -> ProviderError {
     ProviderError::Configuration("Cannot safely continue an incomplete or mismatched tool exchange. Return to the last completed reply.".into())
 }
 
+/// Journal IDs are unique, so they identify a call. Arguments are not
+/// compared: the journal masks anything shaped like a credential, which
+/// includes ordinary code, while the live call keeps the original.
+pub(super) fn same_calls(live: &[ChatToolCall], projected: &[ChatToolCall]) -> bool {
+    let identity = |call: &ChatToolCall| (call.id.clone(), call.name.clone());
+    live.iter().map(identity).eq(projected.iter().map(identity))
+}
+
 /// A parallel host can finish out of order. Resolve each result by its
 /// journal ID, never by position, and consume exactly one contiguous batch.
-fn paired<'a>(calls: &[ChatToolCall], tail: &'a [ChatMessage]) -> Option<Vec<&'a ChatMessage>> {
+pub(super) fn paired<'a>(
+    calls: &[ChatToolCall],
+    tail: &'a [ChatMessage],
+) -> Option<Vec<&'a ChatMessage>> {
     let mut results = BTreeMap::new();
     for result in tail.get(..calls.len())? {
         let id = result.tool_call_id.as_deref()?;
@@ -94,7 +105,12 @@ impl ClosedExchanges {
     ) -> Result<Vec<String>, ProviderError> {
         let calls = message.tool_calls.as_ref().ok_or_else(invalid)?;
         let first = calls.first().ok_or_else(invalid)?;
-        if message.role != "assistant" || self.0.get(&first.id) != Some(calls) {
+        if message.role != "assistant"
+            || !self
+                .0
+                .get(&first.id)
+                .is_some_and(|closed| same_calls(closed, calls))
+        {
             return Err(invalid());
         }
         let results = paired(calls, tail).ok_or_else(invalid)?;
@@ -221,7 +237,10 @@ impl ResponseHistory {
                     remaining = remaining.as_slice()[calls.len()..].iter();
                     continue;
                 };
-                if batch.model != model || batch.calls != *calls || !replayed.insert(&first.id) {
+                if batch.model != model
+                    || !same_calls(&batch.calls, calls)
+                    || !replayed.insert(&first.id)
+                {
                     return Err(invalid());
                 }
                 // Replay the opaque items only for a complete projected batch.
@@ -245,12 +264,7 @@ impl ResponseHistory {
                     if !m.content.is_empty() {
                         parts.push(serde_json::json!({"type": "input_text", "text": m.content}));
                     }
-                    for part in media {
-                        parts.push(serde_json::json!({
-                            "type": "input_image",
-                            "image_url": format!("data:{};base64,{}", part.media_type, part.data),
-                        }));
-                    }
+                    parts.extend(media.iter().map(MediaPart::responses_part));
                     Value::Array(parts)
                 }
                 _ => Value::String(m.content.clone()),
@@ -262,14 +276,22 @@ impl ResponseHistory {
 }
 
 impl ProviderClient {
+    /// Keep completed observations readable when tools are disabled for this model.
+    pub fn without_tools(mut self) -> Self {
+        self.tools_disabled = true;
+        self
+    }
+
     /// The daemon chooses the host before building the engine. Resolve the
     /// same route here whether it came from a connection or the environment.
     pub fn text_only_route(selected: Option<&Self>, model: &str) -> bool {
+        if selected.is_some_and(|client| client.tools_disabled) {
+            return true;
+        }
         match selected.map_or_else(
             || Self::default_protocol(model),
             |c| c.resolved_protocol(model),
         ) {
-            Ok(ProviderProtocol::Gemini) => true,
             Ok(ProviderProtocol::OpenAiResponses) => {
                 !selected.is_some_and(Self::uses_stateless_responses)
             }
@@ -278,6 +300,7 @@ impl ProviderClient {
     }
 
     pub(crate) fn begin_provider_turn(&mut self, model: &str, prior: &[ChatMessage]) {
+        self.turn_reasoning = TurnReasoning::default();
         self.text_history = Self::text_only_route(Some(self), model).then(|| TextHistory {
             closed: ClosedExchanges::new(prior),
             live: Default::default(),
@@ -361,6 +384,7 @@ impl ProviderClient {
     pub(crate) fn child_client(&self) -> Self {
         let mut child = self.clone();
         child.text_history = None;
+        child.turn_reasoning = TurnReasoning::default();
         if self.responses_history.is_some() {
             child.responses_history = Some(ResponseHistory::default())
         }
@@ -373,6 +397,7 @@ impl ProviderClient {
         if let Some(history) = &self.responses_history {
             history.bind(model, calls)
         }
+        self.turn_reasoning.bind(model, calls);
     }
     pub(super) fn check_options(
         &self,
@@ -565,7 +590,8 @@ mod tests {
         assert!(history.input("model", &transcript).is_err());
         history.begin_turn(&transcript);
         let mut text =
-            ProviderClient::with_protocol("http://127.0.0.1:1", "", ProviderProtocol::Gemini);
+            ProviderClient::with_protocol("http://127.0.0.1:1", "", ProviderProtocol::Gemini)
+                .without_tools();
         text.begin_provider_turn("model", &transcript);
         let quoted = text.public_history(&transcript).unwrap();
         assert_eq!(quoted.len(), 2);

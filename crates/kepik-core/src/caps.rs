@@ -359,10 +359,8 @@ impl CapabilityStore {
             .filter(|value| value.is_object())
     }
 
-    /// Temp file in the SAME directory, fsync the file, rename over the live
-    /// doc, fsync the directory (the storage/journal discipline). A failure
-    /// before the rename leaves the original doc byte-identical — including
-    /// ENOSPC, which can never truncate a live profile.
+    /// Flush a sibling temporary file and publish it with one rename. A
+    /// failure before replacement, including ENOSPC, leaves the live doc intact.
     fn atomic_write(&self, doc: &Value) -> Result<(), StoreError> {
         use std::io::Write;
         if let Some(parent) = self.file.parent() {
@@ -376,28 +374,81 @@ impl CapabilityStore {
                 .unwrap_or("health"),
             uuid::Uuid::new_v4().simple()
         );
-        let temp = self.file.with_file_name(temp_name);
+        #[cfg(not(windows))]
+        let destination = &self.file;
+        // Resolve the existing directory once, including long Windows names.
+        // The destination may be missing or held by a reader.
+        #[cfg(windows)]
+        let destination = &{
+            let parent = self
+                .file
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let name = self
+                .file
+                .file_name()
+                .expect("store generates a health filename");
+            std::fs::canonicalize(parent)
+                .map_err(StoreError::Io)?
+                .join(name)
+        };
+        let temp = destination.with_file_name(temp_name);
         let bytes = serde_json::to_vec_pretty(doc).map_err(StoreError::Json)?;
+        let mut file = std::fs::File::create_new(&temp).map_err(StoreError::Io)?;
         let result = (|| -> Result<(), StoreError> {
-            {
-                let mut file = std::fs::File::create(&temp).map_err(StoreError::Io)?;
-                file.write_all(&bytes).map_err(StoreError::Io)?;
-                file.flush().map_err(StoreError::Io)?;
-                file.sync_all().map_err(StoreError::Io)?;
-            }
-            std::fs::rename(&temp, &self.file).map_err(StoreError::Io)?;
-            if let Some(parent) = self.file.parent() {
-                std::fs::File::open(parent)
-                    .and_then(|dir| dir.sync_all())
-                    .map_err(StoreError::Io)?;
-            }
-            Ok(())
+            file.write_all(&bytes).map_err(StoreError::Io)?;
+            file.flush().map_err(StoreError::Io)?;
+            file.sync_all().map_err(StoreError::Io)?;
+            drop(file);
+            publish_profile(&temp, destination).map_err(StoreError::Io)
         })();
         if result.is_err() {
             let _ = std::fs::remove_file(&temp);
         }
         result
     }
+}
+
+#[cfg(not(windows))]
+fn publish_profile(temp: &Path, destination: &Path) -> std::io::Result<()> {
+    std::fs::rename(temp, destination)?;
+    if let Some(parent) = destination.parent() {
+        std::fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn publish_profile(temp: &Path, destination: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+
+    // Opening the parent as a normal file to flush it returns access denied
+    // after a successful Windows rename. Request write-through on the move.
+    let wide = |path: &Path| {
+        path.as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect::<Vec<_>>()
+    };
+    let from = wide(temp);
+    let to = wide(destination);
+    // SAFETY: the two buffers are NUL-terminated and live through the call.
+    // Their names are generated locally under the same canonical directory.
+    let moved = unsafe {
+        MoveFileExW(
+            from.as_ptr(),
+            to.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if moved == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Refuses a profile whose timestamps cannot survive a JSON round-trip.
@@ -518,6 +569,40 @@ mod tests {
             calibration: None,
             suspected_ts: None,
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_profile_lock_preserves_existing_bytes_and_retry_replaces_once() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+        let root = tempdir().unwrap();
+        let home = root
+            .path()
+            .join("Données [été]")
+            .join("répertoire".repeat(16));
+        let store = CapabilityStore::open(&home, "https://x", CapsOptions::default()).unwrap();
+        store.store_profile(&profile("before")).unwrap();
+        let before = fs::read(store.file_path()).unwrap();
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(store.file_path())
+            .unwrap();
+        assert!(matches!(
+            store.store_profile(&profile("after")),
+            Err(StoreError::Io(_))
+        ));
+        assert_eq!(fs::read(store.file_path()).unwrap(), before);
+        assert_eq!(fs::read_dir(&home).unwrap().count(), 1);
+        drop(reader);
+        store.store_profile(&profile("after")).unwrap();
+        let fresh = CapabilityStore::open(&home, "https://x", CapsOptions::default()).unwrap();
+        for model in ["before", "after"] {
+            assert!(matches!(fresh.view(model), View::Measured(_)));
+        }
+        assert_eq!(fs::read_dir(&home).unwrap().count(), 1);
     }
 
     #[test]

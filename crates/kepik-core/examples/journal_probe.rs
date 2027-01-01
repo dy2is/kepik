@@ -1697,15 +1697,20 @@ fn run() -> io::Result<Value> {
                 .unwrap_or(false),
             tool_budget: request.get("tool_budget").and_then(Value::as_u64),
             pressure: kepik_core::memory::context_assembly::PressureSettings {
+                reserve_history: request
+                    .get("reserve_history")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
                 micro_compact_fraction: request
                     .get("micro_compact_fraction")
                     .and_then(Value::as_f64)
                     .unwrap_or(0.8),
                 effective_factor: request.get("effective_factor").and_then(Value::as_f64),
-                image_token_estimate: request
+                media_tokens: request
                     .get("image_token_estimate")
                     .and_then(Value::as_u64)
-                    .unwrap_or(8192),
+                    .unwrap_or(8192)
+                    .into(),
                 fold_failures: request
                     .get("fold_failures")
                     .and_then(Value::as_u64)
@@ -2096,7 +2101,7 @@ fn run() -> io::Result<Value> {
             scratch: &scratch,
             available,
             chars_per_token,
-            image_token_estimate,
+            media_tokens: image_token_estimate.into(),
             objective: &objective,
             pin_texts: &pin_texts,
             constraints: &constraints,

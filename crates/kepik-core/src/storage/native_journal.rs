@@ -360,6 +360,8 @@ enum NativeTurnLeasePurpose {
 struct NativeFileSignature {
     len: u64,
     modified: Option<SystemTime>,
+    #[cfg(windows)]
+    identity: Option<(u32, u64)>,
     #[cfg(unix)]
     device: u64,
     #[cfg(unix)]
@@ -376,6 +378,8 @@ impl NativeFileSignature {
         Ok(Self {
             len: metadata.len(),
             modified: metadata.modified().ok(),
+            #[cfg(windows)]
+            identity: crate::tools::windows_file_identity(file),
             #[cfg(unix)]
             device: metadata.dev(),
             #[cfg(unix)]
@@ -390,9 +394,12 @@ impl NativeFileSignature {
         {
             self.device == other.device && self.inode == other.inode
         }
-        // A changed file without a qualified platform identity gets a full
-        // parse; timestamps alone are not sufficient replacement evidence.
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            self.identity.is_some() && self.identity == other.identity
+        }
+        // A changed file without a qualified platform identity gets a full parse.
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = other;
             false
@@ -631,6 +638,9 @@ impl NativeJournal {
             match event.kind.as_str() {
                 "meta" => metadata.extend(event.payload.clone()),
                 "user" => open_turn = true,
+                "turn_start" if event.payload.contains_key("continued_from_turn") => {
+                    open_turn = true
+                }
                 "turn_end" => open_turn = false,
                 _ => {}
             }
@@ -656,6 +666,15 @@ impl NativeJournal {
     /// Stage-only content addressing. This is intentionally not a model-facing
     /// pointer substitution API; callers must verify the returned regular file.
     pub fn offload(&self, tag: &str, content: &[u8]) -> io::Result<PathBuf> {
+        self.offload_with_names(tag, content, None)
+    }
+
+    pub(crate) fn offload_with_names(
+        &self,
+        tag: &str,
+        content: &[u8],
+        names: Option<&mut super::scratch::ScratchNames>,
+    ) -> io::Result<PathBuf> {
         if tag.is_empty()
             || tag.len() > 100
             || !tag
@@ -681,22 +700,11 @@ impl NativeJournal {
             .join("scratch");
         ensure_native_directory(&scratch)?;
         let digest = sha256_hex(content);
-        let suffix = format!("-{}.txt", &digest[..24]);
-        let mut candidates = Vec::new();
-        for entry in fs::read_dir(&scratch)? {
-            let entry = entry?;
-            if entry.file_name().to_string_lossy().ends_with(&suffix)
-                && entry.file_type()?.is_file()
-                && fs::read(entry.path())? == content
-            {
-                candidates.push(entry.path());
-            }
-        }
-        candidates.sort();
-        if let Some(path) = candidates.into_iter().next() {
-            return Ok(path);
-        }
         let destination = scratch.join(format!("{tag}-{digest:.24}.txt"));
+        if let Some(alias) = super::scratch::reusable(names, &destination, &digest[..24], content)?
+        {
+            return Ok(alias);
+        }
         match fs::symlink_metadata(&destination) {
             Ok(metadata) if !metadata.is_file() => {
                 return Err(io::Error::new(
@@ -881,6 +889,8 @@ impl NativeJournal {
                         ))
                     }
                     Ok(metadata) if metadata.is_file() => {
+                        #[cfg(windows)]
+                        restore_plan::verify_windows_restore_component(&path, &metadata)?;
                         let mut source = open_native_regular(&path, OpenOptions::new().read(true))?;
                         let signature = NativeFileSignature::from_file(&source)?;
                         let mut bytes = Vec::new();
@@ -1085,6 +1095,9 @@ impl NativeJournal {
         for event in &inherited {
             match event.kind.as_str() {
                 "user" => open_turn = true,
+                "turn_start" if event.payload.contains_key("continued_from_turn") => {
+                    open_turn = true
+                }
                 "turn_end" => open_turn = false,
                 _ => {}
             }
@@ -1992,12 +2005,44 @@ fn find_artifact_references(value: &Value, session: &Path, missing: &mut Vec<Str
     }
 }
 
+// Canonical conversion roots can have a verbatim prefix while journal paths
+// use ordinary drive spelling. Only remove it after the native round trip.
+fn imported_path(text: &str) -> &Path {
+    let path = Path::new(text);
+    #[cfg(windows)]
+    if let Some(local) = text.strip_prefix(r"\\?\") {
+        if normalize_native_target(path).is_ok() {
+            return Path::new(local);
+        }
+    }
+    path
+}
+
+fn validate_import_suffix(relative: &Path) -> io::Result<()> {
+    if relative
+        .components()
+        .any(|part| !matches!(part, std::path::Component::Normal(_)))
+    {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "import path must be relative without traversal",
+        ));
+    }
+    #[cfg(windows)]
+    if !relative.as_os_str().is_empty() {
+        crate::tools::fs::windows_containment::validate_windows_relative_path(
+            &relative.to_string_lossy(),
+        )?;
+    }
+    Ok(())
+}
+
 fn remap_artifact_fields(
     fields: &mut Map<String, Value>,
     mapping: &ArtifactPathMapping,
 ) -> io::Result<()> {
-    let source_root = Path::new(&mapping.source_root);
-    let destination_root = Path::new(&mapping.destination_root);
+    let source_root = imported_path(&mapping.source_root);
+    let destination_root = imported_path(&mapping.destination_root);
     if !source_root.is_absolute() || !destination_root.is_absolute() {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
@@ -2012,18 +2057,10 @@ fn remap_artifact_fields(
             "source" | "content_ref" | "report_path" | "report"
         ) {
             if let Some(text) = value.as_str() {
-                let path = Path::new(text);
+                let path = imported_path(text);
                 if let Ok(relative) = path.strip_prefix(source_root) {
+                    validate_import_suffix(relative)?;
                     let components = relative.components().collect::<Vec<_>>();
-                    if components
-                        .iter()
-                        .any(|part| matches!(part, std::path::Component::ParentDir))
-                    {
-                        return Err(io::Error::new(
-                            ErrorKind::InvalidData,
-                            "artifact pointer has parent traversal",
-                        ));
-                    }
                     let session_artifact = components.len() >= 4
                         && components[0].as_os_str() == "sessions"
                         && matches!(
@@ -2068,7 +2105,11 @@ fn remap_native_event(event: &mut NativeEvent, mapping: &ArtifactPathMapping) ->
 fn imported_project_slug(cwd: &str) -> String {
     use sha1::{Digest, Sha1};
     #[cfg(windows)]
-    let cwd = cwd.replace('/', "\\").to_lowercase();
+    let cwd = if Path::new(cwd).is_absolute() {
+        cwd.replace('/', "\\").to_lowercase()
+    } else {
+        cwd.to_owned()
+    };
     #[cfg(not(windows))]
     let cwd = cwd.to_owned();
     let basename = Path::new(&cwd)
@@ -2121,7 +2162,7 @@ fn project_memory_mappings(
             let Some(cwd) = event.payload.get("cwd").and_then(Value::as_str) else {
                 continue;
             };
-            if !Path::new(cwd).is_absolute() {
+            if !Path::new(cwd).is_absolute() && !cwd.starts_with('/') {
                 continue;
             }
             let native_project_root = mapped_root_path(cwd, &mapping)?;
@@ -3150,23 +3191,37 @@ fn checked_relative_path(root: &Path, relative: &str) -> io::Result<PathBuf> {
 }
 
 fn mapped_root_path(text: &str, mapping: &ArtifactPathMapping) -> io::Result<String> {
-    let path = Path::new(text);
+    // A POSIX checkpoint is metadata on Windows. Do not interpret its root
+    // as the current drive, or use Windows separators when rewriting it.
+    #[cfg(windows)]
+    if text.starts_with('/')
+        && !text.starts_with("//")
+        && mapping.source_root.starts_with('/')
+        && mapping.destination_root.starts_with('/')
+    {
+        let source = mapping.source_root.trim_end_matches('/');
+        if text == source {
+            return Ok(mapping.destination_root.clone());
+        }
+        if let Some(suffix) = text.strip_prefix(source).and_then(|s| s.strip_prefix('/')) {
+            validate_import_suffix(Path::new(suffix))?;
+            return Ok(format!(
+                "{}/{}",
+                mapping.destination_root.trim_end_matches('/'),
+                suffix
+            ));
+        }
+        return Ok(text.to_owned());
+    }
+    let path = imported_path(text);
     if !path.is_absolute() {
         return Ok(text.to_owned());
     }
-    let Ok(relative) = path.strip_prefix(&mapping.source_root) else {
+    let Ok(relative) = path.strip_prefix(imported_path(&mapping.source_root)) else {
         return Ok(text.to_owned());
     };
-    if relative
-        .components()
-        .any(|part| matches!(part, std::path::Component::ParentDir))
-    {
-        return Err(io::Error::new(
-            ErrorKind::InvalidData,
-            "checkpoint target has parent traversal",
-        ));
-    }
-    Ok(Path::new(&mapping.destination_root)
+    validate_import_suffix(relative)?;
+    Ok(imported_path(&mapping.destination_root)
         .join(relative)
         .to_string_lossy()
         .into_owned())
@@ -3396,7 +3451,10 @@ fn copy_entry(
                 "copied artifact bytes differ from source",
             ));
         }
+        #[cfg(not(windows))]
         File::open(destination)?.sync_all()?;
+        #[cfg(windows)]
+        sync_copied_artifact(destination)?;
         sync_parent(destination)?;
         stats.files += 1;
         stats.bytes += metadata.len();
@@ -3410,6 +3468,40 @@ fn copy_entry(
         ));
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn sync_copied_artifact(destination: &Path) -> io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+
+    // CopyFile preserves the read-only attribute. FlushFileBuffers needs a
+    // writable handle, so restore that attribute on the copy before flushing.
+    let mut options = OpenOptions::new();
+    options
+        .write(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    let file = if fs::symlink_metadata(destination)?.permissions().readonly() {
+        let attributes = open_native_regular(
+            destination,
+            OpenOptions::new()
+                .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT),
+        )?;
+        let original = attributes.metadata()?.permissions();
+        let mut writable = original.clone();
+        #[allow(clippy::permissions_set_readonly_false)]
+        writable.set_readonly(false);
+        attributes.set_permissions(writable)?;
+        let opened = open_native_regular(destination, &mut options);
+        attributes.set_permissions(original)?;
+        opened?
+    } else {
+        open_native_regular(destination, &mut options)?
+    };
+    file.sync_all()
 }
 
 fn source_tree_sha256(root: &Path) -> io::Result<String> {
@@ -3751,6 +3843,33 @@ fn native_file_mode(metadata: &fs::Metadata) -> u32 {
     }
 }
 
+// Canonical Windows paths use a verbatim prefix, while a checkpoint may
+// name a file that does not exist yet. Give both the same local drive
+// spelling, but only where removing the prefix cannot change its meaning.
+#[cfg(windows)]
+fn normalize_native_target(path: &Path) -> io::Result<PathBuf> {
+    use crate::tools::fs::windows_containment::validate_windows_relative_path;
+
+    let invalid = || io::Error::new(ErrorKind::PermissionDenied, "invalid native Windows target");
+    let raw = path.to_str().ok_or_else(invalid)?;
+    let local = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+    let [drive, b':', b'\\' | b'/', ..] = local.as_bytes() else {
+        return Err(invalid());
+    };
+    if !drive.is_ascii_alphabetic() {
+        return Err(invalid());
+    }
+    let mut target = PathBuf::from(format!("{}:\\", char::from(drive.to_ascii_uppercase())));
+    if !local[3..].is_empty() {
+        target.extend(validate_windows_relative_path(&local[3..])?);
+    }
+    if raw != local && target.as_os_str() != std::ffi::OsStr::new(local) {
+        return Err(invalid());
+    }
+    Ok(target)
+}
+
+#[cfg(not(windows))]
 fn normalize_native_target(path: &Path) -> io::Result<PathBuf> {
     let absolute = std::path::absolute(path)?;
     let mut normalized = PathBuf::new();
@@ -4222,6 +4341,29 @@ mod tests {
     }
 
     #[test]
+    fn native_refresh_detects_a_replacement_with_the_same_length_and_modification_time() {
+        let root = tempdir().unwrap();
+        let path = root.path().join("events.jsonl");
+        fs::write(&path, native_fixture(0, "ev_0", "north")).unwrap();
+        let mut journal = NativeJournal::open(&path).unwrap();
+        let original = fs::metadata(&path).unwrap();
+        let next = root.path().join("replacement");
+        fs::write(&next, native_fixture(0, "ev_1", "south")).unwrap();
+        File::options()
+            .write(true)
+            .open(&next)
+            .unwrap()
+            .set_modified(original.modified().unwrap())
+            .unwrap();
+        fs::rename(&next, &path).unwrap();
+        let replaced = fs::metadata(&path).unwrap();
+        assert_eq!(original.len(), replaced.len());
+        assert_eq!(original.modified().unwrap(), replaced.modified().unwrap());
+        journal.refresh().unwrap();
+        assert_eq!(journal.events()[0].event_id, "ev_1");
+    }
+
+    #[test]
     fn native_refresh_reloads_replacements_truncation_and_unterminated_records() {
         let root = tempdir().unwrap();
         let path = root.path().join("events.jsonl");
@@ -4383,10 +4525,15 @@ mod tests {
             second.try_acquire_turn_lease().unwrap_err().kind(),
             ErrorKind::WouldBlock
         );
-        assert!(std::str::from_utf8(&fs::read(lease.path()).unwrap())
-            .unwrap()
-            .contains("acquired_at"));
+        // A Windows byte-range lock excludes reads through a second handle.
+        let mut record = String::new();
+        let mut owner = &lease.file;
+        owner.rewind().unwrap();
+        owner.read_to_string(&mut record).unwrap();
+        assert!(record.contains("acquired_at"));
+        let lease_path = lease.path().to_owned();
         drop(lease);
+        assert_eq!(fs::read_to_string(lease_path).unwrap(), record);
         let next = second.try_acquire_turn_lease().unwrap();
         drop(next);
     }
@@ -4413,15 +4560,30 @@ mod tests {
     }
 
     #[test]
+    fn play_opens_a_native_turn() {
+        let root = tempdir().unwrap();
+        let path = root.path().join("session/events.jsonl");
+        let mut journal = NativeJournal::create(&path).unwrap();
+        journal.append("turn_start", Map::new()).unwrap();
+        assert!(!journal.turn_is_open());
+        let link = Map::from_iter([("continued_from_turn".into(), Value::String("a".into()))]);
+        journal.append("turn_start", link).unwrap();
+        assert!(journal.turn_is_open());
+        journal.append("turn_end", Map::new()).unwrap();
+        assert!(!journal.turn_is_open());
+    }
+
+    #[test]
     fn native_metadata_snapshot_scratch_and_checkpoint_inspection_are_staged_and_safe() {
         let root = tempdir().unwrap();
+        let workspace = root.path().join("workspace");
         let path = root.path().join("session/events.jsonl");
         let mut journal = NativeJournal::create(&path).unwrap();
         journal
             .append(
                 "meta",
                 Map::from_iter([
-                    ("cwd".into(), Value::String("/workspace".into())),
+                    ("cwd".into(), serde_json::json!(workspace)),
                     ("model".into(), Value::String("first".into())),
                 ]),
             )
@@ -4447,7 +4609,11 @@ mod tests {
         );
         let checkpoint = path.parent().unwrap().join("ckpt/c4");
         fs::create_dir_all(&checkpoint).unwrap();
-        let manifest = serde_json::json!({"files":["/workspace/a"],"missing":[],"blobs":{"/workspace/a":"blob"},"modes":{"/workspace/a":33188},"event_n":3,"inactive":false,"future":{"kept":true}});
+        let target = workspace.join("a").to_str().unwrap().to_owned();
+        let manifest = serde_json::json!({
+            "files":[target], "missing":[], "blobs":{(target.clone()):"blob"},
+            "modes":{(target.clone()):33188}, "event_n":3, "inactive":false, "future":{"kept":true}
+        });
         fs::write(checkpoint.join("manifest.json"), manifest.to_string()).unwrap();
         fs::write(checkpoint.join("blob"), b"snapshot").unwrap();
         let inspection = journal.inspect_checkpoint(4).unwrap();
@@ -4456,7 +4622,7 @@ mod tests {
         fs::remove_file(checkpoint.join("blob")).unwrap();
         let inspection = journal.inspect_checkpoint(4).unwrap();
         assert!(!inspection.restorable);
-        assert_eq!(inspection.missing_blobs, vec!["/workspace/a"]);
+        assert_eq!(inspection.missing_blobs, vec![target]);
     }
 
     #[test]
@@ -4608,7 +4774,10 @@ mod tests {
             root.path(),
             "parent",
             Map::from_iter([
-                ("cwd".into(), Value::String("/workspace".into())),
+                (
+                    "cwd".into(),
+                    serde_json::json!(root.path().join("workspace")),
+                ),
                 ("model".into(), Value::String("first".into())),
                 ("connection".into(), Value::String("chatgpt".into())),
                 ("connection_identity".into(), Value::String("legacy".into())),
@@ -4765,7 +4934,10 @@ mod tests {
         let mut journal = NativeJournal::create_session(
             root.path(),
             "parent",
-            Map::from_iter([("cwd".into(), Value::String("/workspace/project".into()))]),
+            Map::from_iter([(
+                "cwd".into(),
+                serde_json::json!(root.path().join("workspace/project")),
+            )]),
         )
         .unwrap();
         journal
@@ -5268,6 +5440,28 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::AlreadyExists);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn root_conversion_syncs_readonly_copies_without_changing_the_source() {
+        let root = tempdir().unwrap();
+        let source = root.path().join("source");
+        let destination = root.path().join("native");
+        fs::create_dir(&source).unwrap();
+        let original = source.join("notes.txt");
+        fs::write(&original, b"immutable").unwrap();
+        let writable = fs::metadata(&original).unwrap().permissions();
+        let mut readonly = writable.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&original, readonly).unwrap();
+        migrate_root(&source, &destination).unwrap();
+        assert!(verify_native_root(&destination).unwrap().valid);
+        for path in [original, destination.join("notes.txt")] {
+            assert_eq!(fs::read(&path).unwrap(), b"immutable");
+            assert!(fs::metadata(&path).unwrap().permissions().readonly());
+            fs::set_permissions(path, writable.clone()).unwrap();
+        }
+    }
+
     #[test]
     fn root_conversion_preserves_user_lockfiles_tmp_files_and_detects_artifact_tampering() {
         let root = tempdir().unwrap();
@@ -5515,6 +5709,40 @@ mod tests {
             converted["blobs"]["/new-root/workspace/a"],
             "old-root__workspace__a"
         );
+        assert_eq!(
+            mapped_root_path("/old-root-name/a", &mapping).unwrap(),
+            "/old-root-name/a"
+        );
+        assert!(mapped_root_path("/old-root/../outside", &mapping).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn imported_windows_paths_match_only_safe_local_drive_spellings() {
+        let mapping = ArtifactPathMapping {
+            source_root: r"\\?\C:\old-root".into(),
+            destination_root: r"\\?\C:\new-root".into(),
+        };
+        for path in [r"C:\old-root\file", r"\\?\C:\old-root\file"] {
+            assert_eq!(
+                mapped_root_path(path, &mapping).unwrap(),
+                r"C:\new-root\file"
+            );
+        }
+        for path in [r"C:\old-root\..\escape", r"C:\old-root\D:\escape"] {
+            assert!(mapped_root_path(path, &mapping).is_err());
+        }
+        for path in [
+            r"D:\old-root\file",
+            "/old-root/file",
+            r"C:\old-root-more\file",
+        ] {
+            assert_eq!(mapped_root_path(path, &mapping).unwrap(), path);
+        }
+        assert_eq!(
+            imported_project_slug("C:/Mixed/Project"),
+            imported_project_slug(r"c:\mixed\project")
+        );
     }
 
     #[test]
@@ -5586,7 +5814,7 @@ mod tests {
         let source = root.path().join("source");
         let session = source.join("sessions/s1");
         fs::create_dir_all(session.join("scratch")).unwrap();
-        let artifact = session.join("scratch/body.txt");
+        let artifact = session.join("scratch").join("body.txt");
         fs::write(&artifact, b"retained body").unwrap();
         let original = serde_json::json!({"n":0,"kind":"tool_result","content_ref":artifact,
             "meta":{"report_path":artifact},"items":[{"content_ref":artifact}],
@@ -5598,7 +5826,10 @@ mod tests {
         migrate_root(&source, &destination).unwrap();
         let native = NativeJournal::open(destination.join("sessions/s1/events.jsonl")).unwrap();
         let event = &native.events()[0];
-        let new_artifact = destination.join("sessions/s1/scratch/body.txt");
+        let new_artifact = destination
+            .join("sessions/s1")
+            .join("scratch")
+            .join("body.txt");
         assert_eq!(
             event.payload["content_ref"],
             new_artifact.to_string_lossy().as_ref()
@@ -5822,7 +6053,8 @@ mod tests {
             .unwrap();
         let lease = journal.try_acquire_turn_lease().unwrap();
         let before = fs::read(journal.events_path()).unwrap();
-        let lock_before = fs::read(lease.path()).unwrap();
+        let lock_path = lease.path().to_owned();
+        let lock_before = lease.locked_bytes().unwrap();
         let destination = root.path().join("native-session");
         assert_eq!(
             import_legacy(journal.events_path(), &destination)
@@ -5839,8 +6071,9 @@ mod tests {
         assert!(!destination.exists());
         assert!(!destination.with_extension("staging").exists());
         assert_eq!(fs::read(journal.events_path()).unwrap(), before);
-        assert_eq!(fs::read(lease.path()).unwrap(), lock_before);
+        assert_eq!(lease.locked_bytes().unwrap(), lock_before);
         drop(lease);
+        assert_eq!(fs::read(lock_path).unwrap(), lock_before);
         assert!(
             stage_legacy_session(journal.events_path(), &destination)
                 .unwrap()
@@ -5859,7 +6092,8 @@ mod tests {
             .unwrap();
         let lease = journal.try_acquire_turn_lease().unwrap();
         let before = fs::read(journal.events_path()).unwrap();
-        let lock_before = fs::read(lease.path()).unwrap();
+        let lock_path = lease.path().to_owned();
+        let lock_before = lease.locked_bytes().unwrap();
         let destination = root.path().join("native");
         assert_eq!(
             migrate_root(&source, &destination).unwrap_err().kind(),
@@ -5868,8 +6102,9 @@ mod tests {
         assert!(!destination.exists());
         assert!(!destination.with_extension("staging").exists());
         assert_eq!(fs::read(journal.events_path()).unwrap(), before);
-        assert_eq!(fs::read(lease.path()).unwrap(), lock_before);
+        assert_eq!(lease.locked_bytes().unwrap(), lock_before);
         drop(lease);
+        assert_eq!(fs::read(lock_path).unwrap(), lock_before);
         assert!(
             stage_legacy_root(&source, &destination)
                 .unwrap()

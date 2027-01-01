@@ -37,6 +37,8 @@ pub enum RetryClass {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RetryStage {
     Setup,
+    /// The connection never opened, so the service saw no request.
+    Connect,
     SetupTimeout,
     Stream,
     Provider,
@@ -45,7 +47,7 @@ pub(crate) enum RetryStage {
 impl RetryStage {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
-            Self::Setup | Self::SetupTimeout => "setup",
+            Self::Setup | Self::Connect | Self::SetupTimeout => "setup",
             Self::Stream => "stream",
             Self::Provider => "provider",
         }
@@ -179,9 +181,23 @@ impl ProviderError {
         calls != settled
     }
 
+    /// The error code inside a plain HTTP error body, as most services send it.
+    /// Only exact fields count, never the message.
+    pub(crate) fn http_body_code(&self) -> Option<String> {
+        let Self::Http { body, .. } = self else {
+            return None;
+        };
+        let body: serde_json::Value = serde_json::from_str(body).ok()?;
+        ["code", "type"]
+            .into_iter()
+            .find_map(|key| body["error"][key].as_str())
+            .map(str::to_owned)
+    }
+
     /// A bare 429 can mean a daily limit. Give a fresh request one chance
     /// to recover from a burst. Do not retry it after earlier work or spend
-    /// the whole turn budget trying to interpret free-form error text.
+    /// the whole turn budget trying to interpret free-form error text. A body
+    /// that names a rate limit in its code field is not bare.
     pub(crate) fn setup_retry_class(
         &self,
         calls: usize,
@@ -200,17 +216,21 @@ impl ProviderError {
             && self.retry_after().is_none()
             && self.responses_code().is_none()
             && (calls > 0 || retries > 0)
+            && self
+                .http_body_code()
+                .and_then(|code| RetryClass::for_responses_code(&code))
+                != Some(RetryClass::RateLimit)
         {
             return None;
         }
-        Some((
-            class,
-            if timeout {
-                RetryStage::SetupTimeout
-            } else {
-                RetryStage::Setup
-            },
-        ))
+        let stage = if timeout {
+            RetryStage::SetupTimeout
+        } else if self.setup_retry_billing_risk() == RetryBillingRisk::RequestNotSent {
+            RetryStage::Connect
+        } else {
+            RetryStage::Setup
+        };
+        Some((class, stage))
     }
 
     /// The same admission test as [`Self::setup_retry_class`], with the
@@ -231,7 +251,9 @@ impl ProviderError {
     }
 
     pub(crate) fn retry_delay(&self, class: RetryClass, retry_number: u8) -> Duration {
-        let local = if let Some(502 | 503 | 504 | 524) = self.http_status() {
+        // A lost connection takes seconds to come back, like a busy gateway.
+        let unreachable = matches!(self, Self::Transport(error) if error.is_connect());
+        let local = if unreachable || matches!(self.http_status(), Some(502 | 503 | 504 | 524)) {
             Duration::from_secs(1 << retry_number.min(4))
         } else if matches!(self, Self::Responses(_)) && class != RetryClass::RateLimit {
             Duration::from_millis(500 << retry_number.min(3))
@@ -249,12 +271,14 @@ impl ProviderError {
 pub struct RetryBudget {
     max_retries: u8,
     retries_used: u8,
-    /// Other setup-stage server failures have a finite extension.
+    /// Other setup-stage server and connection failures have a finite extension.
     setup_server_extra_used: u8,
     /// Safe HTTP 524 retries are counted independently of the finite budgets.
     setup_timeouts: u32,
     /// Backoff belongs to the current logical request, unlike turn accounting.
     setup_timeout_step: u32,
+    /// Retries of the current logical request, the number a person sees.
+    request_retries: u32,
     /// Retries already spent on this objective before the turn started.
     /// Seeded from the journal so a resume cannot reset the storm.
     prior_retries: u32,
@@ -268,7 +292,7 @@ pub struct RetryBudget {
 impl RetryBudget {
     pub const DEFAULT_MAX_RETRIES: u8 = 3;
     pub const SETUP_SERVER_EXTRA_MAX: u8 = 2;
-    /// A single request may survive this many safe HTTP 524 stream starts.
+    /// A turn may survive this many safe HTTP 524 stream starts, all requests together.
     /// Past this point the turn surfaces the gateway error instead of
     /// replaying the same payload again.
     pub const SETUP_TIMEOUT_MAX: u32 = 8;
@@ -284,6 +308,7 @@ impl RetryBudget {
             setup_server_extra_used: 0,
             setup_timeouts: 0,
             setup_timeout_step: 0,
+            request_retries: 0,
             prior_retries: 0,
             retired_retries: 0,
             ceiling_hit: false,
@@ -333,6 +358,12 @@ impl RetryBudget {
         class: RetryClass,
         effect_intent: bool,
     ) -> bool {
+        let claimed = self.claim_stage(stage, class, effect_intent);
+        self.request_retries += u32::from(claimed);
+        claimed
+    }
+
+    fn claim_stage(&mut self, stage: RetryStage, class: RetryClass, effect_intent: bool) -> bool {
         if effect_intent {
             return false;
         }
@@ -345,12 +376,12 @@ impl RetryBudget {
                 return false;
             }
             self.setup_timeouts = self.setup_timeouts.saturating_add(1);
-            self.setup_timeout_step = self.setup_timeout_step.saturating_add(1);
+            self.setup_timeout_step = self.next_setup_timeout();
             return true;
         }
         self.claim().is_some()
-            || (stage == RetryStage::Setup
-                && class == RetryClass::Server
+            || ((stage == RetryStage::Connect
+                || (stage == RetryStage::Setup && class == RetryClass::Server))
                 && self.claim_setup_server_extra().is_some())
     }
 
@@ -373,6 +404,11 @@ impl RetryBudget {
             .saturating_add(u32::from(self.retries_used) + u32::from(self.setup_server_extra_used))
     }
 
+    /// Earlier requests that recovered do not count: their waits are over.
+    pub(crate) fn request_retries(self) -> u32 {
+        self.request_retries
+    }
+
     /// Record a healthy request completion so isolated transient hiccups across
     /// a 200-300 step autonomous turn do not exhaust the per-burst allowance,
     /// while still preserving those retries against `OBJECTIVE_MAX_RETRIES`.
@@ -391,6 +427,7 @@ impl RetryBudget {
         // objective. Without the floor, a long turn that 524s once per request
         // sits at the 1 s step forever and never backs off.
         self.setup_timeout_step = self.setup_timeouts;
+        self.request_retries = 0;
     }
 
     pub(crate) fn has_setup_timeouts(self) -> bool {
@@ -536,7 +573,7 @@ mod tests {
             assert!(budget.claim_for(stage, class, false));
             assert_eq!(budget.total_retries(), n + 1);
         }
-        // A single request cannot replay the same 524 forever.
+        // A turn cannot replay 524s forever.
         assert!(!budget.claim_for(stage, class, false));
         assert_eq!(budget.total_retries(), RetryBudget::SETUP_TIMEOUT_MAX);
         assert_eq!(budget.remaining(), RetryBudget::DEFAULT_MAX_RETRIES);
@@ -574,6 +611,86 @@ mod tests {
         assert!(storm
             .setup_retry_class_for_objective(0, 0, false, true)
             .is_none());
+    }
+
+    #[test]
+    fn a_named_rate_limit_waits_again_but_an_unclear_one_does_not() {
+        let http = |body: &str| ProviderError::Http {
+            retry_after: None,
+            status: 429,
+            body: body.into(),
+        };
+        let setup = Some((RetryClass::RateLimit, RetryStage::Setup));
+        for body in [
+            r#"{"error":{"message":"slow","code":"rate_limit_exceeded"}}"#,
+            r#"{"type":"error","error":{"type":"rate_limit_error","message":"slow"}}"#,
+        ] {
+            // Also after a tool ran: the refused request did nothing.
+            assert_eq!(http(body).setup_retry_class(4, 2, false), setup);
+        }
+        for body in [
+            r#"{"error":{"message":"rate_limit_exceeded","code":"insufficient_quota"}}"#,
+            r#"{"error":{"message":"rate_limit_exceeded"}}"#,
+            "rate_limit_exceeded",
+            "",
+        ] {
+            assert_eq!(http(body).setup_retry_class(0, 0, false), setup);
+            assert_eq!(http(body).setup_retry_class(0, 1, false), None, "{body}");
+            assert_eq!(http(body).setup_retry_class(1, 0, false), None, "{body}");
+        }
+    }
+
+    #[test]
+    fn the_shown_attempt_ignores_earlier_requests_that_recovered() {
+        let mut budget = RetryBudget::for_turn();
+        for _ in 0..3 {
+            budget.begin_request();
+            assert!(budget.claim_for(RetryStage::Stream, RetryClass::Transport, false));
+            budget.note_healthy_request();
+        }
+        budget.begin_request();
+        assert!(budget.claim_for(RetryStage::Setup, RetryClass::Server, false));
+        assert_eq!((budget.request_retries(), budget.total_retries()), (1, 4));
+        assert!(!budget.claim_for(RetryStage::Setup, RetryClass::Server, true));
+        assert_eq!(budget.request_retries(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_lost_connection_gets_seconds_to_come_back() {
+        // A port that was just closed refuses at once.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .unwrap()
+            .port();
+        let error = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("http://127.0.0.1:{port}/"))
+            .send()
+            .await
+            .unwrap_err();
+        let error = ProviderError::Transport(error);
+        let mut budget = RetryBudget::for_turn();
+        let mut waits = Vec::new();
+        loop {
+            let (class, stage) = error
+                .setup_retry_class(2, budget.total_retries(), false)
+                .unwrap();
+            assert_eq!((class, stage.as_str()), (RetryClass::Transport, "setup"));
+            let delay = error.retry_delay(class, budget.delay_step(stage));
+            if !budget.claim_for(stage, class, false) {
+                break;
+            }
+            waits.push(delay.as_secs());
+        }
+        assert_eq!(waits, [1, 2, 4, 8, 8]);
+        // A stream that broke after the headers keeps its short budget.
+        let mut budget = RetryBudget::for_turn();
+        let claims = (0..9)
+            .filter(|_| budget.claim_for(RetryStage::Stream, RetryClass::Transport, false))
+            .count();
+        assert_eq!(claims, usize::from(RetryBudget::DEFAULT_MAX_RETRIES));
     }
 
     #[test]

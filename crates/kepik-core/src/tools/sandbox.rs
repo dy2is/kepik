@@ -278,6 +278,13 @@ impl SandboxConfig {
         #[cfg(windows)]
         if self.native {
             if self.windows_mode == WindowsExecutionMode::TrustedHost {
+                if self.network != NetworkMode::Full {
+                    return SandboxStatus {
+                        available: false,
+                        kind: "windows_trusted_host".into(),
+                        reason: Some("Direct Windows commands require full network access.".into()),
+                    };
+                }
                 return super::windows_exec::trusted_status();
             }
             return SandboxStatus::windows_for_mode(self.network);
@@ -301,6 +308,14 @@ impl SandboxConfig {
             ));
         }
         if self.windows_mode == WindowsExecutionMode::TrustedHost {
+            // A direct host process cannot honor an isolation requirement.
+            // Never drop that requirement when constructing a command plan.
+            if self.network != NetworkMode::Full || network != NetworkMode::Full {
+                return Err(io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "Direct Windows commands require full network access. Use MXC for isolated commands.",
+                ));
+            }
             validate_roots(&self.workspace, &self.kepik_home)?;
             return super::windows_exec::plan_trusted(
                 &self.workspace,
@@ -849,13 +864,24 @@ mod tests {
                 .kind(),
             ErrorKind::PermissionDenied
         );
-        for reserved in ["/etc", "/usr", "/proc", "/run"] {
+        // A missing Unix path on Windows exercises canonicalization, not
+        // the reserved-root policy. Use the actual protected directories
+        // of the current platform, including a Windows system descendant.
+        #[cfg(not(windows))]
+        let roots = ["/etc", "/usr", "/proc", "/run"].map(PathBuf::from);
+        #[cfg(windows)]
+        let roots = {
+            let system = PathBuf::from(env::var_os("SystemRoot").unwrap());
+            [system.join("System32"), system]
+        };
+        for reserved in &roots {
             assert_eq!(
                 SandboxConfig::with_bwrap(reserved, kepik_home.path(), None, NetworkMode::Isolated)
                     .unwrap_err()
                     .kind(),
                 ErrorKind::PermissionDenied,
-                "workspace {reserved} must be refused"
+                "workspace {} must be refused",
+                reserved.display()
             );
         }
     }
@@ -1106,6 +1132,30 @@ env"#,
             trusted.windows_execution_mode(),
             WindowsExecutionMode::TrustedHost
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn trusted_host_requires_full_network_at_configuration_and_call_time() {
+        let project = tempdir().unwrap();
+        let state = tempdir().unwrap();
+        for (configured, requested) in [
+            (NetworkMode::Isolated, NetworkMode::Isolated),
+            (NetworkMode::Isolated, NetworkMode::Full),
+            (NetworkMode::Full, NetworkMode::Isolated),
+            (NetworkMode::Full, NetworkMode::Allow),
+            (NetworkMode::Full, NetworkMode::Invalid),
+        ] {
+            let config = SandboxConfig::detect(project.path(), state.path(), configured)
+                .unwrap()
+                .with_trusted_host();
+            if configured == NetworkMode::Isolated {
+                assert!(!config.status().available);
+            }
+            let err = config.plan_exec("Get-Date", requested).err().unwrap();
+            assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+            assert!(err.to_string().contains("full network access"));
+        }
     }
 
     #[test]

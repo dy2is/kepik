@@ -250,9 +250,8 @@ impl ApprovalBroker {
         let mut state = self.state.lock().expect("approval state lock poisoned");
         let mut journal = self.journal.lock().expect("journal lock poisoned");
         journal.refresh().map_err(ApprovalError::Journal)?;
-        let events = journal.read_all().map_err(ApprovalError::Journal)?;
         let mut seen = HashSet::new();
-        for event in &events {
+        for event in journal.events() {
             match event.kind() {
                 Some("approve_request") if self.owns(event) => {
                     let request: ApprovalRequest = serde_json::from_value(event.to_value())
@@ -437,8 +436,7 @@ impl ApprovalBroker {
             let mut state = self.state.lock().expect("approval state lock poisoned");
             check_recovery(&state)?;
             let mut journal = self.journal.lock().expect("journal lock poisoned");
-            let events = journal.read_all().map_err(ApprovalError::Journal)?;
-            let rules = self.rules_from_events(&events, &request.scope())?;
+            let rules = self.rules_from_events(journal.events(), &request.scope())?;
             let rule = rules.get(&request.family);
             let fired = match rule {
                 Some(ApprovalRule::Never) => "never",
@@ -619,7 +617,7 @@ impl ApprovalBroker {
         };
         let request = &pending.request;
         let mut journal = self.journal.lock().expect("journal lock poisoned");
-        let events = journal.read_all().map_err(ApprovalError::Journal)?;
+        let events = journal.events();
         // Serialize across brokers sharing the journal, not only cloned handles.
         if let Some(event) = events.iter().find(|event| {
             event.kind() == Some("approve_response")
@@ -650,7 +648,7 @@ impl ApprovalBroker {
         let timed_out = !stale
             && (requested.timed_out
                 || (decision != ApprovalDecision::Cancelled && now_ms() >= request.expires_at_ms));
-        let rules = self.rules_from_events(&events, &request.scope())?;
+        let rules = self.rules_from_events(events, &request.scope())?;
         let never = rules.get(&request.family) == Some(ApprovalRule::Never);
         let accepted = if stale || orphan || timed_out {
             ApprovalDecision::Orphaned
@@ -805,6 +803,38 @@ mod tests {
         let dir = tempdir().unwrap();
         let journal = Arc::new(Mutex::new(Journal::new(dir.path(), "session").unwrap()));
         (ApprovalBroker::new(journal.clone()), journal, dir)
+    }
+
+    #[test]
+    fn approval_recovery_refreshes_legacy_requests_and_rejects_mismatched_replies() {
+        let (_, journal, dir) = broker();
+        let mut writer = Journal::open_existing(dir.path(), "session").unwrap();
+        writer
+            .emit(
+                "approve_request",
+                json!({
+                    "approval_id":"a", "call_id":"c", "family":"workspace:rw",
+                    "fingerprint":"original", "description":"Edit", "expires_at_ms":0
+                }),
+            )
+            .unwrap();
+        let pending = ApprovalBroker::new(journal.clone()).pending();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].approval_id, "a");
+        writer
+            .emit(
+                "approve_response",
+                json!({
+                    "approval_id":"a", "call_id":"c",
+                    "fingerprint":"different", "decision":"allow"
+                }),
+            )
+            .unwrap();
+        let recovered = ApprovalBroker::new(journal);
+        assert!(recovered.pending().is_empty());
+        assert!(recovered
+            .recovery_error()
+            .is_some_and(|error| error.contains("response identity mismatch")));
     }
 
     #[tokio::test]

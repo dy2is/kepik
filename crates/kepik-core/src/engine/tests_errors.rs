@@ -18,7 +18,7 @@
 //! error message text bytes are untouched by the typing refactor.
 
 use super::*;
-use crate::engine::tests::{Harness, Response, ScriptedProvider};
+use crate::engine::tests::{failed_connect_trace, Harness, Response, ScriptedProvider};
 use crate::engine_error::{
     classify_provider_error, EngineError, ErrorCase, ErrorClassification, ErrorStage,
 };
@@ -37,7 +37,8 @@ const DEADLINE: Duration = Duration::from_secs(5);
 
 const CORPUS: &str = include_str!("../../tests/fixtures/engine/error_classification_cases.json");
 
-const CLOSED_CLASSIFICATIONS: [&str; 10] = [
+const CLOSED_CLASSIFICATIONS: [&str; 11] = [
+    "stall",
     "transport",
     "rate_limit",
     "server",
@@ -149,19 +150,7 @@ fn engine_public_api_is_fully_typed() {
 /// The setup arm: a dead endpoint fails transport at request start; after the
 /// per-turn retry budget is exhausted the turn fails on the typed setup error.
 async fn provider_setup_fixture() -> EngineError {
-    let home = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
-    let journal = Journal::new(home.path(), "setup-test").unwrap();
-    let host_journal = Arc::new(Mutex::new(Journal::new(home.path(), "setup-test").unwrap()));
-    let host = RuntimeToolHost::new(host_journal, workspace.path(), "setup-test").unwrap();
-    let mut engine = Engine::with_parts(
-        journal,
-        FsTool::new(workspace.path()).unwrap(),
-        ProviderClient::with_protocol("http://127.0.0.1:1", "", ProviderProtocol::OpenAi),
-        Box::new(host),
-        "test-model",
-    );
-    run_turn(&mut engine).await.unwrap_err()
+    failed_connect_trace().await.0
 }
 
 /// The stream arm: the SSE body ends without a finish or `[DONE]`, so the
@@ -898,41 +887,26 @@ async fn error_terminals_gain_additive_stage_and_classification() {
 // ---- RED test 5: retry rows stay byte-identical ----------------------------
 
 /// Canonical form of the retry rows with volatile ids/timestamps elided.
-/// Captured from the pre-H2 tree by the RED-phase golden probe
-/// (`retry-golden-pre-h2.json`) and re-asserted post-typing. A connection
+/// The H2 golden with the five connection waits from robust-2. A connection
 /// refused before anything was sent is a FREE retry: `billed:false`,
 /// `billing_risk:"request_not_sent"` (the `http500...billed_unknown` CAP-03
 /// pin keeps the server-class rows billed — see tests.rs).
-const RETRY_ROWS_GOLDEN: &str = r#"[{"n":4,"ts":"<ts>","kind":"retry","turn_id":"<turn_id>","class":"transport","retry":1,"delay_ms":50,"billed":false,"billing_risk":"request_not_sent","stage":"setup","reason":"provider transport error: error sending request"},{"n":7,"ts":"<ts>","kind":"retry","turn_id":"<turn_id>","class":"transport","retry":2,"delay_ms":100,"billed":false,"billing_risk":"request_not_sent","stage":"setup","reason":"provider transport error: error sending request"},{"n":10,"ts":"<ts>","kind":"retry","turn_id":"<turn_id>","class":"transport","retry":3,"delay_ms":200,"billed":false,"billing_risk":"request_not_sent","stage":"setup","reason":"provider transport error: error sending request"}]"#;
+const RETRY_ROWS_GOLDEN: &str = r#"[
+{"n":4,"ts":"<ts>","kind":"retry","turn_id":"<turn_id>","class":"transport","retry":1,"delay_ms":1000,"billed":false,"billing_risk":"request_not_sent","stage":"setup","reason":"provider transport error: error sending request"},
+{"n":7,"ts":"<ts>","kind":"retry","turn_id":"<turn_id>","class":"transport","retry":2,"delay_ms":2000,"billed":false,"billing_risk":"request_not_sent","stage":"setup","reason":"provider transport error: error sending request"},
+{"n":10,"ts":"<ts>","kind":"retry","turn_id":"<turn_id>","class":"transport","retry":3,"delay_ms":4000,"billed":false,"billing_risk":"request_not_sent","stage":"setup","reason":"provider transport error: error sending request"},
+{"n":13,"ts":"<ts>","kind":"retry","turn_id":"<turn_id>","class":"transport","retry":4,"delay_ms":8000,"billed":false,"billing_risk":"request_not_sent","stage":"setup","reason":"provider transport error: error sending request"},
+{"n":16,"ts":"<ts>","kind":"retry","turn_id":"<turn_id>","class":"transport","retry":5,"delay_ms":8000,"billed":false,"billing_risk":"request_not_sent","stage":"setup","reason":"provider transport error: error sending request"}
+]"#;
 
 #[tokio::test]
 async fn retry_rows_are_byte_identical_after_typing() {
-    let provider = ScriptedProvider::start(vec![answer("unused")]).await;
-    let home = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
-    let journal = Journal::new(home.path(), "retry-test").unwrap();
-    let host_journal = Arc::new(Mutex::new(Journal::new(home.path(), "retry-test").unwrap()));
-    let host = RuntimeToolHost::new(host_journal, workspace.path(), "retry-test").unwrap();
-    let mut engine = Engine::with_parts(
-        journal,
-        FsTool::new(workspace.path()).unwrap(),
-        ProviderClient::with_protocol("http://127.0.0.1:1", "", ProviderProtocol::OpenAi),
-        Box::new(host),
-        "test-model",
-    );
-    let result = run_turn(&mut engine).await;
-    assert!(result.unwrap_err().to_string().contains("after 3 retries"));
-    drop(provider);
-
-    let events = Journal::open_existing(home.path(), "retry-test")
-        .unwrap()
-        .read_all()
-        .unwrap();
+    let (_, events, _) = failed_connect_trace().await;
     let retries = events
         .iter()
         .filter(|event| event.kind() == Some("retry"))
         .collect::<Vec<_>>();
-    assert_eq!(retries.len(), 3, "the per-turn retry budget is untouched");
+    assert_eq!(retries.len(), 5, "three shared and two connection retries");
     for (index, retry) in retries.iter().enumerate() {
         assert_eq!(retry.get("class"), Some(&json!("transport")));
         assert_eq!(retry.get("stage"), Some(&json!("setup")));
@@ -943,7 +917,7 @@ async fn retry_rows_are_byte_identical_after_typing() {
         assert_eq!(retry.get("billing_risk"), Some(&json!("request_not_sent")));
     }
     // Byte-identity: canonicalize the volatile turn id and timestamp, then
-    // compare the whole row list against the pre-H2 golden.
+    // compare the whole row list against the connection golden.
     let rows = retries
         .iter()
         .map(|event| {
@@ -1028,28 +1002,10 @@ async fn trace_provider_failure() -> TraceRun {
 }
 
 async fn trace_retry() -> TraceRun {
-    let provider = ScriptedProvider::start(vec![answer("unused")]).await;
-    let home = tempdir().unwrap();
-    let workspace = tempdir().unwrap();
-    let journal = Journal::new(home.path(), "retry-test").unwrap();
-    let host_journal = Arc::new(Mutex::new(Journal::new(home.path(), "retry-test").unwrap()));
-    let host = RuntimeToolHost::new(host_journal, workspace.path(), "retry-test").unwrap();
-    let mut engine = Engine::with_parts(
-        journal,
-        FsTool::new(workspace.path()).unwrap(),
-        ProviderClient::with_protocol("http://127.0.0.1:1", "", ProviderProtocol::OpenAi),
-        Box::new(host),
-        "test-model",
-    );
-    let (result, _) = collect_chat(&mut engine).await;
-    assert!(result.unwrap_err().contains("after 3 retries"));
-    drop(provider);
+    let (_, events, _) = failed_connect_trace().await;
     TraceRun {
         id: "retry",
-        events: Journal::open_existing(home.path(), "retry-test")
-            .unwrap()
-            .read_all()
-            .unwrap(),
+        events,
     }
 }
 

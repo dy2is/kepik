@@ -148,7 +148,14 @@ const TASK_STATUSES: &[&str] = &[
 // This is the Rust cache envelope version, distinct from the projected
 // `kepik.workstate/2` data schema. Replay v5 prefixes from the journal because
 // their inconclusive attempts may include calls that were never dispatched.
-const CACHE_OWNER: &str = "kepik.rust.partial-workstate-cache/6";
+// Held keys and file fingerprints depend on the host's path semantics. A
+// foreign envelope can be rebuilt from the journal, never used as a prefix.
+const V6_CACHE_OWNER: &str = "kepik.rust.partial-workstate-cache/6";
+const WINDOWS_CACHE_OWNER: &str = "kepik.rust.partial-workstate-cache/7-windows";
+#[cfg(not(windows))]
+const CACHE_OWNER: &str = V6_CACHE_OWNER;
+#[cfg(windows)]
+const CACHE_OWNER: &str = WINDOWS_CACHE_OWNER;
 const LEGACY_CACHE_OWNER: &str = "kepik.rust.partial-workstate-cache/1";
 const PREVIOUS_CACHE_OWNERS: &[&str] = &[
     LEGACY_CACHE_OWNER,
@@ -156,6 +163,10 @@ const PREVIOUS_CACHE_OWNERS: &[&str] = &[
     "kepik.rust.partial-workstate-cache/3",
     "kepik.rust.partial-workstate-cache/4",
     "kepik.rust.partial-workstate-cache/5",
+    #[cfg(windows)]
+    V6_CACHE_OWNER,
+    #[cfg(not(windows))]
+    WINDOWS_CACHE_OWNER,
 ];
 const CACHE_TABLES: &[&str] = &[
     "meta",
@@ -1095,6 +1106,20 @@ impl TaskProjection {
         Ok(state)
     }
 
+    /// The accepted snapshot is flat. Its position, including malformed
+    /// rows, supplies the dense sequence. Never trust a row's own `n`.
+    pub(crate) fn reduce_snapshot(rows: &[Value]) -> io::Result<Self> {
+        let empty = Map::new();
+        let events = rows.iter().enumerate().map(|(index, row)| {
+            let fields = row.as_object().unwrap_or(&empty);
+            let kind = fields.get("kind").and_then(Value::as_str).unwrap_or("");
+            (index as u64, kind, fields)
+        });
+        let mut state = Self::default();
+        state.fold_batch(events, true)?;
+        Ok(state)
+    }
+
     /// Fold a journal suffix onto a projection whose watermark identifies the
     /// exact next dense sequence position. This mutates only the in-memory
     /// projection; callers must have independently verified prefix identity.
@@ -1105,49 +1130,63 @@ impl TaskProjection {
     /// re-stamping. The window is computed over the full batch position
     /// (watermark + suffix length), so full replays and cache tails match.
     pub fn reduce_tail(&mut self, events: &[NativeEvent]) -> io::Result<()> {
+        self.fold_batch(
+            events
+                .iter()
+                .map(|event| (event.seq, event.kind.as_str(), &event.payload)),
+            false,
+        )
+    }
+
+    fn fold_batch<'a>(
+        &mut self,
+        events: impl ExactSizeIterator<Item = (u64, &'a str, &'a Map<String, Value>)>,
+        flat: bool,
+    ) -> io::Result<()> {
         let tail_from = (self.watermark + events.len() as u64).saturating_sub(2);
-        for event in events {
-            if event.seq != self.watermark {
+        for (seq, kind, payload) in events {
+            if seq != self.watermark {
                 return Err(io::Error::new(
                     ErrorKind::InvalidData,
                     "task projection tail does not begin at its dense watermark",
                 ));
             }
-            let live = event.seq >= tail_from;
-            match event.kind.as_str() {
+            let live = seq >= tail_from;
+            // Typed records select named payload fields (items, notes,
+            // arguments, etc.). Only the census enumerates the envelope.
+            match kind {
                 "task" => {
                     self.typed_task_events_seen = true;
-                    self.fold_typed(&event.payload, event.seq)?;
+                    self.fold_typed(payload, seq)?;
                 }
                 "todo" => {
                     // Legacy engines paired task changes with a lossy todo
                     // mirror. A combined session snapshot is authoritative.
                     if !self.typed_task_events_seen
-                        || event.payload.get("notes").is_some_and(Value::is_array)
+                        || payload.get("notes").is_some_and(Value::is_array)
                     {
-                        self.fold_legacy(&event.payload, event.seq)?;
+                        self.fold_legacy(payload, seq)?;
                     }
                     // Session plans persist both sections in a single append.
-                    self.fold_note_field(&event.payload, event.seq, "notes");
+                    self.fold_note_field(payload, seq, "notes");
                 }
-                "objective" => self.fold_objective(&event.payload, event.seq),
-                "user" => self.fold_user_objective(&event.payload, event.seq),
-                "wstate" => self.fold_wstate(&event.payload),
-                "note" => self.fold_note(&event.payload, event.seq),
-                "hypothesis" => self.fold_hypothesis(&event.payload, event.seq),
-                "decision" => self.fold_decision(&event.payload, event.seq),
-                "held" => self.fold_held(&event.payload, event.seq),
+                "objective" => self.fold_objective(payload, seq),
+                "user" => self.fold_user_objective(payload, seq),
+                "wstate" => self.fold_wstate(payload, flat),
+                "note" => self.fold_note(payload, seq),
+                "hypothesis" => self.fold_hypothesis(payload, seq),
+                "decision" => self.fold_decision(payload, seq),
+                "held" => self.fold_held(payload, seq),
                 "meta" => {
-                    if let Some(cwd) = event.payload.get("cwd").and_then(Value::as_str) {
+                    if let Some(cwd) = payload.get("cwd").and_then(Value::as_str) {
                         self.cwd = cwd.to_owned();
                     }
                 }
-                "action" => self.fold_action(&event.payload, event.seq, live),
+                "action" => self.fold_action(payload, seq, live),
                 "effect_started" => {
                     // This fence survives a cache split before the receipt.
                     // A contradictory cancellation must stay inconclusive.
-                    if let Some(att) = event
-                        .payload
+                    if let Some(att) = payload
                         .get("call_id")
                         .and_then(Value::as_str)
                         .and_then(|cid| self.call_index.get(cid))
@@ -1163,11 +1202,11 @@ impl TaskProjection {
                         att.requests = 1;
                     }
                 }
-                "tool_result" => self.fold_result(&event.payload, event.seq, live),
-                "attempt" => self.fold_attempt(&event.payload, event.seq, live),
+                "tool_result" => self.fold_result(payload, seq, live),
+                "attempt" => self.fold_attempt(payload, seq, live),
                 _ => {}
             }
-            self.watermark = event.seq + 1;
+            self.watermark = seq + 1;
         }
         Ok(())
     }
@@ -1283,10 +1322,12 @@ impl TaskProjection {
         }
     }
 
-    fn fold_wstate(&mut self, payload: &Map<String, Value>) {
+    fn fold_wstate(&mut self, payload: &Map<String, Value>, flat: bool) {
         let mut census = BTreeMap::new();
         for (key, value) in payload {
-            if key == "n" || key == "kind" {
+            // A flat timestamp is envelope metadata. A native event may
+            // independently carry a payload field named ts.
+            if key == "n" || key == "kind" || (flat && key == "ts") {
                 continue;
             }
             if let Some(int) = value.as_i64() {
@@ -1644,10 +1685,14 @@ impl TaskProjection {
             else {
                 continue;
             };
+            #[cfg(windows)]
+            let path = windows_snapshot_key(&self.cwd, path);
+            #[cfg(not(windows))]
+            let path = path.to_owned();
             self.held.insert(
-                path.into(),
+                path.clone(),
                 HeldProjectionRecord {
-                    path: path.into(),
+                    path,
                     role: raw
                         .get("role")
                         .and_then(Value::as_str)
@@ -2517,6 +2562,61 @@ fn sig_of(path: &str) -> Option<[i64; 2]> {
     Some([metadata.len() as i64, mtime_ns])
 }
 
+// A replay from a POSIX host has no Windows drive. Looking up its cwd on
+// this host would silently attach the current process's drive to every key.
+#[cfg(windows)]
+fn posix_journal_path(cwd: &str, path: &str) -> Option<String> {
+    if !cwd.starts_with('/')
+        || cwd.starts_with("//")
+        || cwd.contains('\\')
+        || path.starts_with("//")
+        || path.contains('\\')
+        || matches!(
+            Path::new(path).components().next(),
+            Some(std::path::Component::Prefix(_))
+        )
+    {
+        return None;
+    }
+    let base = if path.starts_with('/') { "" } else { cwd };
+    let mut parts = Vec::new();
+    for part in base.split('/').chain(path.split('/')) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(part),
+        }
+    }
+    Some(format!("/{}", parts.join("/")))
+}
+
+// Native drive paths in a snapshot and relative receipts for those files
+// must use the same key. Leave foreign and device/UNC snapshot names alone.
+#[cfg(windows)]
+fn windows_snapshot_key(cwd: &str, path: &str) -> String {
+    use std::path::{Component, Prefix};
+    let full = Path::new(cwd).join(path);
+    if full.is_absolute()
+        && matches!(
+            full.components().next(),
+            Some(Component::Prefix(prefix))
+                if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        )
+    {
+        return canonical_path(cwd, path);
+    }
+    path.to_owned()
+}
+
+#[cfg(windows)]
+fn relative_file_key(base: &Path, key: &Path) -> String {
+    key.strip_prefix(base)
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| key.to_string_lossy().into_owned())
+}
+
 /// Python `storage.canonical_path` (storage.py:74-97): ONE path normalizer for
 /// bookkeeping keys. Relative spellings resolve against the SESSION cwd (never
 /// the process cwd), symlinks and `..` collapse, and an empty path stays empty.
@@ -2525,6 +2625,10 @@ fn sig_of(path: &str) -> Option<[i64; 2]> {
 fn canonical_path(cwd: &str, path: &str) -> String {
     if path.is_empty() {
         return String::new();
+    }
+    #[cfg(windows)]
+    if let Some(key) = posix_journal_path(cwd, path) {
+        return key;
     }
     let expanded = expanduser(path);
     let raw = Path::new(&expanded);
@@ -2758,6 +2862,20 @@ fn attempt_fingerprint(
             .and_then(Value::as_str)
             .unwrap_or("")
     };
+    #[cfg(windows)]
+    let relative = |path: &str| {
+        if path.is_empty() || cwd.is_empty() {
+            return path.to_owned();
+        }
+        if let Some(key) = posix_journal_path(cwd, path) {
+            return relative_file_key(Path::new(cwd), Path::new(&key));
+        }
+        // Resolve once for both the join and the prefix comparison.
+        let base = resolve_non_strict(Path::new(cwd));
+        let key = resolve_non_strict(&base.join(expanduser(path)));
+        relative_file_key(&base, &key)
+    };
+    #[cfg(not(windows))]
     let relative = |path: &str| {
         if path.is_empty() {
             return String::new();
@@ -3803,6 +3921,13 @@ mod tests {
 
     #[test]
     fn current_cache_loader_refuses_previous_owners_and_rehydrates_from_journal() {
+        let (local, foreign) = if cfg!(windows) {
+            (WINDOWS_CACHE_OWNER, V6_CACHE_OWNER)
+        } else {
+            (V6_CACHE_OWNER, WINDOWS_CACHE_OWNER)
+        };
+        assert_eq!(CACHE_OWNER, local);
+        assert!(PREVIOUS_CACHE_OWNERS.contains(&foreign));
         let root = tempdir().unwrap();
         let cache = root.path().join("work.sqlite3");
         let identity = WorkStateCacheIdentity {
@@ -5491,6 +5616,87 @@ mod tests {
         );
         let state = TaskProjection::reduce(journal.events()).unwrap();
         assert!(state.held.contains_key("/fixture/project/rel.txt"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_replay_preserves_foreign_file_keys_and_distinct_drives() {
+        let cwd = "/archive/dossier été";
+        assert_eq!(
+            canonical_path(cwd, "./src/../note"),
+            "/archive/dossier été/note"
+        );
+        assert_eq!(canonical_path(cwd, "/other/note"), "/other/note");
+        for path in [r"C:\work\note", "D:/work/note", r"\\server\share\note"] {
+            assert_eq!(posix_journal_path(cwd, path), None);
+        }
+        assert_eq!(posix_journal_path(r"C:\work", "note"), None);
+        let base = Path::new(r"\\?\C:\work");
+        let other = r"\\?\D:\work\note";
+        assert_eq!(relative_file_key(base, &base.join("note")), "note");
+        assert_eq!(relative_file_key(base, Path::new(other)), other);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_held_snapshot_and_receipts_keep_one_key_across_creation_and_cache_tail() {
+        let home = tempdir().unwrap();
+        let cwd = home.path().join("dossier été");
+        std::fs::create_dir(&cwd).unwrap();
+        let file = cwd.join("note.txt");
+        let mut journal = NativeJournal::create_session(
+            home.path(),
+            "s",
+            serde_json::json!({"cwd": cwd}).as_object().unwrap().clone(),
+        )
+        .unwrap();
+        append_obj(
+            &mut journal,
+            "held",
+            serde_json::json!({"entries":[{"path":file,"role":"read","ranges":[[1,2]],"first_ev":1}]}),
+        );
+        append_obj(
+            &mut journal,
+            "tool_result",
+            serde_json::json!({"name":"read","status":"succeeded","path":"note.txt","coverage":"held 3-4 of 8"}),
+        );
+        let prefix = TaskProjection::reduce(journal.events()).unwrap();
+        let cache = home.path().join("work.sqlite3");
+        let identity = WorkStateCacheIdentity {
+            source_journal_sha256: native_event_prefix_sha256(journal.events()).unwrap(),
+            event_count: prefix.watermark,
+            branch_token: "branch".into(),
+        };
+        rebuild_workstate_cache(&cache, &prefix, &identity).unwrap();
+        std::fs::write(&file, "materialized after the cached prefix").unwrap();
+        let key = file.canonicalize().unwrap().to_string_lossy().into_owned();
+        append_obj(
+            &mut journal,
+            "tool_result",
+            serde_json::json!({"name":"read","status":"succeeded","path":key,"coverage":"held 5-6 of 8"}),
+        );
+        append_obj(
+            &mut journal,
+            "tool_result",
+            serde_json::json!({"name":"edit","status":"succeeded","path":file}),
+        );
+        let replay = TaskProjection::reduce(journal.events()).unwrap();
+        let tail = rehydrate_workstate_projection(&cache, &identity, journal.events()).unwrap();
+        assert_eq!(
+            tail.source,
+            WorkStateProjectionSource::CacheTail { from_event: 3 }
+        );
+        assert_eq!(tail.projection.held, replay.held);
+        assert_eq!(tail.projection.fp_index, replay.fp_index);
+        assert_eq!(replay.attempts.len(), 2);
+        assert_eq!(replay.attempts["a1"].target, "note.txt (head)");
+        assert_eq!(replay.attempts["a1"].evs, vec![2, 3]);
+        assert_eq!(replay.held.len(), 1);
+        let row = &replay.held[&key];
+        assert_eq!(row.path, key);
+        assert_eq!(row.role, "edited");
+        assert_eq!(row.ranges, vec![[1, 2], [3, 4], [5, 6]]);
+        assert_eq!((row.first_ev, row.last_ev, row.total_lines), (1, 4, 8));
     }
 
     #[test]

@@ -619,10 +619,11 @@ impl ProgressWindow {
             hasher.update([0]);
             hasher.update(output_digest);
             hasher.finalize().into()
-        } else if matches!(
+        } else if (matches!(
             result.name.as_str(),
             "mcp_call" | "web" | "spawn" | "update_plan"
-        ) && result.executed
+        ) || brings_reports(result))
+            && result.executed
             && result.status == ToolStatus::Succeeded
             && result.meta["idempotent_replay"] != true
             && result.meta["timed_out"] != true
@@ -646,6 +647,16 @@ impl ProgressWindow {
             self.last_progress = step.saturating_add(1);
         }
     }
+}
+
+/// Waiting alone is no progress. A report it returns is new evidence.
+fn brings_reports(result: &ToolResult) -> bool {
+    result.name == "wait_agent"
+        && serde_json::from_str::<serde_json::Value>(&result.text).is_ok_and(|value| {
+            value["reports"]
+                .as_array()
+                .is_some_and(|reports| !reports.is_empty())
+        })
 }
 
 fn inspection_tool(result: &ToolResult) -> Option<&'static str> {
@@ -724,6 +735,22 @@ fn near_key(fingerprint: &str) -> String {
     out
 }
 
+/// Keep provenance until assembly decides which tool bodies are still visible.
+#[derive(Default)]
+struct HeldReads {
+    calls: Vec<(String, usize, usize)>,
+    lines: Vec<(usize, usize)>,
+}
+
+impl HeldReads {
+    fn rebuild(&mut self) {
+        self.lines.clear();
+        for &(_, start, end) in &self.calls {
+            merge_interval(&mut self.lines, start, end);
+        }
+    }
+}
+
 /// Tracks effect fingerprints across the iterations of one turn.
 #[derive(Default)]
 pub(crate) struct NoProgress {
@@ -735,7 +762,7 @@ pub(crate) struct NoProgress {
     commands: BTreeMap<String, CommandAttempts>,
     consecutive_replan_blocks: usize,
     inspections: BTreeMap<String, Inspection>,
-    read_coverage: BTreeMap<String, Vec<(usize, usize)>>,
+    read_coverage: BTreeMap<String, HeldReads>,
     redundant_reads: BTreeMap<String, usize>,
     redundant_read_batch: BTreeMap<String, u32>,
     command_history: BTreeMap<[u8; 32], Frequency>,
@@ -949,6 +976,22 @@ impl NoProgress {
         item.frequency.count > REPEAT_TOLERANCE
     }
 
+    pub(super) fn evict_call_ids(&mut self, evicted: &BTreeSet<String>) {
+        if evicted.is_empty() {
+            return;
+        }
+        self.read_coverage.retain(|path, reads| {
+            let before = reads.calls.len();
+            reads.calls.retain(|(id, _, _)| !evicted.contains(id));
+            if before != reads.calls.len() {
+                reads.rebuild();
+                self.redundant_reads.remove(path);
+                self.redundant_read_batch.remove(path);
+            }
+            !reads.calls.is_empty()
+        });
+    }
+
     fn record_redundant_read(&mut self, result: &ToolResult) {
         if result.name != "read" || result.meta["idempotent_replay"] == true {
             return;
@@ -971,9 +1014,14 @@ impl NoProgress {
             return;
         }
         let total_lines = end - start + 1;
-        let intervals = self.read_coverage.entry(path_key.clone()).or_default();
-        let new_lines = uncovered_lines(intervals, start, end);
-        merge_interval(intervals, start, end);
+        let reads = self.read_coverage.entry(path_key.clone()).or_default();
+        if reads.calls.len() >= 256 {
+            reads.calls.drain(..128);
+            reads.rebuild();
+        }
+        let new_lines = uncovered_lines(&reads.lines, start, end);
+        reads.calls.push((result.call_id.clone(), start, end));
+        merge_interval(&mut reads.lines, start, end);
         if total_lines >= 5 && new_lines.saturating_mul(5) < total_lines {
             self.bump_redundant_read(path_key);
         }
@@ -1316,6 +1364,25 @@ impl NoProgress {
         }
     }
 
+    /// Count batches, not parallel siblings. This is a soft checkpoint, never
+    /// evidence of a stall. Fresh results still extend the adaptive window.
+    /// The steps differ from the silence and command reminders (4, 8, 16), so
+    /// one request never carries two of them.
+    pub(super) fn synthesis_hint(&self) -> Option<String> {
+        let n = self.batches_without_effect.saturating_add(1);
+        if !matches!(n, 10 | 20)
+            || self.plan_completed
+            || self.batch_failed
+            || !self.batch_had_exploration
+            || self.batch_had_effect
+        {
+            return None;
+        }
+        Some(format!(
+            "After {n} exploratory batches, reconcile earlier findings with the latest instructions. Reuse verified values, check only missing or conflicting evidence at its source, and carry each supported conclusion into the requested result."
+        ))
+    }
+
     fn reset_command_advice(&mut self) {
         self.inspections.clear();
         self.read_coverage.clear();
@@ -1469,10 +1536,7 @@ impl NoProgress {
             if !hint.is_empty() {
                 hint.push(' ');
             }
-            hint.push_str(&format!(
-                "{} consecutive tool batches without visible text. Include a short progress update with a finding and the next step alongside any further calls, unless the user requested silence.",
-                self.silent_batches
-            ));
+            hint.push_str("Share a useful new finding in one plain sentence unless the user asked for silence. Otherwise continue without visible text.");
         }
         if std::mem::take(&mut self.command_seen) {
             self.command_batches = self.command_batches.saturating_add(1);
@@ -1511,7 +1575,7 @@ impl NoProgress {
             let display = crate::quality::craft::advisory_path(&path)
                 .unwrap_or_else(|| "this file".to_owned());
             hint = format!(
-                "Redundant inspection: you already hold {display} in context ({count} repeated reads without edits). Stop re-reading and answer the user directly or execute the next concrete edit/command."
+                "You requested overlapping lines of {display} {count} times. Reuse any visible lines and read only what is missing."
             );
         }
         let batch_had_effect = std::mem::take(&mut self.batch_had_effect);
@@ -2424,6 +2488,48 @@ mod tests {
     }
 
     #[test]
+    fn evicting_a_read_keeps_overlapping_sources_and_other_files() {
+        let mut tracker = NoProgress::new();
+        let read = |id: &str, path: &str, start: usize, end: usize| {
+            let mut r = observation("read", id);
+            r.call_id = id.to_owned();
+            r.meta = json!({"path":path,"start_line":start,"end_line":end});
+            r
+        };
+        for r in [
+            read("a", "one.rs", 1, 30),
+            read("b", "one.rs", 20, 50),
+            read("c", "two.rs", 1, 50),
+            read("d", "two.rs", 1, 50),
+            read("e", "one.rs", 1, 12),
+        ] {
+            tracker.record_redundant_read(&r);
+            tracker.finish_batch(true);
+        }
+        tracker.evict_call_ids(&BTreeSet::from(["a".into(), "e".into()]));
+        tracker.record_redundant_read(&read("f", "one.rs", 1, 12));
+        assert!(tracker.finish_batch(true).is_none());
+        assert!(!tracker.redundant_reads.contains_key("one.rs"));
+        tracker.record_redundant_read(&read("g", "two.rs", 5, 15));
+        assert!(tracker.finish_batch(true).unwrap().contains("two.rs"));
+        tracker.record_redundant_read(&read("h", "one.rs", 21, 30));
+        assert!(tracker.finish_batch(true).is_none());
+        tracker.record_redundant_read(&read("i", "one.rs", 30, 44));
+        assert!(tracker.finish_batch(true).unwrap().contains("one.rs"));
+    }
+
+    #[test]
+    fn a_quiet_batch_only_invites_useful_updates() {
+        let mut tracker = NoProgress::new();
+        for _ in 0..3 {
+            assert!(tracker.finish_batch(false).is_none());
+        }
+        let hint = tracker.finish_batch(false).unwrap();
+        assert!(hint.contains("useful new finding") && hint.contains("asked for silence"));
+        assert!(!hint.contains("batches"));
+    }
+
+    #[test]
     fn no_progress_emits_redundant_inspection_advice_on_cached_and_shifted_reads() {
         let mut tracker = NoProgress::new();
         let make_cached = |path: &str, start: usize, end: usize| {
@@ -2450,7 +2556,7 @@ mod tests {
             .expect("second redundant cached read must advise");
         assert_eq!(
             hint,
-            "Redundant inspection: you already hold src/lib.rs in context (2 repeated reads without edits). Stop re-reading and answer the user directly or execute the next concrete edit/command."
+            "You requested overlapping lines of src/lib.rs 2 times. Reuse any visible lines and read only what is missing."
         );
 
         // Unrelated batch without redundant read -> must not repeat advice.
@@ -2464,9 +2570,9 @@ mod tests {
         let hint4 = tracker
             .finish_batch(true)
             .expect("fourth redundant cached read must advise");
-        assert!(
-            hint4.contains("(4 repeated reads without edits)"),
-            "{hint4}"
+        assert_eq!(
+            hint4,
+            "You requested overlapping lines of src/lib.rs 4 times. Reuse any visible lines and read only what is missing."
         );
 
         // Edit resets redundant read counter and coverage for that path.
@@ -2491,7 +2597,7 @@ mod tests {
             .expect("second shifted-offset redundant read must advise");
         assert_eq!(
             shifted_hint,
-            "Redundant inspection: you already hold src/engine.rs in context (2 repeated reads without edits). Stop re-reading and answer the user directly or execute the next concrete edit/command."
+            "You requested overlapping lines of src/engine.rs 2 times. Reuse any visible lines and read only what is missing."
         );
     }
 

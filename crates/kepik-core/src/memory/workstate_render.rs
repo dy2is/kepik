@@ -380,6 +380,22 @@ fn plan_warning(events: &[Value], plan: u64) -> Option<String> {
     None
 }
 
+/// Only a native file receipt can attest a prior publication. A later
+/// failure can concern a retry, and says nothing about the previous bytes.
+/// Keep result bodies and paths out of this reminder.
+fn publication_event(row: &Value) -> Option<u64> {
+    (row["kind"] == "tool_result"
+        && row["protocol"] == crate::tools::model::TOOL_RESULT_PROTOCOL
+        && matches!(row["tool"].as_str(), Some("write" | "edit"))
+        && row["status"] == "succeeded"
+        && row["executed"] == true
+        && row["error_kind"].is_null()
+        && row["meta"]["idempotent_replay"] != true
+        && row["meta"]["file_publication"] != "not_published")
+        .then(|| row["n"].as_u64())
+        .flatten()
+}
+
 // Keep tool output out of the system layer. Only the local plan validator's
 // exact identifier grammar may supply a variable part of the explanation.
 fn receipt_cause(events: &[Value], attempt: &AttemptProjectionRecord) -> String {
@@ -766,6 +782,26 @@ impl TaskProjection {
             &format!("{} blocked tasks", blocked.len()),
         ));
 
+        // A failed retry says nothing about bytes published earlier in this
+        // turn. Without a later failure the write receipt speaks for itself.
+        if let Some(start) = events
+            .iter()
+            .rposition(|r| r["kind"] == "turn_start" || r["kind"] == "turn_end")
+        {
+            if events[start]["kind"] == "turn_start" {
+                let files = events[start + 1..].iter().rev().filter(|r| {
+                    r["kind"] == "tool_result"
+                        && matches!(r["tool"].as_str(), Some("write" | "edit"))
+                });
+                let mut files = files.peekable();
+                if files.peek().is_some_and(|r| r["status"] != "succeeded") {
+                    if let Some(n) = files.find_map(publication_event) {
+                        out.push(format!("File change succeeded at ev:{n} before a later attempt failed. Check current contents before retrying."));
+                    }
+                }
+            }
+        }
+
         // 4 — dead-ends (custom structure, NOT a _section)
         let mut all_dead: Vec<&AttemptProjectionRecord> = self
             .attempts
@@ -825,6 +861,26 @@ impl TaskProjection {
                 None => String::new(),
             };
             let cause = receipt_cause(events, a);
+            if native && a.tries > 1 && matches!(a.tool.as_str(), "write" | "edit") {
+                // Attempts share a fingerprint. Their latest verdict is not a
+                // count of failures. Name the latest receipt independently.
+                let past = events
+                    .iter()
+                    .rev()
+                    .filter_map(publication_event)
+                    .find(|&n| n < a.last_ev && a.evs.contains(&n))
+                    .map_or_else(String::new, |n| format!(", earlier success ev:{n}"));
+                lines.push(format!(
+                    "- {} {} `{}` → latest {} ev:{}{past} ({} attempts){cause}",
+                    a.id,
+                    a.fp_class,
+                    one_line(&a.target, 60),
+                    a.verdict.to_uppercase(),
+                    a.last_ev,
+                    a.tries
+                ));
+                continue;
+            }
             if native && a.tool == "update_plan" && !cause.is_empty() {
                 // The serialized plan can crowd out the field that failed validation.
                 lines.push(format!(
@@ -1427,6 +1483,42 @@ mod tests {
             assert!(!render_native(&rows, 1200).contains("may be stale"));
             rows.truncate(6);
         }
+    }
+
+    #[test]
+    fn a_failed_file_retry_does_not_relabel_a_published_change() {
+        let action = |n: u64, id: &str| json!({"n":n,"kind":"action","tool":"write","call_id":id,"arguments":{"path":"guide.md","content":"v1"}});
+        let mut rows = vec![
+            json!({"n":0,"kind":"turn_start","turn_id":"s"}),
+            action(1, "a"),
+            json!({"n":2,"kind":"tool_result","protocol":crate::tools::model::TOOL_RESULT_PROTOCOL,"tool":"write","call_id":"a","status":"succeeded","executed":true,"text":"UNTRUSTED_BODY","meta":{"bytes_written":2}}),
+            action(3, "b"),
+            json!({"n":4,"kind":"tool_result","protocol":crate::tools::model::TOOL_RESULT_PROTOCOL,"tool":"write","call_id":"b","status":"failed","executed":false,"error_kind":"constraint","meta":{"file_publication":"not_published"}}),
+        ];
+        let view = render_native(&rows, 1200);
+        assert!(view.contains("File change succeeded at ev:2"), "{view}");
+        assert!(
+            view.contains("latest FAILED ev:4, earlier success ev:2"),
+            "{view}"
+        );
+        assert!(!view.contains("FAILED ×2") && !view.contains("UNTRUSTED_BODY"));
+        // A write that worked needs no reminder on every later request.
+        assert!(!render_native(&rows[..3], 1200).contains("File change succeeded"));
+        for (field, value) in [
+            ("tool", json!("read")),
+            ("status", json!("failed")),
+            ("executed", json!(false)),
+            ("protocol", json!("other")),
+            ("meta", json!({"idempotent_replay":true})),
+            ("meta", json!({"file_publication":"not_published"})),
+        ] {
+            let mut changed = rows[2].clone();
+            changed[field] = value;
+            assert_eq!(super::publication_event(&changed), None, "{field}");
+        }
+        rows.push(json!({"n":5,"kind":"turn_end","turn_id":"s","reason":"done"}));
+        rows.push(json!({"n":6,"kind":"turn_start","turn_id":"next"}));
+        assert!(!render_native(&rows, 1200).contains("File change succeeded at ev:2"));
     }
 
     #[test]

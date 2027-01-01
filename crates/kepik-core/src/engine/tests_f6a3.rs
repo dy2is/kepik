@@ -947,6 +947,533 @@ fn non_unicode_spine_value_is_refused_not_treated_as_unset() {
 // RED 2 — ON: assembly projects IR roles
 // ---------------------------------------------------------------------------
 
+/// Exercise the provider projection after a cold reopen, including the default
+/// output reservation. This deliberately does not call the resolver in isolation.
+fn project_conversation(rows: &[Value]) -> context_pipeline::PreparedContext {
+    project_conversation_with_window(rows, 24_576)
+}
+
+fn project_conversation_with_window(
+    rows: &[Value],
+    window: u64,
+) -> context_pipeline::PreparedContext {
+    let dir = TempDir::new().unwrap();
+    let spine = spine_for(dir.path(), "conversation-pressure");
+    spine.set_window_override(window);
+    spine
+        .assemble(
+            ContextJournalSnapshot::without_episodes(rows.to_vec(), "events.jsonl"),
+            "t2",
+            &[],
+            "",
+            None,
+            None,
+            crate::engine::context_pipeline::RouteIdentity {
+                model: "fixture",
+                protocol: None,
+                route: None,
+            },
+        )
+        .unwrap()
+}
+
+#[test]
+fn one_native_photo_survives_a_small_window_without_a_base64_text_charge() {
+    let image = "aBcd".repeat(20_000);
+    let rows = vec![
+        json!({"n":0,"kind":"turn_start","turn_id":"t2"}),
+        json!({"n":1,"kind":"user","turn_id":"t2","text":"Describe the photo.",
+            "media":[{"media_type":"image/png","data":image}]}),
+    ];
+    let p = project_conversation(&rows);
+    let s = &p.stats.pressure;
+    assert!(s.fits && s.final_tokens >= 8192 && s.final_tokens < s.available);
+    assert!(!s.rungs.iter().any(|r| r == "drop-media"));
+    let parts: Vec<_> = p
+        .projection
+        .messages
+        .iter()
+        .flat_map(|m| m.media.iter().flatten())
+        .collect();
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0].data.len(), image.len());
+    assert!(parts[0].data == image);
+}
+
+#[test]
+fn historical_photo_pressure_keeps_the_current_user_photo() {
+    let rows = vec![
+        json!({"n":0,"kind":"turn_start","turn_id":"t1"}),
+        json!({"n":1,"kind":"user","text":"First photo.","turn_id":"t1",
+            "media":[{"media_type":"image/jpeg","data":"AQID".repeat(20_000)}]}),
+        json!({"n":2,"kind":"assistant","text":"A small envelope."}),
+        json!({"n":3,"kind":"turn_end","turn_id":"t1","reason":"done"}),
+        json!({"n":4,"kind":"turn_start","turn_id":"t2"}),
+        json!({"n":5,"kind":"user","text":"What is in this one?","turn_id":"t2",
+            "media":[{"media_type":"image/png","data":"QkJC".repeat(20_000)}]}),
+    ];
+    let p = project_conversation(&rows);
+    assert!(p.stats.pressure.fits);
+    let parts: Vec<_> = p
+        .projection
+        .messages
+        .iter()
+        .flat_map(|m| m.media.iter().flatten())
+        .collect();
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0].media_type, "image/png");
+    assert_eq!(p.stats.pressure.omitted_input_media_n, None);
+    assert!(parts[0].data == "QkJC".repeat(20_000));
+    let current = p
+        .projection
+        .messages
+        .iter()
+        .find(|m| m.content == "What is in this one?")
+        .unwrap();
+    assert!(current.media.is_some());
+    assert!(p
+        .projection
+        .messages
+        .iter()
+        .any(|m| m.content.contains("media payload dropped")));
+
+    // With room for two images, stop at the first fitting projection.
+    // The second historical image must remain available for comparison.
+    let mut more = rows;
+    more.splice(
+        4..4,
+        [
+            json!({"kind":"turn_start","turn_id":"between"}),
+            json!({"kind":"user","text":"Second photo.","turn_id":"between",
+            "media":[{"media_type":"image/webp","data":"QUJD".repeat(20_000)}]}),
+            json!({"kind":"assistant","text":"A small box."}),
+            json!({"kind":"turn_end","turn_id":"between","reason":"done"}),
+        ],
+    );
+    for (n, row) in more.iter_mut().enumerate() {
+        row["n"] = json!(n);
+    }
+    let p = project_conversation_with_window(&more, 32_768);
+    assert!(p.stats.pressure.fits);
+    assert_eq!(p.stats.pressure.omitted_input_media_n, None);
+    let formats = p
+        .projection
+        .messages
+        .iter()
+        .flat_map(|m| m.media.iter().flatten())
+        .map(|part| part.media_type.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(formats, ["image/webp", "image/png"]);
+}
+
+#[test]
+fn mixed_media_pressure_never_reports_image_positions() {
+    let rows = vec![
+        json!({"n":0,"kind":"turn_start","turn_id":"t2"}),
+        json!({"n":1,"kind":"user","text":"Compare these.","turn_id":"t2",
+            "media":[{"media_type":"video/mp4","data":"AQID"},
+                     {"media_type":"application/pdf","data":"QkJC"},
+                     {"media_type":"image/webp","data":"QUJD"}]}),
+    ];
+    let p = project_conversation(&rows);
+    assert!(p.stats.pressure.fits);
+    assert_eq!(p.stats.pressure.omitted_input_media_n, Some(1));
+    assert_eq!(p.stats.pressure.input_image_omission, None);
+    let current = p
+        .projection
+        .messages
+        .iter()
+        .find(|m| m.media.is_some())
+        .unwrap();
+    assert!(current.content.contains("first 2 of 3 attachments"));
+    assert!(!current.content.contains("images"));
+    assert_eq!(current.media.as_ref().unwrap()[0].data, "QUJD");
+    assert_eq!(rows[1]["media"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn too_many_images_report_only_the_affected_input_and_retain_the_last_one() {
+    let mut rows = vec![
+        json!({"n":0,"kind":"turn_start","turn_id":"t2"}),
+        json!({"n":1,"kind":"user","text":"Compare these.","turn_id":"t2",
+            "media":[{"media_type":"image/jpeg","data":"AQID"},
+                     {"media_type":"image/png","data":"QkJC"},
+                     {"media_type":"image/webp","data":"QUJD"}]}),
+    ];
+    let p = project_conversation(&rows);
+    let s = &p.stats.pressure;
+    assert!(s.fits && s.final_tokens >= 8192);
+    assert_eq!(s.omitted_input_media_n, Some(1));
+    assert_eq!(
+        s.input_image_omission,
+        kepik_types::InputImageOmission::new(2, 3)
+    );
+    let current = p
+        .projection
+        .messages
+        .iter()
+        .find(|m| m.media.is_some())
+        .unwrap();
+    let remaining = current.media.as_ref().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].data, "QUJD");
+    assert!(current.content.contains("first 2 of 3 images"));
+    let mut mixed = rows.clone();
+    mixed[1]["attachments"] = json!([{"is_image":false,"media_type":"text/plain"}]);
+    let stats = project_conversation(&mixed).stats.pressure;
+    assert_eq!(stats.omitted_input_media_n, Some(1));
+    assert_eq!(stats.input_image_omission, None);
+    let mut follow_up = rows.clone();
+    follow_up.push(json!({"n":2,"kind":"provider_request","turn_id":"t2"}));
+    assert_eq!(
+        project_conversation(&follow_up)
+            .stats
+            .pressure
+            .omitted_input_media_n,
+        None
+    );
+    follow_up[2] = json!({"n":2,"kind":"turn_start","turn_id":"again","continued_from_turn":"t2"});
+    assert_eq!(
+        project_conversation(&follow_up)
+            .stats
+            .pressure
+            .omitted_input_media_n,
+        None
+    );
+    rows.push(json!({"n":2,"kind":"assistant","text":"Only the final image arrived."}));
+    rows.push(json!({"n":3,"kind":"turn_start","turn_id":"t3"}));
+    rows.push(json!({"n":4,"kind":"user","text":"Tell me a story instead."}));
+    let later = project_conversation(&rows);
+    assert_eq!(later.stats.pressure.omitted_input_media_n, None);
+    assert_eq!(rows[1]["media"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn text_steering_before_dispatch_keeps_the_current_image_and_its_original_row() {
+    let rows = vec![
+        json!({"n":0,"kind":"turn_start","turn_id":"t2"}),
+        json!({"n":1,"kind":"user","text":"Compare these.","turn_id":"t2",
+               "media":[{"media_type":"image/png","data":"AQID"},
+                        {"media_type":"image/png","data":"QUJD"}]}),
+        json!({"n":2,"kind":"user","text":"Read the signs.","turn_id":"t2","steer":true}),
+        json!({"n":3,"kind":"steer","op":"inject","turn_id":"t2"}),
+        json!({"n":4,"kind":"user","text":"Focus on the last one.","turn_id":"t2","steer":true}),
+    ];
+    let p = project_conversation(&rows);
+    assert!(p.stats.pressure.fits);
+    assert_eq!(p.stats.pressure.omitted_input_media_n, Some(1));
+    let images: Vec<_> = p
+        .projection
+        .messages
+        .iter()
+        .flat_map(|m| m.media.iter().flatten())
+        .map(|part| part.data.as_str())
+        .collect();
+    assert_eq!(images, ["QUJD"]);
+    assert!(p
+        .projection
+        .messages
+        .iter()
+        .any(|m| m.content.contains("first 1 of 2 images")));
+
+    // A real new message, a foreign correction and a later request must
+    // never attach this warning to an old submission.
+    for boundary in [
+        json!({"n":3,"kind":"user","text":"Another topic.","turn_id":"t2"}),
+        json!({"n":3,"kind":"user","text":"Another turn.","turn_id":"other","steer":true}),
+        json!({"n":3,"kind":"provider_request","turn_id":"t2"}),
+        json!({"n":3,"kind":"turn_start","turn_id":"t2"}),
+    ] {
+        let mut unrelated = rows.clone();
+        unrelated[3] = boundary;
+        let later = project_conversation(&unrelated);
+        assert_eq!(later.stats.pressure.omitted_input_media_n, None);
+    }
+}
+
+#[test]
+fn steered_photos_survive_tool_followups_and_linked_play_without_repeating_the_notice() {
+    for linked in [false, true] {
+        let root = if linked { "t0" } else { "t2" };
+        let mut rows = vec![
+            json!({"n":0,"kind":"turn_start","turn_id":root}),
+            json!({"n":1,"kind":"user","text":"Compare these.","turn_id":root,
+                   "media":[{"media_type":"image/png","data":"AQID"},
+                            {"media_type":"image/png","data":"QUJD"}]}),
+            json!({"n":2,"kind":"provider_request","turn_id":root}),
+        ];
+        if linked {
+            rows.extend([
+                json!({"n":3,"kind":"turn_end","turn_id":"t0","reason":"error"}),
+                json!({"n":4,"kind":"turn_start","turn_id":"t1","continued_from_turn":"t0"}),
+                json!({"n":5,"kind":"turn_end","turn_id":"t1","reason":"cancelled"}),
+                json!({"n":6,"kind":"turn_start","turn_id":"t2","continued_from_turn":"t1"}),
+            ]);
+        }
+        let n = rows.len();
+        rows.push(
+            json!({"n":n,"kind":"user","text":"Only the last sign.","turn_id":"t2","steer":true}),
+        );
+        for step in 0..2 {
+            let p = project_conversation(&rows);
+            assert!(p.stats.pressure.fits);
+            assert_eq!(p.stats.pressure.omitted_input_media_n, None);
+            let messages = &p.projection.messages;
+            let images = messages
+                .iter()
+                .flat_map(|m| m.media.iter().flatten())
+                .map(|part| part.data.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(images, ["QUJD"], "linked={linked}, step={step}");
+            assert!(messages
+                .iter()
+                .any(|m| m.content.contains("Only the last sign.")));
+            if step == 1 {
+                assert!(messages
+                    .iter()
+                    .any(|m| m.role == "tool" && m.content.contains("Paris")));
+                break;
+            }
+            rows.extend([
+                json!({"n":n+1,"kind":"provider_request","turn_id":"t2"}),
+                json!({"n":n+2,"kind":"assistant","text":"","turn_id":"t2",
+                       "tool_calls":[{"id":"check","name":"read","arguments":{"path":"sign.txt"}}]}),
+                json!({"n":n+3,"kind":"tool_result","turn_id":"t2","call_id":"check","tool":"read",
+                       "executed":true,"status":"succeeded","text":"Paris"}),
+            ]);
+        }
+        // A text-only replacement or a broken link cannot grant the
+        // same priority to a historical image.
+        if linked {
+            rows[6]["continued_from_turn"] = json!("t0");
+        } else {
+            rows[n]["steer"] = json!(false);
+        }
+        let stale = project_conversation(&rows);
+        assert!(stale.projection.messages.iter().all(|m| m.media.is_none()));
+        assert_eq!(stale.stats.pressure.omitted_input_media_n, None);
+    }
+}
+
+#[test]
+fn full_request_takes_priority_over_a_duplicate_under_pressure() {
+    let request = format!(
+        "{}KEEP-COBALT-731{}",
+        "a ".repeat(9_500),
+        " b".repeat(9_500)
+    );
+    let prepared = project_conversation(&[
+        json!({"n":0,"kind":"turn_start","turn_id":"t2"}),
+        json!({"n":1,"kind":"user","text":request,"turn_id":"t2"}),
+    ]);
+    let s = &prepared.stats.pressure;
+    assert!(s.fits && s.final_tokens <= s.available);
+    assert!(
+        prepared
+            .projection
+            .messages
+            .iter()
+            .any(|m| m.role == "user" && m.content == request),
+        "lost the original: estimated {}, budget {}, sent {}, rungs {:?}",
+        s.before_tokens,
+        s.available,
+        s.final_tokens,
+        s.rungs
+    );
+}
+
+#[test]
+fn fresh_user_followup_is_not_echoed_together_with_old_requests() {
+    let first = "Could you write a thank-you note to my neighbour?";
+    let reply = "One sentence for Jade, no quotation marks.";
+    let mut rows = vec![
+        json!({"n":0,"kind":"turn_start","turn_id":"t1"}),
+        json!({"n":1,"kind":"user","turn_id":"t1","text":first}),
+        json!({"n":2,"kind":"assistant","turn_id":"t1","text":"Here is a first draft."}),
+        json!({"n":3,"kind":"turn_end","turn_id":"t1","reason":"done"}),
+        json!({"n":4,"kind":"turn_start","turn_id":"t2"}),
+        json!({"n":5,"kind":"user","turn_id":"t2","text":reply}),
+    ];
+    let padded = format!("  {reply}\r\n");
+    for text in [reply, first, padded.as_str()] {
+        rows[5]["text"] = json!(text);
+        let prepared = project_conversation(&rows);
+        let users = prepared
+            .projection
+            .messages
+            .iter()
+            .filter(|m| m.role == "user")
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            users.iter().filter(|s| s.contains(first)).count(),
+            if text == first { 2 } else { 1 }
+        );
+        assert_eq!(
+            users.iter().filter(|s| s.contains(reply)).count(),
+            usize::from(text.trim() == reply)
+        );
+        assert!(users.contains(&text));
+        assert!(users
+            .iter()
+            .all(|s| !s.contains("Earlier user messages for context")));
+    }
+    rows[5]["text"] = json!(reply);
+    rows.push(
+        json!({"n":6,"kind":"user","turn_id":"t2","text":"Keep the formal address.","steer":true}),
+    );
+    let correction = project_conversation(&rows);
+    let last = correction.projection.messages.last().unwrap();
+    assert_eq!(last.role, "user");
+    assert!(last.content.contains(reply) && last.content.contains("Keep the formal address."));
+}
+
+#[test]
+fn attachment_only_turn_does_not_repeat_an_answered_instruction() {
+    let mut rows = vec![
+        json!({"n":0,"kind":"turn_start","turn_id":"t0"}),
+        json!({"n":1,"kind":"user","text":"Draft a handbook."}),
+        json!({"n":2,"kind":"assistant","text":"Ready."}),
+        json!({"n":3,"kind":"turn_start","turn_id":"t1"}),
+        json!({"n":4,"kind":"user","text":"Rename it MARIGOLD-74."}),
+        json!({"n":5,"kind":"assistant","text":"Renamed."}),
+        json!({"n":6,"kind":"turn_start","turn_id":"t2"}),
+        json!({"n":7,"kind":"user","turn_id":"t2","text":"","attachments":[{"name":"notes.txt"}],
+           "provider_text":"\n\n[Attached file: notes.txt (5 B)]\n[File excerpt]\nhello\n[/File excerpt]"}),
+    ];
+    let p = project_conversation(&rows);
+    assert!(p
+        .projection
+        .messages
+        .iter()
+        .any(|m| m.role == "user" && m.content.contains("hello")));
+    assert!(!p
+        .projection
+        .messages
+        .iter()
+        .any(|m| m.content.starts_with("<active-instruction>")));
+    rows[7] = json!({"n":7,"kind":"user","turn_id":"t2","text":"  ","media":[{"media_type":"image/png","data":"eA=="}],
+        "provider_text":"Please inspect the attached file(s)."});
+    assert!(crate::memory::context_assembly::resolved_active_user_texts(&rows, None).is_empty());
+}
+
+#[test]
+fn an_expanded_user_row_does_not_repeat_after_an_answer() {
+    let mut rows = vec![
+        json!({"n":0,"kind":"turn_start","turn_id":"t1"}),
+        json!({"n":1,"kind":"user","text":"Prepare the index."}),
+        json!({"n":2,"kind":"assistant","text":"Ready."}),
+        json!({"n":3,"kind":"turn_start","turn_id":"t2"}),
+        json!({"n":4,"kind":"user","text":"Summarize this document.","turn_id":"t2",
+            "attachments":[{"name":"notes.txt"}],
+            "provider_text":"Summarize this document.\n\n[Attached file: notes.txt (4 B)]\n[File excerpt]\nDATA\n[/File excerpt]"}),
+        json!({"n":5,"kind":"assistant","text":"","tool_calls":[{"id":"check","name":"read","arguments":{"path":"notes.txt"}}]}),
+        json!({"n":6,"kind":"tool_result","call_id":"check","tool":"read","executed":true,"status":"succeeded","text":"ok"}),
+    ];
+    let p = project_conversation(&rows);
+    assert!(p
+        .projection
+        .messages
+        .iter()
+        .any(|m| m.role == "user" && m.content.contains("DATA")));
+    assert!(!p
+        .projection
+        .messages
+        .iter()
+        .any(|m| m.content.starts_with("<active-instruction>")));
+    // An expansion lacking the original instruction must not stand in for it.
+    rows[4]["provider_text"] = json!("only the DATA");
+    let p = project_conversation(&rows);
+    assert!(p.projection.messages.iter().any(|m| m.role == "user"
+        && m.content.starts_with("<active-instruction>")
+        && m.content.contains("Summarize this document.")
+        && !m.content.contains("DATA")));
+}
+
+#[test]
+fn a_short_choice_is_never_replaced_by_the_request_to_offer_options() {
+    for reply in ["C", "oui", "Yes!", "ok"] {
+        let mut rows = vec![
+            json!({"n":0,"kind":"turn_start","turn_id":"t0"}),
+            json!({"n":1,"kind":"user","text":"Hi!"}),
+            json!({"n":2,"kind":"assistant","text":"Hi!"}),
+            json!({"n":3,"kind":"turn_start","turn_id":"t1"}),
+            json!({"n":4,"kind":"user","text":"Offer three titles, then wait for my choice."}),
+            json!({"n":5,"kind":"assistant","text":"A Sun, B Rain, C Moon. Do you prefer C?"}),
+            json!({"n":6,"kind":"turn_end","turn_id":"t1","reason":"done"}),
+            json!({"n":7,"kind":"turn_start","turn_id":"t2"}),
+            json!({"n":8,"kind":"user","turn_id":"t2","text":reply}),
+        ];
+        for resumed in [false, true] {
+            if resumed {
+                rows.push(json!({"n":9,"kind":"turn_end","turn_id":"t2","reason":"error"}));
+                rows.push(
+                    json!({"n":10,"kind":"turn_start","turn_id":"t3","continued_from_turn":"t2"}),
+                );
+            }
+            let p = project_conversation(&rows);
+            let final_user = p
+                .projection
+                .messages
+                .iter()
+                .rfind(|m| {
+                    m.role == "user"
+                        && (m.content.starts_with("<active-instruction>") || m.content == reply)
+                })
+                .unwrap();
+            assert!(
+                final_user.content == reply
+                    || final_user
+                        .content
+                        .ends_with(&format!("\n{reply}\n</active-instruction>")),
+                "stale request on {reply:?} (resumed={resumed}): {}",
+                final_user.content
+            );
+        }
+    }
+}
+
+#[test]
+fn play_steer_preserves_the_mission_in_the_provider_request_after_pressure() {
+    let task = format!(
+        "Prepare the inventory. {}Use label COBALT-731. {}",
+        "line ".repeat(480),
+        "detail ".repeat(7_800)
+    );
+    let mut rows = vec![
+        json!({"n":0,"kind":"turn_start","turn_id":"t0"}),
+        json!({"n":1,"kind":"user","text":"Draft a handbook."}),
+        json!({"n":2,"kind":"assistant","text":"Ready."}),
+        json!({"n":3,"kind":"turn_end","turn_id":"t0","reason":"done"}),
+        json!({"n":4,"kind":"turn_start","turn_id":"t1"}),
+        json!({"n":5,"kind":"user","turn_id":"t1","text":task}),
+        json!({"n":6,"kind":"assistant","text":"Working."}),
+        json!({"n":7,"kind":"turn_end","turn_id":"t1","reason":"cancelled"}),
+        json!({"n":8,"kind":"turn_start","turn_id":"t2","continued_from_turn":"t1"}),
+        json!({"n":9,"kind":"user","turn_id":"t2","steer":true,"text":"Also add a compact table."}),
+    ];
+    for with_tool in [false, true] {
+        if with_tool {
+            rows.push(json!({"n":10,"kind":"assistant","text":"",
+                "tool_calls":[{"id":"check","name":"read","arguments":{"path":"inventory.md"}}]}));
+            rows.push(
+                json!({"n":11,"kind":"tool_result","call_id":"check","tool":"read",
+                "text":"12 boxes","status":"succeeded","executed":true}),
+            );
+        }
+        let prepared = project_conversation(&rows);
+        let stats = &prepared.stats.pressure;
+        assert!(stats.fits && stats.before_tokens > stats.available);
+        let messages = &prepared.projection.messages;
+        assert!(
+            messages.iter().any(|m| m.role == "user"
+                && m.content.contains("Use label COBALT-731.")
+                && m.content.contains("Also add a compact table.")),
+            "the linked mission must survive a fresh projection, tool={with_tool}"
+        );
+    }
+}
+
 #[test]
 fn display_only_fields_do_not_displace_projected_context() {
     let dir = TempDir::new().unwrap();
@@ -1265,6 +1792,141 @@ async fn on_seam_assembles_once_per_iteration_not_per_retry() {
     assert_eq!(budgets[0], budgets[1]);
     assert_eq!(budgets[0]["window_source"], "fallback");
     assert_eq!(budgets[0]["window"], 32_768);
+}
+
+#[tokio::test]
+async fn omitted_input_media_is_correlated_once_across_provider_retries() {
+    assert_media_retry(false).await;
+}
+
+#[tokio::test]
+async fn omitted_input_media_survives_steering_before_the_first_request() {
+    assert_media_retry(true).await;
+}
+
+async fn assert_media_retry(steered: bool) {
+    let provider = ScriptedProvider::start(vec![
+        Response::sse("data: {\"error\":{\"message\":\"upstream failed\"}}\n\n".to_owned()),
+        Response::sse(clean_answer("recovered")),
+    ])
+    .await;
+    let home = TempDir::new().unwrap();
+    let workspace = TempDir::new().unwrap();
+    let sid = "media-retry";
+    let mut engine = Engine::with_parts_spine(
+        Journal::new(home.path(), sid).unwrap(),
+        FsTool::new(workspace.path()).unwrap(),
+        ProviderClient::with_protocol(provider.url(), "", ProviderProtocol::OpenAi),
+        Box::new(RejectingToolHost),
+        "test-model",
+        Some(spine_for(workspace.path(), sid)),
+    )
+    .with_context_window(Some(32_768));
+    if steered {
+        engine
+            .steering_queue()
+            .enqueue(crate::steering::SteeringItem {
+                qid: "q-photo".into(),
+                cqid: "cq-photo".into(),
+                text: "Focus on the last image.".into(),
+                has_media: false,
+                queued_ts: 1,
+                queued_by: "test".into(),
+                origin_client: None,
+                origin_session: Some(sid.into()),
+            })
+            .unwrap();
+    }
+    let images = ["AQID", "QkJC", "QUJD", "QUFB"]
+        .map(|data| crate::provider::MediaPart {
+            media_type: "image/png".into(),
+            data: data.into(),
+        })
+        .to_vec();
+    let mut live = Vec::new();
+    engine
+        .chat_events_cancellable_with_attachments(
+            "Compare these.",
+            "Compare these.",
+            images,
+            vec![],
+            &TurnCancellation::default(),
+            |event| {
+                if let EngineEvent::ProviderContext {
+                    stage,
+                    omitted_input_media_n,
+                    input_image_omission,
+                    ..
+                } = event
+                {
+                    live.push((stage.as_str(), omitted_input_media_n, input_image_omission));
+                }
+            },
+        )
+        .await
+        .unwrap();
+    let requests = provider.finish().await;
+    assert_eq!(requests.len(), 2);
+    let retained = requests[0]
+        .to_string()
+        .matches("data:image/png;base64,")
+        .count();
+    let counts = kepik_types::InputImageOmission::new(4 - retained as u64, 4).unwrap();
+    for request in requests {
+        let sent = request
+            .to_string()
+            .matches("data:image/png;base64,")
+            .count();
+        assert_eq!(sent, retained);
+        assert!(sent < 4, "all images were dispatched");
+        if steered {
+            let body = request.to_string();
+            assert!(body.contains("Focus on the last image."));
+            assert!(body.contains("data:image/png;base64,QUFB"));
+        }
+    }
+    let rows = Journal::open_existing(home.path(), sid)
+        .unwrap()
+        .read_all()
+        .unwrap();
+    let user = rows.iter().find(|row| row.kind() == Some("user")).unwrap();
+    assert_eq!(user.get("media").unwrap().as_array().unwrap().len(), 4);
+    let n = user.n().unwrap();
+    if steered {
+        let users: Vec<_> = rows
+            .iter()
+            .take_while(|row| row.kind() != Some("provider_request"))
+            .filter(|row| row.kind() == Some("user"))
+            .collect();
+        assert_eq!(users.len(), 2);
+        assert_eq!(users[1].get("steer"), Some(&json!(true)));
+        assert_eq!(users[1].get("turn_id"), user.get("turn_id"));
+    }
+    assert_eq!(
+        live,
+        [
+            ("provider_request", Some(n), Some(counts)),
+            ("provider_request", None, None),
+            ("provider_done", None, None),
+        ]
+    );
+    let marked: Vec<_> = rows
+        .iter()
+        .filter_map(|row| Some((row.kind()?, row.get("omitted_input_media_n")?)))
+        .collect();
+    assert_eq!(marked, [("provider_request", &json!(n))]);
+    let first = rows
+        .iter()
+        .find(|row| row.kind() == Some("provider_request"))
+        .unwrap();
+    assert_eq!(first.get("omitted_input_media_n"), user.get("n"));
+    assert_eq!(first.get("input_image_omission"), Some(&json!(counts)));
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.get("input_image_omission").is_some())
+            .count(),
+        1
+    );
 }
 
 // ---------------------------------------------------------------------------

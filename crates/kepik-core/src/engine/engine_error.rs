@@ -15,7 +15,7 @@
 //! - `classification` closed set = the frozen Python vendor set
 //!   (`kern/resilience.py` `classify_error`:
 //!   `rate_limit | server | transport | content | unknown`) plus the Rust-only
-//!   `engine | tool | budget | cancelled | journal`. The design's `http` and
+//!   `engine | tool | budget | cancelled | journal | stall`. The design's `http` and
 //!   `timeout` tokens are NOT used: they are dropped in favor of the oracle's
 //!   set (gate-record vocabulary decision).
 //! - The tool-host seam no longer propagates `Err` (`ToolHost::
@@ -83,12 +83,13 @@ impl ErrorStage {
 
 /// Closed classification set: the frozen Python vendor set (`kern/resilience.py`
 /// `classify_error`: `rate_limit | server | transport | content | unknown`)
-/// plus the Rust-only `engine | tool | budget | cancelled | journal` (serde
+/// plus the Rust-only `engine | tool | budget | cancelled | journal | stall` (serde
 /// snake_case). No `http`/`timeout` tokens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorClassification {
     Transport,
+    Stall,
     RateLimit,
     Server,
     Content,
@@ -104,6 +105,7 @@ impl ErrorClassification {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Transport => "transport",
+            Self::Stall => "stall",
             Self::RateLimit => "rate_limit",
             Self::Server => "server",
             Self::Content => "content",
@@ -182,6 +184,8 @@ pub enum EngineError {
         source: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         provider_code: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        http_status: Option<u16>,
         classification: ErrorClassification,
         message: String,
     },
@@ -190,6 +194,8 @@ pub enum EngineError {
         message: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         provider_code: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        http_status: Option<u16>,
         classification: ErrorClassification,
     },
     /// The provider reported an error event inside the stream (Python
@@ -326,6 +332,44 @@ impl EngineError {
     /// for failures; the guardrail value is never terminal-emitted).
     pub fn is_cancel(&self) -> bool {
         matches!(self, Self::TurnCancelled)
+    }
+}
+
+impl ProviderError {
+    /// Display only. The retry policy uses the original typed error.
+    pub(crate) fn diagnostic_code(&self) -> Option<String> {
+        let Self::Http { status, body, .. } = self else {
+            return self.responses_code().map(str::to_owned);
+        };
+        let body = serde_json::from_str::<serde_json::Value>(body).unwrap_or_default();
+        // Google answers a rejected key with a 400. Only the exact reason
+        // counts, never the message.
+        let google_key = *status == 400
+            && body["error"]["details"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|row| row["reason"] == "API_KEY_INVALID"));
+        let known = crate::provider::responses_error_code(&body)
+            .or(google_key.then_some("invalid_api_key"))
+            // Only a typed usage refusal can pause queued work. A conflicting
+            // body on a normal HTTP refusal cannot create an account limit.
+            .filter(|code| !kepik_types::is_provider_usage_limit(code));
+        known
+            .or(match status {
+                401 | 403 => Some("invalid_api_key"),
+                404 => Some("model_not_found"),
+                429 => Some("rate_limit_exceeded"),
+                500..=599 => Some("server_error"),
+                _ => None,
+            })
+            .map(str::to_owned)
+    }
+
+    /// The legacy classifier has no distinct signal for a silent stream.
+    pub(crate) fn terminal_classification(&self) -> ErrorClassification {
+        match self {
+            Self::Stall { .. } => ErrorClassification::Stall,
+            _ => classify_provider_error(self),
+        }
     }
 }
 

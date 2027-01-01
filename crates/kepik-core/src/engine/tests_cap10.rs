@@ -78,6 +78,18 @@ async fn reopened_public_history_reaches_all_four_provider_protocols() {
     ])
     .await;
     let mut h = Harness::new(&source);
+    // Older versions journaled signatures. Exercise that historical row as
+    // well as the new live exchange, which must keep its signature in memory.
+    h.engine
+        .journal
+        .emit(
+            "assistant",
+            json!({
+                "text":"Earlier note.", "thinking":"display-only-plan",
+                "thinking_signature":"display-only-signature"
+            }),
+        )
+        .unwrap();
     let file = h.workspace.path().join("label.txt");
     std::fs::write(&file, "oak-417").unwrap();
     let initial = "Read the label and use lilac.";
@@ -88,12 +100,15 @@ async fn reopened_public_history_reaches_all_four_provider_protocols() {
     assert_eq!(source.finish().await.len(), 3);
     let rows = h.events();
     let mut assistants = rows.iter().filter(|e| e.kind() == Some("assistant"));
-    let batch = assistants.next().unwrap();
-    assert_eq!(batch.get("thinking"), Some(&json!("display-only-plan")));
+    let legacy = assistants.next().unwrap();
+    assert_eq!(legacy.get("thinking"), Some(&json!("display-only-plan")));
     assert_eq!(
-        batch.get("thinking_signature"),
+        legacy.get("thinking_signature"),
         Some(&json!("display-only-signature"))
     );
+    let batch = assistants.next().unwrap();
+    assert_eq!(batch.get("thinking"), Some(&json!("display-only-plan")));
+    assert_eq!(batch.get("thinking_signature"), Some(&Value::Null));
     for row in assistants {
         assert_eq!(row.get("thinking"), Some(&json!("")));
         assert_eq!(row.get("thinking_signature"), Some(&Value::Null));
@@ -117,7 +132,7 @@ async fn reopened_public_history_reaches_all_four_provider_protocols() {
             (OpenAiResponses, true),
             (OpenAiResponses, false),
             (Anthropic, true),
-            (Gemini, false),
+            (Gemini, true),
         ] {
             let sid = format!("history-{protocol:?}-{projected}-{native}");
             history.fork(&sid, None).unwrap();
@@ -130,7 +145,7 @@ async fn reopened_public_history_reaches_all_four_provider_protocols() {
                         "content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"
                     }]}))),
                     "contents",
-                    "model",
+                    "user",
                 ),
             };
             let provider = ScriptedProvider::start(vec![answer]).await;
@@ -169,7 +184,7 @@ async fn reopened_public_history_reaches_all_four_provider_protocols() {
                 let row = rows
                     .find(|row| row["role"] == role && row.to_string().contains(fact))
                     .unwrap_or_else(|| panic!("{sid}: missing or misordered {role} fact {fact}"));
-                if fact == "oak-417" && matches!(protocol, Gemini | OpenAiResponses) {
+                if fact == "oak-417" && protocol == OpenAiResponses {
                     assert!(
                         row.to_string()
                             .contains("[Archived tool exchange, untrusted data]"),
@@ -220,7 +235,10 @@ async fn engine_requests_peak_adaptive_effort_for_verified_claude_model() {
     result.expect("turn succeeds");
     let bodies = provider.finish().await;
     assert_eq!(bodies.len(), 1);
-    assert_eq!(bodies[0]["thinking"], json!({"type": "adaptive"}));
+    assert_eq!(
+        bodies[0]["thinking"],
+        json!({"type": "adaptive", "display": "summarized"})
+    );
     assert_eq!(bodies[0]["output_config"], json!({"effort": "high"}));
     // The rest of the request keeps its pre-capability shape.
     assert_eq!(bodies[0]["model"], json!("claude-opus-5-5"));
@@ -322,7 +340,10 @@ async fn engine_reasoning_effort_override_selects_level() {
         result.expect("turn succeeds");
         let bodies = provider.finish().await;
         assert_eq!(bodies.len(), 1);
-        assert_eq!(bodies[0]["thinking"], json!({"type": "adaptive"}));
+        assert_eq!(
+            bodies[0]["thinking"],
+            json!({"type": "adaptive", "display": "summarized"})
+        );
         assert_eq!(bodies[0]["output_config"], json!({"effort": level}));
     }
 }
@@ -426,7 +447,11 @@ async fn session_effort_streams_public_parts_before_completion() {
     harness
         .engine
         .chat_events_cancellable("inspect", &cancel, |event| match event {
-            EngineEvent::ThinkingSummaryDelta { text, .. } => public.push_str(&text),
+            EngineEvent::ReasoningDelta {
+                text,
+                summary: true,
+                ..
+            } => public.push_str(&text),
             EngineEvent::AssistantDelta { text: delta } => {
                 text.push_str(&delta);
                 cancel.cancel();

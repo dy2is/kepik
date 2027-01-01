@@ -408,6 +408,125 @@ async fn resumed_turn_keeps_the_objective_retry_ceiling() {
     assert_eq!(rig.engine.retry_budget().remaining(), 3);
 }
 
+/// Live chat emits the turn boundary first. Keep this order distinct from
+/// the legacy journals with a user instruction before the boundary.
+fn exhausted_open_objective(rig: &mut Rig) {
+    let journal = &mut rig.engine.journal;
+    journal
+        .emit("turn_start", json!({"turn_id":"busy","model":"test-model"}))
+        .unwrap();
+    journal
+        .emit("user", json!({"turn_id":"busy","text":"First objective"}))
+        .unwrap();
+    for n in 0..RetryBudget::OBJECTIVE_MAX_RETRIES {
+        journal
+            .emit(
+                "retry",
+                json!({
+                    "turn_id":"busy","class":"server","retry":n,"delay_ms":50,
+                    "billed":false,"billing_risk":"request_not_sent","stage":"setup","reason":"busy"
+                }),
+            )
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn live_chat_retry_ceiling_resets_after_a_new_user_instruction() {
+    let provider = LoopbackProvider::start(vec![
+        Response::http_error(503, "busy"),
+        answer("Recovered."),
+    ])
+    .await;
+    let mut rig = Rig::new(&provider, Box::new(RejectingToolHost));
+    exhausted_open_objective(&mut rig);
+    rig.engine
+        .journal
+        .emit("turn_end", json!({"turn_id":"busy","reason":"error"}))
+        .unwrap();
+    let boundary = rig.engine.journal.event_count();
+    let result = rig.engine.chat_events("A new objective", |_| {}).await;
+    let rows = rig.events();
+    assert_eq!(rows[boundary].kind(), Some("turn_start"));
+    assert_eq!(rows[boundary + 1].kind(), Some("user"));
+    assert!(
+        result.is_ok(),
+        "a new chat instruction must receive its own retry budget: {result:?}"
+    );
+    assert_eq!(provider.finish().await.len(), 2);
+    assert_eq!(
+        rows[boundary..]
+            .iter()
+            .filter(|row| row.kind() == Some("retry"))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn live_chat_retry_ceiling_includes_retries_inside_the_reopened_turn() {
+    let provider = LoopbackProvider::start(vec![answer("Recovered.")]).await;
+    let mut rig = Rig::new(&provider, Box::new(RejectingToolHost));
+    exhausted_open_objective(&mut rig);
+    let outcome = resume(&mut rig.engine, ResumeConfig::disabled(), 10_000.0).await;
+    assert_eq!(outcome, ResumeOutcome::Resuming);
+    assert_eq!(provider.finish().await.len(), 1);
+    assert!(
+        rig.engine.retry_budget().objective_ceiling_reached(),
+        "an open turn must retain retries after its own user instruction"
+    );
+    assert_eq!(rig.engine.retry_budget().remaining(), 3);
+}
+
+#[tokio::test]
+async fn mid_turn_steering_does_not_reset_objective_retry_ceiling_but_objective_row_does() {
+    // 1. Mid-turn steering (`steer: true`) stays within the same objective.
+    let provider = LoopbackProvider::start(vec![answer("Recovered.")]).await;
+    let mut rig = Rig::new(&provider, Box::new(RejectingToolHost));
+    exhausted_open_objective(&mut rig);
+    rig.engine
+        .journal
+        .emit(
+            "user",
+            json!({"turn_id":"busy","text":"Keep it short.","steer":true}),
+        )
+        .unwrap();
+    let outcome = resume(&mut rig.engine, ResumeConfig::disabled(), 10_000.0).await;
+    assert_eq!(outcome, ResumeOutcome::Resuming);
+    assert_eq!(provider.finish().await.len(), 1);
+    assert!(
+        rig.engine.retry_budget().objective_ceiling_reached(),
+        "a mid-turn steering row must not reset the monotonic objective retry ceiling"
+    );
+
+    // 2. An explicit `objective` row starts a new objective boundary.
+    let provider2 = LoopbackProvider::start(vec![answer("Fresh.")]).await;
+    let mut rig2 = Rig::new(&provider2, Box::new(RejectingToolHost));
+    exhausted_open_objective(&mut rig2);
+    rig2.engine
+        .journal
+        .emit("turn_end", json!({"turn_id":"busy","reason":"error"}))
+        .unwrap();
+    rig2.engine
+        .journal
+        .emit("objective", json!({"text":"Brand new objective"}))
+        .unwrap();
+    rig2.engine
+        .journal
+        .emit(
+            "turn_start",
+            json!({"turn_id":"fresh","model":"test-model"}),
+        )
+        .unwrap();
+    let outcome2 = resume(&mut rig2.engine, ResumeConfig::disabled(), 10_000.0).await;
+    assert_eq!(outcome2, ResumeOutcome::Resuming);
+    assert_eq!(provider2.finish().await.len(), 1);
+    assert!(
+        !rig2.engine.retry_budget().objective_ceiling_reached(),
+        "an explicit objective row must bound prior retries"
+    );
+}
+
 /// A new user instruction starts a new objective, so the ceiling resets.
 #[tokio::test]
 async fn a_new_user_instruction_resets_the_objective_retry_ceiling() {

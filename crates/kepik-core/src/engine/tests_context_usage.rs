@@ -544,5 +544,226 @@ fn observed_usage_totals_marks_gaps_partial_and_keeps_cache_absent() {
     assert_eq!(totals.input_tokens, Some(100));
     assert_eq!(totals.cache_read_tokens, None);
     assert_eq!(totals.requests, 2);
+    assert_eq!(totals.attempts, 3);
+    assert_eq!(totals.observations, 1);
+    assert!(totals.partial);
+}
+
+fn child_receipt(id: &str, begin: usize, end: usize) -> Value {
+    json!({
+        "kind":"subagent_finish", "child_session_id":id, "handle":"sub_1", "call_id":"read",
+        "child_usage":{"begin":begin,"end":end,"attempts":1,"requests":1,"observations":1,
+                       "input_tokens":11,"output_tokens":5,"cache_read_tokens":3,"partial":false}
+    })
+}
+
+#[test]
+fn observed_usage_totals_keep_legacy_cache_without_inventing_a_split() {
+    let rows = [json!({"kind":"provider_done","usage":{"cache_read_tokens":30}})];
+    let totals = super::observed_usage_totals(&rows);
+    assert_eq!(totals.attempts, 1);
+    assert_eq!(totals.requests, 1);
+    assert_eq!(totals.observations, 0);
+    assert_eq!(totals.cache_read_tokens, Some(30));
+    assert_eq!(totals.input_tokens, None);
+    assert_eq!(totals.output_tokens, None);
+    assert!(totals.partial);
+}
+
+#[test]
+fn observed_usage_totals_fold_children_and_reviews_once_per_attempt() {
+    let review = json!({"kind":"context_review","request_id":"review","action":"select",
+                        "context_usage":{"input_tokens":17,"output_tokens":12},
+                        "usage":{"cache_read_tokens":0}});
+    let events = [
+        json!({"kind":"provider_request","request_id":"reply"}),
+        json!({"kind":"provider_done","request_id":"reply",
+               "context_usage":{"input_tokens":20,"output_tokens":6},
+               "usage":{"cache_read_tokens":4}}),
+        review.clone(),
+        review,
+        json!({"kind":"subagent_spawn","child_session_id":"first"}),
+        json!({"kind":"subagent_progress","tokens_used":999}),
+        child_receipt("first", 1, 8),
+        child_receipt("second", 1, 8),
+        // Same child and handle after Play, then a late duplicate.
+        child_receipt("first", 8, 15),
+        child_receipt("first", 1, 8),
+    ];
+    let totals = super::observed_usage_totals(&events);
+    assert_eq!(totals.attempts, 5);
+    assert_eq!(totals.requests, 5);
+    assert_eq!(totals.observations, 5);
+    assert_eq!(totals.input_tokens, Some(70));
+    assert_eq!(totals.output_tokens, Some(33));
+    assert_eq!(totals.cache_read_tokens, Some(13));
+    assert!(!totals.partial);
+
+    let rows: Vec<_> = events
+        .iter()
+        .map(|event| crate::journal::JournalEvent {
+            fields: event.as_object().unwrap().clone(),
+        })
+        .collect();
+    assert_eq!(super::observed_journal_usage(&rows), totals);
+    assert_eq!(super::observed_journal_usage(&rows[2..4]).attempts, 1);
+}
+
+#[test]
+fn observed_usage_follows_fork_replay_and_cuts_without_charging_inherited_work() {
+    use super::{observed_journal_usage, ObservedUsageTotals};
+    use crate::journal::Journal;
+
+    let home = tempfile::tempdir().unwrap();
+    let mut parent =
+        Journal::create_session(home.path(), "origin", home.path(), None, "model").unwrap();
+    let inherited = json!({"request_id":"reply","context_usage":{"input_tokens":101,"output_tokens":7},
+                           "usage":{"cache_read_tokens":35}});
+    for (kind, fields) in [
+        ("turn_start", json!({"turn_id":"one"})),
+        ("user", json!({"text":"first"})),
+        ("provider_done", inherited.clone()),
+        ("turn_end", json!({"reason":"done"})),
+        ("meta", json!({"title":"updated"})),
+        ("turn_start", json!({"turn_id":"two"})),
+        ("user", json!({"text":"second"})),
+        ("subagent_finish", child_receipt("reader", 1, 8)),
+        ("context_review", json!({"request_id":"legacy"})),
+        ("turn_end", json!({"reason":"done"})),
+    ] {
+        parent.emit(kind, fields).unwrap();
+    }
+    let boundary = parent.event_count();
+    parent.emit("note", json!({"text":"later"})).unwrap();
+    let mut branch = parent.fork("branch", Some(boundary)).unwrap();
+    // The full input observation remains usable by context sizing.
+    assert_eq!(
+        branch.events()[3].get("context_usage"),
+        inherited.get("context_usage")
+    );
+    assert_eq!(
+        observed_journal_usage(branch.events()),
+        ObservedUsageTotals::default()
+    );
+    let local_start = branch.event_count();
+    branch
+        .emit("turn_start", json!({"turn_id":"local"}))
+        .unwrap();
+    let local = json!({"request_id":"reply","context_usage":{"input_tokens":20,"output_tokens":6},
+                       "usage":{"cache_read_tokens":4}});
+    branch.emit("provider_done", local.clone()).unwrap();
+    branch.emit("provider_done", local.clone()).unwrap();
+    branch
+        .emit("subagent_finish", child_receipt("new", 1, 8))
+        .unwrap();
+    branch.emit("turn_end", json!({"reason":"done"})).unwrap();
+    let mut reopened = Journal::open_existing(home.path(), "branch").unwrap();
+    let totals = observed_journal_usage(reopened.events());
+    assert_eq!(totals.input_tokens, Some(31));
+    assert_eq!(totals.output_tokens, Some(11));
+    assert_eq!(totals.cache_read_tokens, Some(7));
+    assert_eq!(totals.requests, 2);
+    assert!(!totals.partial);
+    let raw: Vec<_> = reopened.events().iter().map(|e| e.to_value()).collect();
+    assert_eq!(super::observed_usage_totals(&raw), totals);
+    let nested = reopened.fork("nested", None).unwrap();
+    assert_eq!(
+        observed_journal_usage(nested.events()),
+        ObservedUsageTotals::default()
+    );
+
+    reopened.cut_and_archive(local_start, "undo", None).unwrap();
+    assert_eq!(
+        observed_journal_usage(reopened.events()),
+        ObservedUsageTotals::default()
+    );
+    // Edit the second inherited turn. Its old positions now hold new work.
+    reopened.cut_and_archive(5, "edit", None).unwrap();
+    reopened
+        .emit("turn_start", json!({"turn_id":"replacement"}))
+        .unwrap();
+    reopened.emit("provider_done", local).unwrap();
+    let edited = Journal::open_existing(home.path(), "branch").unwrap();
+    assert_eq!(
+        observed_journal_usage(edited.events()).input_tokens,
+        Some(20)
+    );
+}
+
+#[test]
+fn observed_usage_requires_a_known_fork_boundary_but_keeps_local_child_work() {
+    let sample = json!({"kind":"provider_done","request_id":"reply",
+                        "context_usage":{"input_tokens":9,"output_tokens":1}});
+    for meta in [
+        json!({"kind":"meta","parent":"origin"}),
+        json!({"kind":"meta","parent":"origin","forked_event_count":2}),
+        json!({"kind":"meta","parent":"origin","forked_event_count":-1}),
+    ] {
+        let usage = super::observed_usage_totals(&[meta, sample.clone()]);
+        assert!(usage.partial);
+        assert_eq!(usage.input_tokens, None);
+    }
+    for meta in [
+        json!({"kind":"meta","parent":"origin","subagent":true}),
+        json!({"kind":"meta","parent":"origin","continued_from":"origin","continued_event_count":24}),
+        json!({"kind":"meta","parent":"origin","forked_event_count":0}),
+    ] {
+        let usage = super::observed_usage_totals(&[meta, sample.clone()]);
+        assert_eq!(usage.input_tokens, Some(9));
+        assert!(!usage.partial);
+    }
+}
+
+#[test]
+fn observed_usage_totals_reject_conflicting_ranges_and_flag_legacy_children() {
+    let first = child_receipt("reader", 5, 12);
+    let mut conflicting = first.clone();
+    conflicting["child_usage"]["input_tokens"] = json!(80);
+    let mut impossible = child_receipt("reader", 12, 19);
+    impossible["child_usage"]["observations"] = json!(2);
+    for other in [
+        conflicting,
+        impossible,
+        child_receipt("reader", 3, 10),
+        child_receipt("reader", 8, 14),
+        child_receipt("reader", 12, 12),
+        json!({"kind":"subagent_spawn","child_session_id":"unsettled"}),
+        json!({"kind":"subagent_finish","child_session_id":"legacy","requests":3}),
+    ] {
+        let totals = super::observed_usage_totals(&[first.clone(), other.clone()]);
+        assert!(totals.partial, "{other}");
+        assert_eq!(totals.attempts, 1);
+        assert_eq!(totals.input_tokens, Some(11));
+    }
+    let mut unknown_cache = child_receipt("reader", 12, 19);
+    unknown_cache["child_usage"]["cache_read_tokens"] = Value::Null;
+    let totals = super::observed_usage_totals(&[first, unknown_cache]);
+    assert!(totals.partial);
+    assert_eq!(totals.cache_read_tokens, Some(3));
+    assert_eq!(totals.input_tokens, Some(22));
+}
+
+#[test]
+fn observed_usage_totals_keep_valid_samples_on_incomplete_reviews() {
+    let interrupted = json!({"kind":"context_review","request_id":"a","action":"timeout",
+                             "context_usage":{"input_tokens":8,"output_tokens":0}});
+    let totals = super::observed_usage_totals(std::slice::from_ref(&interrupted));
+    assert!(totals.partial);
+    assert_eq!(totals.input_tokens, Some(8));
+    assert_eq!(totals.output_tokens, Some(0));
+    let totals = super::observed_usage_totals(&[
+        interrupted,
+        json!({"kind":"context_review","request_id":"b","action":"cancelled"}),
+        json!({"kind":"provider_request","request_id":"c"}),
+        json!({"kind":"provider_error","request_id":"c"}),
+        json!({"kind":"provider_request","request_id":"d"}),
+        json!({"kind":"provider_cancelled","request_id":"d"}),
+        json!({"kind":"provider_request","request_id":"e"}),
+    ]);
+    assert_eq!(totals.attempts, 5);
+    assert_eq!(totals.requests, 2);
+    assert_eq!(totals.observations, 1);
+    assert_eq!(totals.input_tokens, Some(8));
+    assert_eq!(totals.output_tokens, Some(0));
     assert!(totals.partial);
 }
