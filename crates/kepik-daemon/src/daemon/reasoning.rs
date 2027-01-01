@@ -1,58 +1,49 @@
 //! Session-scoped reasoning. Metadata and actual request construction use
 //! the same model/route allowlist. No credentials or endpoint reads here.
 use super::*;
-use kepik_core::engine::{session_effort, session_effort_levels};
-use kepik_core::provider::ProviderProtocol;
+use kepik_core::provider::chat_reasoning::ReasoningLevel;
 
 impl Daemon {
     pub(crate) fn reasoning_state(&self, sid: &str, meta: &Map<String, Value>) -> Value {
-        let model = meta
-            .get("model")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let selection = meta
-            .get("reasoning_effort")
-            .and_then(Value::as_str)
-            .unwrap_or("default");
-        let (protocol, direct) = match meta.get("connection").and_then(Value::as_str) {
-            Some("chatgpt" | "openai") => (Some(ProviderProtocol::OpenAiResponses), true),
-            Some("anthropic") => (Some(ProviderProtocol::Anthropic), false),
-            Some(_) => (None, false),
-            None => match self.config.first_party_route() {
-                Some(route) => (Some(route.protocol()), true),
-                None => (ProviderClient::default_protocol(model).ok(), false),
-            },
-        };
-        let protocol = protocol.filter(|_| {
-            !self.deepthink_controller_routes_chat(|| {
-                self.deepthink_adapters.lock().unwrap().is_some()
-            })
-        });
-        let levels = protocol
-            .map(|p| session_effort_levels(model, p, direct))
-            .unwrap_or_default();
-        let supported = !levels.is_empty();
-        let effort = protocol
-            .and_then(|p| session_effort(model, p, direct, Some(selection)))
-            .map(|level| level.wire_name());
-        json!({"session_id":sid,"model":model,"levels":levels,"supported":supported,
-            "effort":effort.or(supported.then_some("off")),"override":selection})
+        self.describe_reasoning(sid, meta)
+    }
+
+    pub(crate) fn add_model_state(&self, result: &mut Value, sid: &str, meta: &Map<String, Value>) {
+        let reasoning = self.reasoning_state(sid, meta);
+        if let Some(composer) = result.get_mut("composer").and_then(Value::as_object_mut) {
+            let model = reasoning["model"].as_str().unwrap_or_default();
+            composer.insert(
+                "inputs".into(),
+                self.session_model(meta, model).describe_inputs(),
+            );
+            composer.remove("planned_effort");
+            if reasoning["effort"].as_str().is_some_and(|s| s != "off") {
+                composer.insert("planned_effort".into(), reasoning["effort"].clone());
+            }
+        }
+        result["reasoning"] = reasoning;
     }
 
     pub(super) async fn reasoning_request(&self, params: &Value) -> io::Result<Value> {
         let sid = session_id_from(params, "reasoning")?;
         let journal = self.open_client_journal(sid)?;
         let Some(effort) = params.get("effort") else {
-            return Ok(self.reasoning_state(sid, &journal.meta()));
+            let meta = journal.meta();
+            self.detect_model_facts(sid, &meta, true);
+            let mut state = self.reasoning_state(sid, &meta);
+            let model = meta
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            state["composer"] =
+                json!({"inputs": self.session_model(&meta, model).describe_inputs()});
+            state["row"] =
+                self.projected_row(state["provider"].as_str().unwrap_or_default(), model);
+            return Ok(state);
         };
         let effort = effort
             .as_str()
-            .filter(|s| {
-                matches!(
-                    *s,
-                    "default" | "off" | "low" | "medium" | "high" | "xhigh" | "max"
-                )
-            })
+            .filter(|s| matches!(*s, "default" | "off") || ReasoningLevel::parse(s).is_some())
             .ok_or_else(|| invalid("Invalid reasoning effort."))?;
         for _ in 0..2 {
             let actor = self.ensure_session_actor(sid)?;

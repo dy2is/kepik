@@ -1,7 +1,7 @@
 //! Connection membership, bounded outboxes, and orphan-gate policy for
 //! attached daemon clients.
 
-use std::collections::{btree_map::Entry, BTreeMap};
+use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -11,6 +11,64 @@ use tokio_tungstenite::tungstenite::Message;
 
 pub(crate) const CONNECTION_OUTBOX_CAPACITY: usize = 64;
 pub(crate) const CONNECTION_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Split one immutable result, never re-read a changing journal between pages.
+/// Prepare before membership changes so a refusal cannot attach the socket.
+pub(crate) fn take_large_reply(
+    response: &mut kepik_types::RpcResponse,
+) -> io::Result<Option<String>> {
+    use kepik_types::{MAX_REPLY_BYTES, REPLY_PART_BYTES};
+    let Some(result) = response.result.as_ref().filter(|r| r.is_object()) else {
+        return Ok(None);
+    };
+    let text = serde_json::to_string(result).map_err(io::Error::other)?;
+    if text.len() <= REPLY_PART_BYTES {
+        return Ok(None);
+    }
+    response.result = None;
+    if text.len() > MAX_REPLY_BYTES {
+        response.error = Some(kepik_types::RpcError {
+            code: "reply_too_large".into(),
+            message: "This conversation is too large to open in full.".into(),
+            data: None,
+        });
+        return Ok(None);
+    }
+    Ok(Some(text))
+}
+
+/// Queue every part before the queue snapshot and the subscribed live tail.
+/// The split also works for a single row larger than the socket frame limit.
+pub(crate) async fn enqueue_reply(
+    outgoing: &mpsc::Sender<Message>,
+    mut response: kepik_types::RpcResponse,
+    large: Option<String>,
+) -> io::Result<()> {
+    use kepik_types::REPLY_PART_BYTES;
+    let Some(text) = large else {
+        let frame = serde_json::to_string(&response).map_err(io::Error::other)?;
+        return enqueue_socket_message(outgoing, Message::Text(frame.into())).await;
+    };
+    let mut offset = 0;
+    while offset < text.len() {
+        let end = text.floor_char_boundary((offset + REPLY_PART_BYTES).min(text.len()));
+        response.result = Some(serde_json::json!({
+            "_kepik_part": offset,
+            "total_bytes": text.len(),
+            "data": &text[offset..end],
+        }));
+        let frame = serde_json::to_string(&response).map_err(io::Error::other)?;
+        if frame.len() > 3 * REPLY_PART_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Oversized reply envelope",
+            ));
+        }
+        enqueue_socket_message(outgoing, Message::Text(frame.into())).await?;
+        offset = end;
+    }
+    Ok(())
+}
 
 pub(crate) async fn enqueue_socket_message(
     outgoing: &mpsc::Sender<Message>,
@@ -129,6 +187,17 @@ impl ConnectionMembership {
             .get(&connection_id)
             .cloned()
             .flatten()
+    }
+
+    /// Every session a client has open, once each.
+    pub(crate) fn attached_sessions(&self) -> BTreeSet<String> {
+        self.sessions
+            .lock()
+            .expect("connection membership lock poisoned")
+            .values()
+            .flatten()
+            .cloned()
+            .collect()
     }
 
     pub(crate) fn attached_to(&self, connection_id: u64, session_id: &str) -> bool {

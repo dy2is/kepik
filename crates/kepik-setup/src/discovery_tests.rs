@@ -8,7 +8,7 @@ fn discovery_prefers_the_last_valid_custom_install_then_the_local_install() {
     let manual = profile.join(".local/bin");
     let managed = local.join("Programs/Kepik");
     let custom = dir.path().join("Création/Kepik");
-    assert_eq!(discover(&profile, &local), managed);
+    assert_eq!(discover_with_registry(&profile, &local, || None), managed);
     for folder in [&manual, &managed, &custom] {
         fs::create_dir_all(folder).unwrap();
         fs::write(folder.join(NAMES[0]), b"fixture").unwrap();
@@ -17,10 +17,36 @@ fn discovery_prefers_the_last_valid_custom_install_then_the_local_install() {
             fs::create_dir_all(marker.parent().unwrap()).unwrap();
             fs::write(marker, custom.to_str().unwrap()).unwrap();
         }
-        assert_eq!(&discover(&profile, &local), folder);
+        assert_eq!(&discover_with_registry(&profile, &local, || None), folder);
     }
     fs::remove_file(custom.join(NAMES[0])).unwrap();
-    assert_eq!(discover(&profile, &local), managed);
+    assert_eq!(discover_with_registry(&profile, &local, || None), managed);
+}
+
+#[test]
+fn discovery_checks_the_registry_only_after_the_marker_and_before_default_locations() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path().join("AppData");
+    let managed = local.join("Programs/Kepik");
+    let registered = dir.path().join("Registered");
+    let custom = dir.path().join("Custom");
+    let marker = location_file(&local);
+    for folder in [&managed, &registered, &custom] {
+        fs::create_dir_all(folder).unwrap();
+        fs::write(folder.join(NAMES[0]), b"fixture").unwrap();
+    }
+    fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    fs::write(&marker, custom.to_str().unwrap()).unwrap();
+    assert_eq!(
+        discover_with_registry(dir.path(), &local, || panic!("unexpected registry read")),
+        custom
+    );
+    fs::remove_file(custom.join(NAMES[0])).unwrap();
+    let discover_registered =
+        || discover_with_registry(dir.path(), &local, || Some(registered.clone()));
+    assert_eq!(discover_registered(), registered);
+    fs::remove_file(registered.join(NAMES[0])).unwrap();
+    assert_eq!(discover_registered(), managed);
 }
 
 #[test]
@@ -43,7 +69,10 @@ fn unsupported_or_traversing_remembered_paths_are_ignored() {
     let invalid = dir.path().join("AppData/..");
     fs::write(dir.path().join(NAMES[0]), b"fixture").unwrap();
     fs::write(marker, invalid.to_str().unwrap()).unwrap();
-    assert_eq!(discover(dir.path(), &local), local.join("Programs/Kepik"));
+    assert_eq!(
+        discover_with_registry(dir.path(), &local, || None),
+        local.join("Programs/Kepik")
+    );
 }
 
 #[test]

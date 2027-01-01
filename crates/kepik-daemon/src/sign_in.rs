@@ -489,6 +489,15 @@ pub(crate) async fn login(
     Ok(account)
 }
 
+fn model_list_error(status: u16) -> io::Error {
+    let message = "ChatGPT model list unavailable. Check plan access.";
+    if matches!(status, 401 | 403) {
+        io::Error::new(io::ErrorKind::PermissionDenied, message)
+    } else {
+        fail(message)
+    }
+}
+
 pub(crate) async fn models(access: &str) -> io::Result<Vec<Value>> {
     let mut response = http()?
         .get("https://api.openai.com/v1/models")
@@ -497,7 +506,7 @@ pub(crate) async fn models(access: &str) -> io::Result<Vec<Value>> {
         .await
         .map_err(unavailable)?;
     if !response.status().is_success() {
-        return Err(fail("ChatGPT model list unavailable. Check plan access."));
+        return Err(model_list_error(response.status().as_u16()));
     }
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(unavailable)? {
@@ -584,6 +593,21 @@ impl Account {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn model_list_rejection_is_distinct_from_a_temporary_outage() {
+        for status in [401, 403, 429, 503] {
+            let error = model_list_error(status);
+            assert_eq!(
+                error.kind() == io::ErrorKind::PermissionDenied,
+                matches!(status, 401 | 403)
+            );
+            assert_eq!(
+                error.to_string(),
+                "ChatGPT model list unavailable. Check plan access."
+            );
+        }
+    }
+
     #[test]
     fn account_refresh_preserves_sessions_on_transient_and_ambiguous_failures() {
         let invalid = serde_json::json!({"error":"invalid_grant"});

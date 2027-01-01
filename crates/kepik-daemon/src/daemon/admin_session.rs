@@ -389,9 +389,12 @@ mod tests {
             "save_provider",
             "preview_provider",
             "remove_account",
+            "set_model_override",
             "start",
         ] {
-            assert!(!permit("settings", json!({"op":op})));
+            for method in ["settings", "providers"] {
+                assert!(!permit(method, json!({"op":op})), "{method} {op}");
+            }
         }
         assert!(!permit("settings", json!({"op":"continue_in_project"})));
         assert!(!permit("settings", json!({"op":"repeat"})));

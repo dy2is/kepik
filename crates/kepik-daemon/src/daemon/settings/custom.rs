@@ -2,9 +2,7 @@
 //! A preview is an expiring confirmation of one destination and credential.
 //! Editing a destination must never forward an existing key or conversation.
 use super::*;
-use kepik_core::provider::{
-    is_valid_catalog_model_id, CatalogSource, DiscoveredModels, ProviderError,
-};
+use kepik_core::provider::{is_valid_catalog_model_id, CatalogSource, DiscoveredModels};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -207,9 +205,9 @@ impl Definition {
                 .await
             {
                 Ok(list) => list,
-                Err(ProviderError::Http {
-                    status: 401 | 403, ..
-                }) => return Err(invalid("Access denied. Check the key and server.")),
+                Err(error) if matches!(error.http_status(), Some(401 | 403)) => {
+                    return Err(catalog_access_denied())
+                }
                 Err(_) if !self.manual.is_empty() => DiscoveredModels {
                     partial: true,
                     ..Default::default()
@@ -285,6 +283,14 @@ pub(super) fn public_models(models: &[Value]) -> Value {
                     obj.remove("digest");
                     obj.remove("detail_checked");
                     obj.remove("detail_failed");
+                    obj.remove("detail_transient");
+                    // The picker historically used context_length for both
+                    // limits. Keep that alias out of the turn's typed data.
+                    if !obj.contains_key("context_length") {
+                        if let Some(input) = obj.get("max_input_tokens").cloned() {
+                            obj.insert("context_length".into(), input);
+                        }
+                    }
                 }
                 model
             })
@@ -295,7 +301,6 @@ pub(super) fn public_models(models: &[Value]) -> Value {
 pub(super) fn native_model(model: kepik_core::model_catalog::CatalogModel) -> Value {
     let mut entry = json!({"id":model.id,"label":model.label});
     for (field, limit) in [
-        ("context_length", model.max_input_tokens),
         ("max_input_tokens", model.max_input_tokens),
         ("max_output_tokens", model.max_output_tokens),
     ] {
@@ -337,31 +342,10 @@ impl Settings {
     ) -> io::Result<DiscoveredModels> {
         let definition = definition(pool)?;
         let key = definition.credential(pool)?;
-        let (previous, detail_endpoint_unsupported, had_remote) = {
-            let guard = self.catalog.lock().unwrap();
-            let known = guard.get(&(id.to_owned(), pool.active, pool.revision));
-            let reuse = read != CatalogRead::Reload;
-            let previous = known
-                .filter(|_| reuse)
-                .map(|c| c.models.clone())
-                .unwrap_or_default();
-            let detail_endpoint_unsupported =
-                known.is_some_and(|c| reuse && c.detail_endpoint_unsupported);
-            let had_remote = known.is_some_and(|c| c.models.iter().any(|m| m["manual"] != true));
-            (previous, detail_endpoint_unsupported, had_remote)
-        };
+        let (previous, detail_endpoint_unsupported) = self.cached_catalog_hint(id, pool, read);
         let mut list = definition
             .discover(key, &previous, detail_endpoint_unsupported)
             .await?;
-        // A manual fallback lets an unlisted server be opened. During an
-        // outage it must not replace a live picker's last remote catalog.
-        if read != CatalogRead::Open
-            && had_remote
-            && list.partial
-            && list.models.iter().all(|m| m["manual"] == true)
-        {
-            return Err(invalid("Refresh failed. Showing the previous catalog."));
-        }
         list.models.retain(|model| {
             model["id"]
                 .as_str()
@@ -439,7 +423,7 @@ impl Settings {
             .collect();
         let hidden: Vec<_> = definition.hidden.intersection(&reviewed).collect();
         let nonce = Uuid::new_v4();
-        let result = json!({"preview_id":nonce,"preview_models":public_models(&list.models),"partial":list.partial,
+        let result = json!({"preview_id":nonce,"reasoning_configurable":true,"preview_models":if replace {public_models(&list.models)} else {self.project_models(&id, &list.models)},"partial":list.partial,
             "origin":definition.base,"replace":replace,"anonymous":definition.anonymous,"hidden":hidden});
         *self.preview.lock().unwrap() = Some(Preview {
             nonce,
@@ -467,6 +451,17 @@ impl Settings {
                     && (!r.replace || p["replace"] == true)
             })
             .ok_or_else(|| invalid(STALE))?;
+        let changes = p
+            .get("overrides")
+            .map(overrides::parse)
+            .transpose()?
+            .unwrap_or_default();
+        if changes
+            .iter()
+            .any(|(model, _)| !preview.reviewed.contains(model))
+        {
+            return Err(invalid(STALE));
+        }
         let mut edit = self.accounts.edit(&preview.id)?;
         if edit.pool.revision != preview.revision || edit.pool.active != preview.active {
             return Err(invalid(STALE));
@@ -500,14 +495,32 @@ impl Settings {
         edit.pool.custom = Some(definition);
         edit.pool.changed();
         let preview_id = preview.id.clone();
+        let replace = preview.replace;
         edit.commit_as(&id)?;
         *guard = None;
         self.catalog
             .lock()
             .unwrap()
             .retain(|(provider, _, _), _| provider != &id && provider != &preview_id);
+        let mut notice = None;
+        if replace {
+            let had = self.overrides().contains_key(&preview_id);
+            if overrides::forget(&self.home, &preview_id).is_err() {
+                notice = Some("Provider saved. The old model settings could not be removed.");
+            } else if had && changes.is_empty() {
+                notice = Some("Provider saved. The old model settings were removed.");
+            }
+        }
+        if overrides::set(&self.home, &id, &changes).is_err() {
+            notice = Some(
+                "Provider saved. The model settings could not be saved. Set them in model details.",
+            );
+        }
         let mut info = self.account_info();
         info["saved_provider"] = json!(id);
+        if let Some(notice) = notice {
+            info["notice"] = json!(notice);
+        }
         if info["notice"].is_null() {
             info["notice"] = json!("Provider saved. Choose a model or add another key.");
         }
@@ -527,6 +540,11 @@ impl Settings {
             .unwrap()
             .retain(|(provider, _, _), _| provider != id);
         let mut info = self.account_info();
+        if overrides::forget(&self.home, id).is_ok() {
+            info["overrides"] = overrides::public(&self.overrides());
+        } else {
+            info["notice"] = json!("Provider removed. The model settings could not be removed.");
+        }
         info["removed_provider"] = json!(id);
         Ok(info)
     }

@@ -11,7 +11,7 @@ use kepik_core::engine::deepthink::{
     route_depth, AuditVerdict, Candidate, ColdRoomFalsifier, ColdRoomRequest, DeepThinkCaller,
     DepthRegime, DepthSignals, EvidenceExcerpt, EvidenceQuote,
 };
-use kepik_core::engine::planned_main_request_effort;
+use kepik_core::engine::{observed_journal_usage, planned_main_request_effort};
 use kepik_core::provider::{ChatMessage, ProviderClient, ProviderEvent, ToolCall};
 use kepik_core::recovery::unverified_mutation_result_sequences;
 use kepik_core::tools::approval::ApprovalContext;
@@ -127,6 +127,18 @@ mod providers_rpc;
 mod reasoning;
 mod settings;
 mod subagent_thread;
+
+/// One synchronous start. The journal and the exact operation validated
+/// against it move together into the worker setup, never across an await.
+pub(crate) struct TurnAdmission<'a> {
+    session_id: &'a str,
+    continuation: Option<String>,
+    promoting_qid: Option<&'a str>,
+    journal: Journal,
+    meta: Map<String, Value>,
+    pub(crate) ended_at_usage_limit: bool,
+}
+
 #[derive(Clone)]
 pub struct Daemon {
     // Only the private, one-client Windows transport sets this field.
@@ -153,6 +165,7 @@ pub struct Daemon {
     steering_claim_barrier: Arc<Mutex<Option<SteeringClaimBarrier>>>,
     pub(crate) event_tx: broadcast::Sender<WireEvent>,
     session_event_txs: Arc<Mutex<BTreeMap<String, broadcast::Sender<WireEvent>>>>,
+    running_streams: crate::wire::RunningStreams,
     session_summary_cache: Arc<Mutex<BTreeMap<String, CachedSessionSummary>>>,
     #[cfg(test)]
     actor_idle_timeouts: Option<(std::time::Duration, std::time::Duration)>,
@@ -760,6 +773,7 @@ impl Daemon {
             steering_claim_barrier: Arc::new(Mutex::new(None)),
             event_tx,
             session_event_txs: Arc::new(Mutex::new(BTreeMap::new())),
+            running_streams: Default::default(),
             session_summary_cache: Arc::new(Mutex::new(BTreeMap::new())),
             #[cfg(test)]
             actor_idle_timeouts: None,
@@ -1238,12 +1252,24 @@ impl Daemon {
                         ),
                     };
                 }
-                RpcResponse::ok(
-                    &request,
+                let mut result = if request.params["prefer_provider"] == true {
+                    let configured = std::env::var("KEPIK_MODEL").ok();
+                    let preferred = self.preferred_model_from_settings(configured.as_deref());
+                    self.model_catalog
+                        .picker_models(
+                            &self.config,
+                            preferred,
+                            request.params["manual_reload"] == true,
+                            || self.known_models(),
+                        )
+                        .await
+                } else {
                     self.model_catalog
                         .models_result(&self.config, self.known_models())
-                        .await,
-                )
+                        .await
+                };
+                self.project_default_models(&mut result);
+                RpcResponse::ok(&request, result)
             }
             "new" => match self.new_session(&request.params) {
                 Ok(session) => {
@@ -1457,21 +1483,24 @@ impl Daemon {
     }
 
     fn default_model_from_settings(&self, environment: Option<&str>) -> String {
+        self.preferred_model_from_settings(environment)
+            .unwrap_or_else(|| configured_default_model_from(None))
+    }
+
+    fn preferred_model_from_settings(&self, environment: Option<&str>) -> Option<String> {
         // Same model preference order as the maintained settings reader:
         // daemon-owned settings > environment > documented built-in model.
         // An unusable or unavailable file cannot become a provider ID.
         let settings = std::fs::read(self.config.kepik_home.join("settings.json"))
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-        if let Some(model) = settings
+        settings
             .as_ref()
             .and_then(|s| s.get("KEPIK_MODEL"))
             .and_then(Value::as_str)
             .filter(|model| is_real_model_id(model))
-        {
-            return model.to_owned();
-        }
-        configured_default_model_from(environment)
+            .or_else(|| environment.filter(|model| is_real_model_id(model)))
+            .map(str::to_owned)
     }
 
     fn known_models(&self) -> Vec<String> {
@@ -1806,7 +1835,8 @@ impl Daemon {
         let read_only = !controller && self.config.read_only_slice && !mutating;
         // Keep the quarantined catalog for standalone diagnostics. Paired
         // clients must see only the actual scope of this conversation.
-        let paired_read_only = read_only && self.config.paired_read_only();
+        let paired_read_only =
+            read_only && !self.config.folderless && self.config.paired_read_only();
         let gates = ToolGates {
             subagents: self.config.subagents,
         };
@@ -1823,7 +1853,8 @@ impl Daemon {
             tools.retain(|tool| tool.available && EffectsScope::None.admits(tool));
         } else if mutating {
             tools.retain(|descriptor| {
-                capabilities.allows(&descriptor.name) || descriptor.name == "spawn"
+                capabilities.allows(&descriptor.name)
+                    || matches!(descriptor.name.as_str(), "spawn" | "wait_agent")
             });
         }
         // Mirror the same observation tools the engine sends to the provider.
@@ -1835,7 +1866,7 @@ impl Daemon {
             capabilities.enabled_tools().to_vec()
         };
         if gates.subagents && (read_only || mutating) {
-            enabled_tools.push("spawn");
+            enabled_tools.extend(["spawn", "wait_agent"]);
         }
         let mcp_allowed_in_scope = !self.config.folderless && !paired_read_only && !controller;
         let mcp_hub = mcp_allowed_in_scope
@@ -1878,6 +1909,13 @@ impl Daemon {
                 enabled_tools.push("load_skill");
             }
         }
+        // Desktop verifies the entire paired read-only tool set. Its workspace
+        // host always receives the question broker, independently of plans
+        // and skills. This descriptor grants no additional workspace effects.
+        if paired_read_only {
+            tools.push(kepik_core::tools::registry::ask_descriptor());
+            enabled_tools.push("ask");
+        }
         let tools_posture = if mutating {
             capabilities.posture().as_str()
         } else if read_only {
@@ -1886,7 +1924,7 @@ impl Daemon {
             "off"
         };
         #[cfg(windows)]
-        let sandbox_status = if machine && access == WorkspaceAccess::MachineCommands {
+        let sandbox_status = if machine && access.uses_windows_host_shell(network) {
             kepik_core::SandboxStatus::windows_trusted_host()
         } else if network == self.config.sandbox_exec_net() {
             self.config.sandbox_status().clone()
@@ -1914,6 +1952,7 @@ impl Daemon {
             "subagents_enabled": gates.subagents,
             "review_enabled": self.config.review_enabled,
             "session_tools": session_tools,
+            "read_only_clarification": paired_read_only,
             "context_spine": self.config.context_spine,
             "tools": tools,
             "approval_timeout_s": self.config.approval_timeout_secs(),
@@ -1938,7 +1977,9 @@ impl Daemon {
                 "network": network,
                 "command_root": command_root,
                 "reason": match command_root {
-                    "machine" => "Bounded commands start in the project and may access other local folders",
+                    "machine" if access.uses_windows_host_shell(network) =>
+                        "Direct Windows commands start in the project and use the account's rights, including access to private files",
+                    "machine" => "Isolated Windows commands start in the project and may access permitted local folders",
                     "project" => "Bounded commands have project file access",
                     _ => "No command capability granted",
                 },
@@ -1972,6 +2013,8 @@ impl Daemon {
                 "project effects: rooted discovery, read, edit and write without per-command approval. Shell execution requires an isolated backend."
             } else if machine {
                 match command_root {
+                    "machine" if access.uses_windows_host_shell(network) =>
+                        "Direct Windows commands use the account's file and network access. File tools and output checks exclude protected state.",
                     "machine" => "File tools and sandboxed commands can access local folders beyond the project. Relative paths start in the project.",
                     "project" => "File tools accept absolute local paths. Commands stay in the project sandbox.",
                     _ => "File tools accept absolute local paths. Commands are unavailable.",
@@ -2101,18 +2144,30 @@ impl Daemon {
     // Actors may outlive an attachment. Revalidate each durable operation
     // against the daemon scope, including queue promotion after reconnect.
     pub(crate) fn open_client_journal(&self, session_id: &str) -> io::Result<Journal> {
+        self.open_scoped_journal(session_id, false)
+    }
+
+    fn open_scoped_journal(&self, session_id: &str, refresh: bool) -> io::Result<Journal> {
+        // A refresh may absorb a foreign append or a changed identity.
+        // Check scope and any account pin against the rows actually used.
+        let open = || -> io::Result<Journal> {
+            let mut journal = Journal::open_existing(&self.config.kepik_home, session_id)?;
+            if refresh {
+                journal.refresh()?;
+            }
+            Ok(journal)
+        };
         #[cfg(test)]
         if let Some(preview) = self.account_preview() {
             use native_route_fixture_tests::SESSION_REFUSED;
             if !preview.created_here(session_id) {
                 return Err(invalid(SESSION_REFUSED));
             }
-            let journal = Journal::open_existing(&self.config.kepik_home, session_id)
-                .map_err(|_| invalid(SESSION_REFUSED))?;
+            let journal = open().map_err(|_| invalid(SESSION_REFUSED))?;
             preview.require_pin(session_id, &journal)?;
             return Ok(journal);
         }
-        let journal = Journal::open_existing(&self.config.kepik_home, session_id)?;
+        let journal = open()?;
         if journal.is_folderless()? != self.config.folderless {
             return Err(invalid("Open the conversation in its original scope."));
         }
@@ -2264,12 +2319,14 @@ impl Daemon {
             .or_else(|| params.get("sid"))
             .and_then(Value::as_str)
             .ok_or_else(|| invalid("attach requires session_id"))?;
-        let mut journal = self.open_client_journal(session_id)?;
-        journal.refresh()?;
+        // The socket already listens, so this leaves no gap before it.
+        self.running_streams.flush(session_id);
+        let journal = self.open_scoped_journal(session_id, true)?;
         let events = journal.events();
         let recovery = recover_events(events)?;
         self.rebuild_pending_gates(session_id, events);
         let meta = journal.meta();
+        self.detect_model_facts(session_id, &meta, false);
         let summary = summary_from_journal(session_id, &journal, &meta);
         let actor_snapshot = self.actor_snapshot(session_id);
         let actor_running = actor_snapshot
@@ -2301,6 +2358,7 @@ impl Daemon {
         // never receive a context fact that its replay prefix contradicts.
         let unverified = unverified_mutation_result_sequences(events);
         let context = current_context_projection(events);
+        let session_usage = observed_journal_usage(events);
         self.remember_conversation(
             SessionSummary {
                 running: running_now,
@@ -2308,6 +2366,9 @@ impl Daemon {
             },
             &meta,
         );
+        let active_retry = running_now
+            .then(|| crate::wire::active_retry(events))
+            .flatten();
         let live_tail = if running_now || recovery_required {
             // Spool rows share the exact durable prefix with replay/context.
             // A live stream can contain frames published after this refresh;
@@ -2381,31 +2442,28 @@ impl Daemon {
             snapshot,
             self.composer_metadata(&model, model_revision).as_ref(),
         );
-        let reasoning = self.reasoning_state(session_id, &meta);
-        if let Some(composer) = result.get_mut("composer").and_then(Value::as_object_mut) {
-            composer.remove("planned_effort");
-            if reasoning["effort"].as_str().is_some_and(|s| s != "off") {
-                composer.insert("planned_effort".into(), reasoning["effort"].clone());
-            }
-        }
+        crate::wire::set_session_usage(&mut result, session_usage);
+        self.add_model_state(&mut result, session_id, &meta);
         let is_managed = !self.config.folderless
             && (meta.get("managed_space").and_then(Value::as_bool) == Some(true)
                 || self.is_managed_conversation_cwd(&session_cwd));
-        result["reasoning"] = reasoning;
+        result["history_replay"] = Value::Bool(true);
+        if let Some(retry) = active_retry {
+            result["active_retry"] = retry;
+        }
         result["permissions"] = self.permissions_state(session_id, &meta);
         result["session"]["folderless"] = json!(self.config.folderless);
         result["session"]["managed_space"] = json!(is_managed);
         result["managed_space"] = json!(is_managed);
         result["connection_name"] = json!(self.settings.label(&meta));
-        result["provider"] = json!(meta
+        let provider = meta
             .get("connection")
             .and_then(Value::as_str)
-            .unwrap_or_default());
-        if let Some(provider) = meta
-            .get("connection")
-            .and_then(Value::as_str)
-            .filter(|id| id.starts_with("custom-"))
-        {
+            .unwrap_or_default();
+        result["provider"] = json!(provider);
+        result["connection_workspace_tools"] =
+            json!(self.connection_workspace_tools(provider, &model));
+        if provider.starts_with("custom-") {
             result["custom_provider_id"] = json!(provider);
         }
         if self.config.session_tools || !plan.is_empty() {
@@ -2453,6 +2511,7 @@ impl Daemon {
                 return Err(invalid("queue cqid must be an opaque ID, not a credential"));
             }
         }
+        self.refuse_disabled_images(session_id, &attachments)?;
         self.send_actor_queue_with_attachments(
             session_id,
             text,
@@ -2556,8 +2615,67 @@ impl Daemon {
             .collect()
     }
 
+    /// Page older transcript frames without attaching a second time. Cursors
+    /// address the underlying journal, including rows omitted from the wire.
+    fn history_replay(&self, session_id: &str, params: &Value) -> io::Result<Value> {
+        if params["projection"] != "replay" || params.get("start").is_some() {
+            return Err(invalid(
+                "history replay needs an exclusive before_event_n and no start",
+            ));
+        }
+        let before = params["before_event_n"]
+            .as_u64()
+            .ok_or_else(|| invalid("history replay requires a non-negative before_event_n"))?;
+        let limit = match params.get("limit") {
+            Some(value) => value
+                .as_u64()
+                .filter(|n| *n > 0)
+                .ok_or_else(|| invalid("history replay limit must be a positive integer"))?
+                .min(HISTORY_PAGE_LIMIT),
+            None => HISTORY_PAGE_LIMIT,
+        } as usize;
+        let journal = self.open_scoped_journal(session_id, true)?;
+        let events = journal.events();
+        let mut previous = None;
+        let mut end = 0usize;
+        for row in events {
+            let n = row
+                .n()
+                .filter(|n| previous.is_none_or(|last| *n > last))
+                .ok_or_else(|| invalid("history replay requires ordered journal positions"))?;
+            if n < before {
+                end += 1;
+            }
+            previous = Some(n);
+        }
+        if before > previous.map_or(0, |n| n.saturating_add(1)) {
+            return Err(invalid("history changed, reopen the conversation"));
+        }
+        let start = end.saturating_sub(limit);
+        let first = if start == 0 {
+            0
+        } else {
+            events[start].n().expect("positions checked above")
+        };
+        // A receipt on the first row can refer to an action outside this page.
+        // Match attach's outcome projection against the complete prefix.
+        let unverified = unverified_mutation_result_sequences(events);
+        let rows = journal.into_events().into_iter().take(end).skip(start);
+        let replay = journal_replay(session_id, rows, None, &unverified, false);
+        Ok(json!({
+            "session_id": session_id,
+            "replay": replay,
+            "before_event_n": before,
+            "start_event_n": first,
+            "has_earlier": start > 0,
+        }))
+    }
+
     fn history(&self, params: &Value) -> io::Result<Value> {
         let session_id = session_id_from(params, "history")?;
+        if params.get("projection").is_some() || params.get("before_event_n").is_some() {
+            return self.history_replay(session_id, params);
+        }
         let start = params.get("start").and_then(Value::as_u64).unwrap_or(0);
         let limit = params
             .get("limit")
@@ -2569,8 +2687,7 @@ impl Daemon {
             .and_then(Value::as_u64)
             .unwrap_or(20)
             .clamp(1, HISTORY_PAGE_LIMIT) as usize;
-        let mut journal = self.open_client_journal(session_id)?;
-        journal.refresh()?;
+        let journal = self.open_scoped_journal(session_id, true)?;
         let all_events = journal.events();
         let total = all_events.len();
         let (turns, total_turns) = turn_summaries(all_events, turn_limit);
@@ -2580,10 +2697,49 @@ impl Daemon {
             .take(limit as usize)
             .map(|event| {
                 let mut value = event.to_value();
-                if event.kind() == Some("user") && event.get("attachments").is_some() {
-                    if let Some(fields) = value.as_object_mut() {
-                        fields.remove("media");
-                        fields.remove("provider_text");
+                if let Some(fields) = value.as_object_mut() {
+                    match event.kind() {
+                        Some("user") if event.get("attachments").is_some() => {
+                            fields.remove("media");
+                            fields.remove("provider_text");
+                        }
+                        Some("assistant") => {
+                            // Keep journal positions for paging, and the same public
+                            // assistant projection used by attach and replay.
+                            crate::wire::project_assistant(fields);
+                            // Recovery compares the original pending action against its
+                            // receipt. Only history needs the structured tool arguments.
+                            if let (Some(public), Some(calls)) = (
+                                fields.get_mut("tool_calls").and_then(Value::as_array_mut),
+                                event.get("tool_calls").and_then(Value::as_array),
+                            ) {
+                                if public.len() == calls.len() {
+                                    for (row, call) in public.iter_mut().zip(calls) {
+                                        if row["id"].is_string()
+                                            && row["name"].is_string()
+                                            && call["arguments"].is_object()
+                                        {
+                                            row["arguments"] = call["arguments"].clone();
+                                        }
+                                    }
+                                }
+                            }
+                            for name in ["n", "ts", "kind"] {
+                                if let Some(field) = event.get(name) {
+                                    fields.insert(name.into(), field.clone());
+                                }
+                            }
+                        }
+                        Some("stream_thinking") => {
+                            fields.retain(|name, _| {
+                                matches!(name.as_str(), "n" | "ts" | "kind" | "event_n" | "turn_id")
+                            });
+                            if let Some(frame) = crate::wire::public_reasoning(session_id, event) {
+                                fields.insert("event".into(), json!("thinking"));
+                                fields.insert("payload".into(), frame.payload);
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 value
@@ -2612,8 +2768,7 @@ impl Daemon {
     /// empty-but-publishable report.
     fn report(&self, params: &Value) -> io::Result<Value> {
         let session_id = session_id_from(params, "report")?;
-        let mut journal = self.open_client_journal(session_id)?;
-        journal.refresh()?;
+        let journal = self.open_scoped_journal(session_id, true)?;
         let events = journal.events();
         let model = last_recorded_model(events);
         // The `version` RPC reports this same manifest value; the report must
@@ -2944,8 +3099,7 @@ impl Daemon {
 
     fn context(&self, params: &Value) -> io::Result<Value> {
         let session_id = session_id_from(params, "context")?;
-        let mut journal = self.open_client_journal(session_id)?;
-        journal.refresh()?;
+        let journal = self.open_scoped_journal(session_id, true)?;
         let events = journal.events();
         let user_messages = events
             .iter()
@@ -2974,8 +3128,7 @@ impl Daemon {
     fn replay_batch(&self, params: &Value) -> io::Result<ReplayBatch> {
         let session_id = session_id_from(params, "replay")?.to_owned();
         let since_event_n = params.get("since_event_n").and_then(Value::as_u64);
-        let mut journal = self.open_client_journal(&session_id)?;
-        journal.refresh()?;
+        let journal = self.open_scoped_journal(&session_id, true)?;
         let prefix = journal.events();
         let unverified = unverified_mutation_result_sequences(prefix);
         let events = journal_replay(
@@ -3085,6 +3238,8 @@ impl Daemon {
         // actually forwarded. Reported in the resync marker as diagnostics;
         // it is NOT a journal cursor and replay recovery never uses it.
         let mut last_forwarded_event_n = 0_u64;
+        let mut attached_through = 0;
+        let mut text_through = 0;
         let mut attach_barrier = false;
         let mut buffered_events = Vec::new();
         // Off-loop `models` requests (provider catalog fetches). Aborted when
@@ -3148,6 +3303,9 @@ impl Daemon {
                                 continue;
                             }
                             let request_method = request.method.clone();
+                            let allow_parts = matches!(request_method.as_str(), "attach" | "state" | "history" | "subagent_thread")
+                                && request.correlation_id().is_some()
+                                && request.params["reply_parts"] == true;
 
                             // A provider catalog fetch can take up to its 15s
                             // deadline. Answer it from a task so chat, steer,
@@ -3303,11 +3461,9 @@ impl Daemon {
                                 .as_deref()
                                 .or_else(|| replay_batch.as_ref().map(|batch| batch.session_id.as_str()))
                                 .map(|sid| (sid.to_owned(), self.subscribe_session_events(sid)));
-                            let response = self
+                            let mut response = self
                                 .handle_request_from_socket(request, Some(connection_id), replay_batch.as_ref(), &mut thread_root)
                                 .await;
-                            // Dispatch refusal authorizes neither membership nor retained frames.
-                            let replay_batch = replay_batch.filter(|_| response.error.is_none());
                             let previous_session = attached_session.clone();
                             let attach_queue = if attach_session.is_some() && response.error.is_none() {
                                 response
@@ -3319,13 +3475,30 @@ impl Daemon {
                             } else {
                                 None
                             };
-                            if response.error.is_none() {
+                            // attach_revision counts rows. Journal n starts at zero
+                            // and can have gaps in an imported session.
+                            let through = response.result.as_ref()
+                                .and_then(|result| result["session"].get("last_event_n"))
+                                .and_then(Value::as_u64)
+                                .unwrap_or_default();
+                            let streamed = crate::wire::streamed_through(response.result.as_ref());
+                            let large = if allow_parts {
+                                crate::connection::take_large_reply(&mut response)?
+                            } else {
+                                None
+                            };
+                            // Dispatch refusal authorizes neither membership nor retained frames.
+                            let accepted = response.error.is_none();
+                            let replay_batch = replay_batch.filter(|_| accepted);
+                            if accepted {
                                 if request_method == "detach" {
                                     attached_session = None;
                                     attach_barrier = false;
                                     event_rx = None;
                                     connection_guard.registration.detach();
                                 } else if let Some(session) = attach_session {
+                                    attached_through = through;
+                                    text_through = streamed;
                                     attached_session = Some(session);
                                     if let Some((_, rx)) = pending_rx.take() {
                                         event_rx = Some(rx);
@@ -3341,6 +3514,8 @@ impl Daemon {
                                         .map(str::to_owned);
                                     if let Some(session_id) = session {
                                         event_rx = Some(self.subscribe_session_events(&session_id));
+                                        attached_through = 0;
+                                        text_through = 0;
                                         attached_session = Some(session_id);
                                         connection_guard.registration.attach(attached_session.clone());
                                     }
@@ -3351,6 +3526,8 @@ impl Daemon {
                             }
 
                             if let Some(batch) = &replay_batch {
+                                attached_through = 0;
+                                text_through = 0;
                                 attached_session = Some(batch.session_id.clone());
                                 if let Some((_, rx)) = pending_rx.take() {
                                     event_rx = Some(rx);
@@ -3372,10 +3549,8 @@ impl Daemon {
                                 }
                             }
 
-                            let frame = serde_json::to_string(&ServerFrame::response(response))
-                                .map_err(|error| io::Error::other(error.to_string()))?;
-                            enqueue_socket_message(&outgoing_tx, Message::Text(frame.into())).await?;
-                            if let Some(queue) = attach_queue.filter(|queue| !queue.is_empty()) {
+                            crate::connection::enqueue_reply(&outgoing_tx, response, large).await?;
+                            if let Some(queue) = attach_queue.filter(|queue| accepted && !queue.is_empty()) {
                                 let session = attached_session
                                     .as_deref()
                                     .ok_or_else(|| invalid("attach did not establish a session"))?;
@@ -3420,12 +3595,26 @@ impl Daemon {
                     }
                 } => {
                     match event {
-                        Ok(event) => {
+                        Ok(mut event) => {
                             if !self.connections.attached_to(connection_id, &event.session_id) {
                                 continue;
                             }
                             #[cfg(test)]
                             if self.account_preview().is_some_and(|preview| !preview.created_here(&event.session_id)) {
+                                continue;
+                            }
+                            // We subscribe before reading the journal. A delayed broadcast
+                            // cannot restart a wait already settled by that snapshot.
+                            if event.event == "provider_retry"
+                                && event.extra.remove("retry_n")
+                                    .and_then(|n| n.as_u64())
+                                    .is_some_and(|n| n > 0 && n <= attached_through)
+                            {
+                                continue;
+                            }
+                            if matches!(event.event.as_str(), "text" | "thinking")
+                                && event.event_n.is_some_and(|n| n <= text_through)
+                            {
                                 continue;
                             }
                             if attach_barrier && attached_session.is_none() {
@@ -4392,6 +4581,22 @@ impl Daemon {
         }
     }
 
+    /// Say it while the client still holds the draft, before anything is
+    /// written. The turn checks again: the setting can change in between.
+    fn refuse_disabled_images(&self, session_id: &str, attachments: &[Value]) -> io::Result<()> {
+        if attachments_rpc::contains_image(attachments) {
+            let meta = self.open_client_journal(session_id)?.meta();
+            let model = meta
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if self.session_model(&meta, model).inputs().images_refused {
+                return Err(attachments_rpc::images_disabled());
+            }
+        }
+        Ok(())
+    }
+
     async fn start_chat(&self, params: &Value) -> io::Result<Value> {
         let session_id = session_id_from(params, "chat")?.to_owned();
         let attachments = attachments_rpc::parse_attachments_param(params)?;
@@ -4425,6 +4630,7 @@ impl Daemon {
         if prompt.is_empty() && attachments.is_empty() {
             return Err(invalid("chat text is empty"));
         }
+        self.refuse_disabled_images(&session_id, &attachments)?;
         self.send_actor_chat_with_attachments(&session_id, prompt, attachments, None, None, None)
             .await
     }
@@ -4505,8 +4711,7 @@ impl Daemon {
                     "override_refusal cannot target a turn while a turn is in progress",
                 ));
             }
-            let mut journal = self.open_client_journal(&session_id)?;
-            journal.refresh()?;
+            let journal = self.open_scoped_journal(&session_id, true)?;
             if journal.turn_is_open() {
                 return Err(invalid(
                     "override_refusal cannot target a turn while a turn is open",
@@ -5269,8 +5474,7 @@ impl Daemon {
         &self,
         session_id: &str,
     ) -> io::Result<(Vec<QueueItem>, Vec<ObjectiveReconciliationRecord>)> {
-        let mut journal = self.open_client_journal(session_id)?;
-        journal.refresh()?;
+        let journal = self.open_scoped_journal(session_id, true)?;
         let events = journal.events();
         Ok((
             queue_items_from_events(events),
@@ -5402,19 +5606,12 @@ impl Daemon {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn spawn_turn_task(
+    pub(crate) fn admit_turn<'a>(
         &self,
-        session_id: &str,
-        prompt: String,
-        attachments: Vec<Value>,
+        session_id: &'a str,
         continuation: Option<String>,
-        running_guard: RunningFlagGuard,
-        actor_command_tx: mpsc::Sender<SessionActorCommand>,
-        run_id: u64,
-        promoting_qid: Option<&str>,
-        accepted_event_tx: Option<oneshot::Sender<u64>>,
-    ) -> io::Result<ActiveTurn> {
+        promoting_qid: Option<&'a str>,
+    ) -> io::Result<TurnAdmission<'a>> {
         #[cfg(test)]
         if self.native_responses_fixture.is_some()
             && (self.config.read_only_slice
@@ -5427,10 +5624,17 @@ impl Daemon {
             ));
         }
 
-        let journal = self.open_client_journal(session_id)?;
+        let direct = promoting_qid.is_none();
+        let journal = self.open_scoped_journal(session_id, direct)?;
+        let meta = journal.meta();
+        if direct {
+            // Report the actionable model guidance before recovery or provider work.
+            require_real_model(meta.get("model").and_then(Value::as_str))?;
+        }
         // Both direct chat and idle queue promotion must cross the same
         // journal-derived recovery boundary before provider work starts.
-        let mut recovery = kepik_core::recover_events(journal.events())?;
+        let events = journal.events();
+        let mut recovery = kepik_core::recover_events(events)?;
         // The promotion's own just-written claim is not an unresolved claim:
         // this call is what resolves it (to `promoted` or `expired`). Every
         // other steering fact still blocks the turn.
@@ -5440,16 +5644,64 @@ impl Daemon {
                     && fact.kind == kepik_core::steering_ledger::ISSUE_CLAIM_WITHOUT_USER)
             });
         }
-        if journal.turn_is_open()
-            || recovery.requires_operator_review()
-            || journal.pending_restore_intent()?.is_some()
-        {
+        let blocked = journal.turn_is_open() || recovery.requires_operator_review();
+        if direct && blocked {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "session requires explicit recovery before a new chat turn",
+            ));
+        }
+        if let Some(expected) = continuation.as_deref() {
+            if !events
+                .iter()
+                .rev()
+                .find(|row| row.kind() == Some("turn_end"))
+                .is_some_and(|end| {
+                    end.get("turn_id").and_then(Value::as_str) == Some(expected)
+                        && matches!(
+                            end.get("reason").and_then(Value::as_str),
+                            Some("interrupted" | "cancelled" | "error" | "budget")
+                        )
+                })
+            {
+                return Err(invalid("Only a stopped turn can be continued."));
+            }
+        }
+        if blocked || journal.pending_restore_intent()?.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "session requires explicit recovery before starting a provider turn",
             ));
         }
-        let meta = journal.meta();
+        Ok(TurnAdmission {
+            session_id,
+            continuation,
+            promoting_qid,
+            ended_at_usage_limit: direct && crate::actor::ended_at_usage_limit(events, &recovery),
+            journal,
+            meta,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_turn_task(
+        &self,
+        admission: TurnAdmission<'_>,
+        prompt: String,
+        attachments: Vec<Value>,
+        running_guard: RunningFlagGuard,
+        actor_command_tx: mpsc::Sender<SessionActorCommand>,
+        run_id: u64,
+        accepted_event_tx: Option<oneshot::Sender<u64>>,
+    ) -> io::Result<ActiveTurn> {
+        let TurnAdmission {
+            session_id,
+            continuation,
+            promoting_qid,
+            journal,
+            meta,
+            ..
+        } = admission;
         // A missing root is never a path. Every route that would touch a
         // workspace must explicitly require one, including delayed queue runs.
         let workspace = || {
@@ -5584,18 +5836,17 @@ impl Daemon {
         } else {
             None
         };
-        // Use the same settings > environment > config precedence as models.
-        #[cfg(not(test))]
-        let endpoint = self.model_catalog.resolve_endpoint(&self.config);
-        #[cfg(test)]
-        let endpoint = self.native_responses_fixture.as_deref().map_or_else(
-            || self.model_catalog.resolve_endpoint(&self.config),
-            |fixture| fixture.endpoint(),
-        );
         let mut approval_broker: Option<ApprovalBroker> = None;
-        let selected = self.selected_client(session_id, &meta, &model)?;
-        let text_only =
-            kepik_core::provider::ProviderClient::text_only_route(selected.as_ref(), &model);
+        let settings::TurnRoute {
+            client,
+            limits: model_limits,
+            inputs,
+            default_endpoint,
+        } = self.turn_route(session_id, &meta, &model)?;
+        self.detect_model_facts(session_id, &meta, false);
+        let local_endpoint = client.is_loopback_endpoint();
+        let selected = default_endpoint.is_none().then_some(&client);
+        let text_only = ProviderClient::text_only_route(Some(&client), &model);
         if selected.is_some() && deepthink_controller_active {
             return Err(invalid("Direct providers require the standard chat loop."));
         }
@@ -5604,11 +5855,7 @@ impl Daemon {
             .native_responses_fixture
             .as_deref()
             .filter(|_| selected.is_none());
-        // Construct the transport for this turn only. Preparing the default
-        // client as well would load a second trust store for every direct turn.
-        let make_client = || {
-            selected.unwrap_or_else(|| ProviderClient::new(&endpoint.base_url, &endpoint.api_key))
-        };
+        let make_client = || client;
         let engine = if self.config.folderless {
             Engine::folderless_chat(&self.config.kepik_home, session_id, make_client(), &model)
         } else if deepthink_controller_active || text_only {
@@ -5687,6 +5934,7 @@ impl Daemon {
             #[cfg(test)]
             let plain_chat = || match fixture {
                 Some(fixture) => {
+                    let endpoint = default_endpoint.as_ref().expect("default fixture route");
                     let client = ProviderClient::with_direct_protocol(
                         &endpoint.base_url,
                         &endpoint.api_key,
@@ -5715,21 +5963,12 @@ impl Daemon {
         })?
         .with_session_effort(meta.get("reasoning_effort").and_then(Value::as_str))
         .with_step_cap(self.settings.steps())
-        // Wire the model's context window from the active settings provider
-        // catalog (custom provider / preset), then the default `/v1/models`
-        // catalog, then the conservative well-known fallback so `provider_request`
-        // / `provider_done` events and the TUI `ctx N%` meter report real values.
-        .with_context_window(
-            meta.get("connection")
-                .and_then(Value::as_str)
-                .and_then(|provider_id| self.settings.cached_context_window(provider_id, &model))
-                .or_else(|| self.model_catalog.cached_context_window(&endpoint, &model))
-                .or_else(|| kepik_core::context_budget::known_model_context_window(&model)),
-        )
-        .with_local_endpoint(kepik_core::engine::is_loopback_base_url(&endpoint.base_url))
+        .with_model_limits(model_limits)
+        .with_local_endpoint(local_endpoint)
         // B4(b1): the same resolved subagent gate on every engine branch.
         .with_session_tools(self.config.session_tools && !text_only && !deepthink_controller_active)
         .with_subagents(self.config.subagents && !text_only)
+        .with_model_compaction(self.config.model_compaction)
         // Product-boundary completion review (default OFF).
         .with_completion_review(self.config.review_config(&model))
         // The actor is the engine's sole steering authority.
@@ -5743,6 +5982,9 @@ impl Daemon {
         // AFTER the base constructor so the staged/read-only hosts are never
         // built for (or dispatched by) a controller turn.
         let engine = if let Some(scratch_root) = controller_scratch {
+            let endpoint = default_endpoint
+                .as_ref()
+                .ok_or_else(|| invalid("Direct providers require the standard chat loop."))?;
             let (caller, falsifier): DeepThinkAdapterPair = match configured_adapters {
                 Some(adapters) => adapters,
                 None => (
@@ -5768,7 +6010,7 @@ impl Daemon {
             engine
         };
 
-        let lease_journal = Journal::open_existing(&self.config.kepik_home, session_id)?;
+        let mut lease_journal = Journal::open_existing(&self.config.kepik_home, session_id)?;
         let turn_lease = if deepthink_controller_active {
             // The core controller acquires the foreground turn lease itself
             // inside `chat_events_cancellable`; a daemon lease here would
@@ -5790,7 +6032,12 @@ impl Daemon {
         let (effective_prompt, media_parts, attachment_metas) = if attachments.is_empty() {
             (prompt.clone(), Vec::new(), Vec::new())
         } else {
-            let resolved = self.resolve_turn_attachments(&lease_journal, &prompt, &attachments)?;
+            let resolved = self.resolve_turn_attachments_with_inputs(
+                &lease_journal,
+                &prompt,
+                &attachments,
+                inputs,
+            )?;
             (
                 resolved.effective_prompt,
                 resolved.media_parts,
@@ -5807,6 +6054,14 @@ impl Daemon {
         } else {
             None
         };
+
+        // Model lists are gone after a restart, so the conversation keeps its
+        // part. Not on opening: a new row there would reorder the chat list.
+        if turn_lease.is_some() {
+            if let Some(facts) = self.facts_to_keep(&meta) {
+                lease_journal.emit("meta", json!({"model_facts": facts}))?;
+            }
+        }
 
         let approval_forwarder = approval_broker.map(|broker| {
             let mut rx = broker.subscribe();
@@ -5849,7 +6104,7 @@ impl Daemon {
         let mut accepted_event_tx = accepted_event_tx;
         let handle = tokio::spawn(async move {
             let mut terminal = Vec::new();
-            {
+            let session_usage = {
                 let _turn_lease = turn_lease;
                 let _approval_guard = approval_forwarder.map(|forwarder| ApprovalBrokerGuard {
                     daemon: &daemon,
@@ -5865,7 +6120,8 @@ impl Daemon {
                         }
                     });
                 let mut engine = engine;
-                let mut spooler = StreamSpooler::new(&daemon.config.kepik_home, &session_id);
+                let mut spooler = StreamSpooler::new(&daemon.config.kepik_home, &session_id)
+                    .listed_in(&daemon.running_streams);
                 {
                     let live_attachments = attachment_metas.clone();
                     let mut on_event = |event: EngineEvent| {
@@ -5951,42 +6207,27 @@ impl Daemon {
                             daemon.publish_live(wire);
                         }
                     };
-                    if let Some(expected) = continuation.as_deref() {
-                        // A refused continuation used to be dropped with
-                        // `let _`, after the client had already been told the
-                        // turn was accepted. The user saw "accepted", then
-                        // nothing, and their next message was bounced with
-                        // "turn already running". Surface the refusal as a
-                        // terminal error frame instead.
-                        if let Err(error) = engine
+                    // An error without a terminal event used to be dropped after
+                    // the client had been told the turn was accepted. It then
+                    // showed work in progress with no explanation.
+                    let outcome = if let Some(expected) = continuation.as_deref() {
+                        engine
                             .continue_events_cancellable(
                                 expected,
                                 &cancellation_for_task,
                                 &mut on_event,
                             )
                             .await
-                        {
-                            on_event(EngineEvent::Error {
-                                message: error.to_string(),
-                                provider_code: None,
-                                // A refused continuation is not a budget stop:
-                                // no work was planned and nothing ran.
-                                stage: kepik_core::engine_error::ErrorStage::Completion,
-                                classification:
-                                    kepik_core::engine_error::ErrorClassification::Engine,
-                                journal_n: None,
-                            });
-                        }
                     } else if media_parts.is_empty() && attachment_metas.is_empty() {
-                        let _ = engine
+                        engine
                             .chat_events_cancellable(
                                 &effective_prompt,
                                 &cancellation_for_task,
                                 &mut on_event,
                             )
-                            .await;
+                            .await
                     } else {
-                        let _ = engine
+                        engine
                             .chat_events_cancellable_with_attachments(
                                 &prompt,
                                 &effective_prompt,
@@ -5995,13 +6236,28 @@ impl Daemon {
                                 &cancellation_for_task,
                                 &mut on_event,
                             )
-                            .await;
+                            .await
+                    };
+                    if let Err(error) = outcome {
+                        if !terminal_latched_for_task.load(Ordering::Acquire) {
+                            on_event(EngineEvent::Error {
+                                message: error.to_string(),
+                                provider_code: None,
+                                http_status: None,
+                                // Not a budget stop: the engine itself failed.
+                                stage: kepik_core::engine_error::ErrorStage::Completion,
+                                classification:
+                                    kepik_core::engine_error::ErrorClassification::Engine,
+                                journal_n: None,
+                            });
+                        }
                     }
                 }
                 spooler.finish().await;
-            }
+                engine.observed_session_usage()
+            };
             running_guard
-                .finish(&actor_command_tx, run_id, terminal)
+                .finish(&actor_command_tx, run_id, terminal, session_usage)
                 .await;
         });
         Ok(ActiveTurn {
@@ -6382,17 +6638,19 @@ fn parse_recovery_settlements(
 }
 
 /// The daemon queue projection, derived from the pure steering ledger in
-/// journal row order. Cancelled items leave the restart snapshot; every other
-/// state (including terminal history and uncertain claims) stays visible.
+/// journal row order. Keep all live and uncertain claims, and the same
+/// recent terminal history as the actor. The journal keeps every receipt.
 pub(crate) fn queue_items_from_events(
     events: &[kepik_core::journal::JournalEvent],
 ) -> Vec<QueueItem> {
-    kepik_core::SteeringLedger::from_journal_events(events)
+    let mut queue = kepik_core::SteeringLedger::from_journal_events(events)
         .items()
         .iter()
         .filter(|item| item.state != kepik_core::SteeringLedgerState::Cancelled)
         .filter_map(QueueItem::from_ledger)
-        .collect()
+        .collect();
+    QueueItem::prune_history(&mut queue);
+    queue
 }
 
 /// Verified effects capability set for one posture.
@@ -6411,14 +6669,14 @@ pub(crate) struct EffectsCapabilities {
 }
 
 impl EffectsCapabilities {
-    /// The advertised tools, engine and host must all probe the selected
-    /// executor. A trusted Windows shell does not depend on MXC availability.
+    /// Use the same probe for the advertised tools, engine and host.
+    /// Isolated Windows machine commands use the regular MXC probe.
     fn for_access(
         posture: EffectsPosture,
         access: WorkspaceAccess,
         network: kepik_core::NetworkMode,
     ) -> Self {
-        if posture == EffectsPosture::Machine && access == WorkspaceAccess::MachineCommands {
+        if posture == EffectsPosture::Machine && access.uses_windows_host_shell(network) {
             Self {
                 posture,
                 scope: EffectsScope::for_workspace(access, network),

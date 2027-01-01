@@ -11,6 +11,8 @@ use crate::wire::{
     DeepThinkPhase, DeepThinkWireEvent, DtBudgetPayload, DtNullspacePayload, DtPhasePayload,
     SubagentWireEvent,
 };
+use kepik_core::engine::ObservedUsageTotals;
+use kepik_core::storage::redaction::{redact_text_full, redact_value};
 use kepik_core::tools::registry::EffectsScope;
 use kepik_core::{steering_validation, EngineEvent, Journal, TurnCancellation, MAX_STEERING_ITEMS};
 use kepik_types::{
@@ -846,6 +848,26 @@ fn first_revision() -> u64 {
 }
 
 impl QueueItem {
+    pub(crate) fn prune_history(queue: &mut Vec<Self>) {
+        let terminal = |item: &Self| {
+            matches!(
+                item.state.as_str(),
+                "injected" | "promoted" | "cancelled" | "expired"
+            )
+        };
+        let count = queue.iter().filter(|item| terminal(item)).count();
+        let mut excess = count.saturating_sub(MAX_TERMINAL_QUEUE_HISTORY);
+        if excess > 0 {
+            queue.retain(|item| {
+                if excess == 0 || !terminal(item) {
+                    return true;
+                }
+                excess -= 1;
+                false
+            });
+        }
+    }
+
     /// Project one steering-ledger record onto the daemon queue item shape.
     /// Returns `None` for an item the daemon never recorded (known only from
     /// the engine's `user` row), which is model history, not queue state.
@@ -883,6 +905,7 @@ pub(crate) struct RunningFlagGuard {
 pub(crate) struct TurnPublication {
     guard: RunningFlagGuard,
     events: Vec<EngineEvent>,
+    session_usage: ObservedUsageTotals,
     published: oneshot::Sender<()>,
 }
 
@@ -897,6 +920,7 @@ impl RunningFlagGuard {
         sender: &mpsc::Sender<SessionActorCommand>,
         run_id: u64,
         events: Vec<EngineEvent>,
+        session_usage: ObservedUsageTotals,
     ) {
         // Keep the worker alive until the actor takes its slot. Otherwise a
         // new chat could reap the worker and overtake the pending terminal.
@@ -904,6 +928,7 @@ impl RunningFlagGuard {
         let publication = TurnPublication {
             guard: self,
             events,
+            session_usage,
             published,
         };
         if sender
@@ -958,7 +983,7 @@ async fn chat_ack(
 
 /// Inspect only the terminal error of the latest recovered turn. Attempt
 /// errors, transient throttling, and errors in older turns do not pause work.
-fn ended_at_usage_limit(
+pub(crate) fn ended_at_usage_limit(
     events: &[kepik_core::journal::JournalEvent],
     recovery: &kepik_core::RecoverySummary,
 ) -> bool {
@@ -1422,31 +1447,7 @@ impl SessionActor {
     }
 
     fn prune_terminal_history(&mut self) {
-        let terminal_count = self
-            .queue
-            .iter()
-            .filter(|item| {
-                matches!(
-                    item.state.as_str(),
-                    "injected" | "promoted" | "cancelled" | "expired"
-                )
-            })
-            .count();
-        if terminal_count > MAX_TERMINAL_QUEUE_HISTORY {
-            let mut to_remove = terminal_count - MAX_TERMINAL_QUEUE_HISTORY;
-            self.queue.retain(|item| {
-                let is_terminal = matches!(
-                    item.state.as_str(),
-                    "injected" | "promoted" | "cancelled" | "expired"
-                );
-                if is_terminal && to_remove > 0 {
-                    to_remove -= 1;
-                    false
-                } else {
-                    true
-                }
-            });
-        }
+        QueueItem::prune_history(&mut self.queue);
         if self.objective_reconciliations.len() > MAX_OBJECTIVE_RECONCILIATIONS {
             let drop_count = self.objective_reconciliations.len() - MAX_OBJECTIVE_RECONCILIATIONS;
             self.objective_reconciliations.drain(..drop_count);
@@ -1491,6 +1492,7 @@ impl SessionActor {
         if let Some(TurnPublication {
             guard,
             events,
+            session_usage,
             published,
         }) = publication
         {
@@ -1507,6 +1509,7 @@ impl SessionActor {
                     continue;
                 };
                 if frame.event == "turn_end" {
+                    crate::wire::set_session_usage(&mut frame.payload, session_usage);
                     frame.payload["preserved"] = json!(*turn
                         .stop_preserved
                         .lock()
@@ -1639,51 +1642,22 @@ impl SessionActor {
                 "turn already running; queue this text with method \"queue\" to deliver it after the current turn, or interrupt first",
             ));
         }
-        let mut journal = self.daemon.open_client_journal(&self.session_id)?;
-        // Refuse a placeholder before recovery/provider work so every attempt
-        // to use a malformed session gives the actionable model guidance.
-        require_real_model(journal.meta().get("model").and_then(Value::as_str))?;
-        journal.refresh()?;
-        let events = journal.events();
-        let recovery = kepik_core::recover_events(events)?;
-        if journal.turn_is_open() || recovery.requires_operator_review() {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "session requires explicit recovery before a new chat turn",
-            ));
-        }
-        if let Some(expected) = &continuation {
-            if !events
-                .iter()
-                .rev()
-                .find(|r| r.kind() == Some("turn_end"))
-                .is_some_and(|e| {
-                    e.get("turn_id") == Some(&json!(expected))
-                        && matches!(
-                            e.get("reason").and_then(Value::as_str),
-                            Some("interrupted" | "cancelled" | "error" | "budget")
-                        )
-                })
-            {
-                return Err(invalid("Only a stopped turn can be continued."));
-            }
-        }
-        let defer_queue = self.queue.iter().any(|item| item.state == "queued")
-            && ended_at_usage_limit(events, &recovery);
-        drop(journal);
+        let admission = self
+            .daemon
+            .admit_turn(&self.session_id, continuation, None)?;
+        let defer_queue =
+            admission.ended_at_usage_limit && self.queue.iter().any(|item| item.state == "queued");
         let running_guard = RunningFlagGuard::new(self.running.clone());
         let run_id = self.next_run_id;
         self.next_run_id = self.next_run_id.saturating_add(1);
         let (accepted_tx, accepted_rx) = oneshot::channel();
         let task = self.daemon.spawn_turn_task(
-            &self.session_id,
+            admission,
             prompt,
             attachments,
-            continuation,
             running_guard,
             self.command_tx.clone(),
             run_id,
-            None,
             Some(accepted_tx),
         )?;
         self.quota_retry_run = defer_queue.then_some(run_id);
@@ -1691,7 +1665,7 @@ impl SessionActor {
         Ok(accepted_rx)
     }
 
-    fn set_effort(&mut self, effort: String) -> io::Result<Value> {
+    fn set_effort(&mut self, mut effort: String) -> io::Result<Value> {
         if self.running_turn.is_some() && !self.reap_finished_turn() {
             return Err(invalid("Cannot change effort during a turn."));
         }
@@ -1701,25 +1675,33 @@ impl SessionActor {
             return Err(invalid("Finish session recovery before changing effort."));
         }
         let mut meta = journal.meta();
+        // Older clients offer "off" on every connection. On a Chat connection
+        // it sends no field, exactly like "default".
+        if effort == "off"
+            && self.daemon.reasoning_state(&self.session_id, &meta)["configurable"] == true
+        {
+            effort = "default".into();
+        }
         meta.insert("reasoning_effort".into(), json!(effort));
         let state = self.daemon.reasoning_state(&self.session_id, &meta);
         if state["supported"] != true
-            || (!matches!(effort.as_str(), "default" | "off")
-                && !state["levels"]
-                    .as_array()
-                    .is_some_and(|levels| levels.iter().any(|e| e == &effort)))
+            || !state["choices"]
+                .as_array()
+                .is_some_and(|levels| levels.iter().any(|e| e == &effort))
         {
             return Err(invalid(
                 "This effort is not supported by the session model and provider.",
             ));
         }
-        journal.emit("meta", json!({"reasoning_effort":effort}))?;
-        self.daemon.publish_live(WireEvent::live(
-            &self.session_id,
-            self.daemon.next_event_n(&self.session_id),
-            "reasoning",
-            state.clone(),
-        ));
+        let mut update = json!({"reasoning_effort":effort});
+        if let Some(facts) = self.daemon.facts_snapshot(
+            state["provider"].as_str().unwrap_or_default(),
+            state["model"].as_str().unwrap_or_default(),
+        ) {
+            update["model_facts"] = facts;
+        }
+        journal.emit("meta", update)?;
+        self.daemon.publish_model_state(&self.session_id, &meta);
         Ok(state)
     }
 
@@ -1855,7 +1837,13 @@ impl SessionActor {
             return Err(invalid("Finish session recovery before changing model."));
         }
         let mut update = json!({"model":model});
-        if let Some(id) = provider {
+        let facts = self
+            .daemon
+            .facts_snapshot(provider.as_deref().unwrap_or_default(), &model);
+        if facts.is_some() || journal.meta().contains_key("model_facts") {
+            update["model_facts"] = facts.unwrap_or(Value::Null);
+        }
+        if let Some(id) = &provider {
             update["model_switch"] = json!(true);
             update["connection"] = json!((!id.is_empty()).then_some(id));
         }
@@ -1870,14 +1858,21 @@ impl SessionActor {
         }
         let row = journal.emit("meta", update)?;
         let composer = self.daemon.composer_metadata(&model, row.n());
+        let mut event = with_composer(
+            json!({"model": model, "context_boundary_n": row.n().unwrap_or_default()}),
+            composer.as_ref(),
+        );
+        self.daemon
+            .add_model_state(&mut event, &self.session_id, &journal.meta());
+        if let Some(id) = provider {
+            // The empty ID explicitly clears a previous connection on every client.
+            self.daemon.describe_switch(&mut event, &id, &model);
+        }
         self.daemon.publish_live(WireEvent::live(
             &self.session_id,
             self.daemon.next_event_n(&self.session_id),
             "meta",
-            with_composer(
-                json!({"model": model, "context_boundary_n": row.n().unwrap_or_default()}),
-                composer.as_ref(),
-            ),
+            event.clone(),
         ));
         let mut sessions = self
             .daemon
@@ -1887,10 +1882,11 @@ impl SessionActor {
         if let Some(summary) = sessions.get_mut(&self.session_id) {
             summary.model = model.clone();
         }
-        Ok(with_composer(
-            json!({"accepted": true, "session_id": self.session_id, "model": model}),
-            composer.as_ref(),
-        ))
+        drop(sessions);
+        event.as_object_mut().unwrap().remove("context_boundary_n");
+        event["accepted"] = json!(true);
+        event["session_id"] = json!(self.session_id);
+        Ok(event)
     }
 
     /// Settle every recovery fact that exists now. Refuses while a turn runs
@@ -2029,6 +2025,11 @@ impl SessionActor {
                 "action_id": format!("ev:{action_n}"),
                 "settlement_n": emitted.n(),
             }));
+        }
+        // Children that died with the daemon end before their turn does.
+        // Children that a client drives through this daemon are still alive.
+        if self.swarm.active.is_empty() {
+            kepik_core::settle_lost_subagents(&self.daemon.config.kepik_home, &mut journal)?;
         }
         if was_open {
             journal.emit(
@@ -2317,14 +2318,31 @@ impl SessionActor {
             // used once". Reusing the ID with DIFFERENT text must never be
             // acknowledged while the new text is discarded: that loses a
             // request the caller believes was accepted.
-            if accepted_text != text {
+            // The journal holds the redacted form of both.
+            if accepted_text != redact_text_full(&text) {
                 return Err(invalid(
                     "cqid already accepted with different text; submit the new text without that cqid, or edit the queued item explicitly",
                 ));
             }
-            if accepted_attachments != attachments.as_slice() {
+            if !accepted_attachments.iter().eq(attachments
+                .iter()
+                .map(redact_value)
+                .collect::<Vec<_>>()
+                .iter())
+            {
                 return Err(invalid("cqid already accepted with different attachments"));
             }
+            // A copy that never ran must not read as a success.
+            let delivery = rows
+                .iter()
+                .rev()
+                .find(|row| {
+                    row.kind().is_some_and(|kind| kind.starts_with("queue_"))
+                        && row.get("qid").and_then(Value::as_str) == Some(qid)
+                })
+                .and_then(|row| row.get("state")?.as_str())
+                .filter(|state| matches!(*state, "expired" | "cancelled"))
+                .unwrap_or("duplicate");
             let existing_reconciliation = self
                 .objective_reconciliations
                 .iter()
@@ -2337,7 +2355,7 @@ impl SessionActor {
                 "qid": qid,
                 "cqid": cqid,
                 "queue": self.queue,
-                "delivery": "duplicate",
+                "delivery": delivery,
                 "turn_running": !self.reap_finished_turn(),
                 "active_objective": self.active_objective(),
                 "objective_reconciliation": existing_reconciliation,
@@ -2700,17 +2718,22 @@ impl SessionActor {
         let running_guard = RunningFlagGuard::new(self.running.clone());
         let run_id = self.next_run_id;
         self.next_run_id = self.next_run_id.saturating_add(1);
-        let turn = self.daemon.spawn_turn_task(
-            &self.session_id,
-            prompt,
-            attachments,
-            None,
-            running_guard,
-            self.command_tx.clone(),
-            run_id,
-            Some(&promoting_qid),
-            None,
-        );
+        // The claim above changed the journal. Admit against the new rows,
+        // and handle admission errors exactly like other promotion failures.
+        let turn = self
+            .daemon
+            .admit_turn(&self.session_id, None, Some(&promoting_qid))
+            .and_then(|admission| {
+                self.daemon.spawn_turn_task(
+                    admission,
+                    prompt,
+                    attachments,
+                    running_guard,
+                    self.command_tx.clone(),
+                    run_id,
+                    None,
+                )
+            });
         let turn = match turn {
             Ok(turn) => turn,
             Err(error) => {
@@ -3688,6 +3711,56 @@ mod tests {
         actor.queue(Some("Next".into()), None, None).unwrap();
         assert!(claim_for(&mut actor, "A").unwrap().is_none());
         assert_eq!(actor.queue[0].attachments, vec![file]);
+    }
+
+    #[tokio::test]
+    async fn a_repeated_submission_reports_what_happened_to_its_first_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let mut actor = seam_actor(&root, "repeat");
+        let send = |actor: &mut SessionActor, text: &str, id: &str| {
+            actor.queue_with_reconciliation_and_attachments(
+                Some(text.into()),
+                None,
+                Some(id.into()),
+                None,
+                vec![json!({"name":"password=abcdefghijklmnop1234"})],
+            )
+        };
+        // The journal redacts this text, and the same message must still match.
+        let secret = "Use password=abcdefghijklmnop1234";
+        let first = send(&mut actor, secret, "one").unwrap();
+        assert!(rows(&actor)
+            .iter()
+            .filter(|row| row.kind() == Some("queue_added"))
+            .all(|row| ["text", "attachments"]
+                .iter()
+                .all(|field| !json!(row.get(field))
+                    .to_string()
+                    .contains("abcdefghijklmnop1234"))));
+        let again = send(&mut actor, secret, "one").unwrap();
+        assert_eq!(
+            (&again["qid"], &again["delivery"]),
+            (&first["qid"], &json!("duplicate"))
+        );
+        assert!(send(&mut actor, "Another message", "one").is_err());
+        let qid = first["qid"].as_str().unwrap().to_owned();
+        actor.queue_cancel(qid).unwrap();
+        let cancelled = send(&mut actor, secret, "one").unwrap();
+        assert_eq!(
+            (&cancelled["idempotent"], &cancelled["delivery"]),
+            (&json!(true), &json!("cancelled"))
+        );
+
+        send(&mut actor, "Start", "two").unwrap();
+        let mut expired = actor.queue.last().unwrap().clone();
+        expired.state = "expired".into();
+        actor
+            .persist_queue_event("queue_updated", &expired)
+            .unwrap();
+        assert_eq!(
+            send(&mut actor, "Start", "two").unwrap()["delivery"],
+            "expired"
+        );
     }
 
     #[tokio::test]

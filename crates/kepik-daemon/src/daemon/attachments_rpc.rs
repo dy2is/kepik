@@ -6,10 +6,11 @@ use super::{create_private_dir, create_private_dir_all, Daemon};
 use crate::wire::{invalid, session_id_from};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
-use kepik_core::provider::MediaPart;
+use kepik_core::provider::{MediaKind, MediaPart};
 use kepik_core::Journal;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -19,6 +20,8 @@ const MAX_ATTACHMENT_BASE64_CHARS: usize = 17 * 1024 * 1024;
 const MAX_IMAGE_MEDIA_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PREVIEW_IMAGE_BYTES: u64 = MAX_IMAGE_MEDIA_BYTES as u64;
 const MAX_IMAGES_PER_TURN: usize = 6;
+// Preserve the old maximum payload of six full-size images for mixed turns.
+const MAX_TURN_MEDIA_BYTES: usize = MAX_IMAGES_PER_TURN * MAX_IMAGE_MEDIA_BYTES;
 const MAX_ATTACHMENTS_PER_TURN: usize = 16;
 const MAX_UPLOAD_TEXT_PREVIEW_CHARS: usize = 400;
 const MAX_PREVIEW_TEXT_BYTES: usize = 32 * 1024;
@@ -26,6 +29,7 @@ const MAX_PROMPT_EXCERPT_CHARS: usize = 4000;
 const MAX_OUTSIDE_CWD_PROMPT_EXCERPT_CHARS: usize = 16_000;
 const MAX_DIR_SIZE_WALK_ENTRIES: usize = 512;
 const MAX_FILENAME_CHARS: usize = 120;
+const DIRECTORY_MIME: &str = "inode/directory";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub(crate) struct AttachmentInput {
@@ -44,6 +48,31 @@ pub(crate) struct ResolvedTurnAttachments {
     pub effective_prompt: String,
     pub media_parts: Vec<MediaPart>,
     pub attachment_metas: Vec<Value>,
+}
+
+#[derive(Default)]
+struct MediaBudget {
+    images: usize,
+    bytes: usize,
+}
+
+impl MediaBudget {
+    fn reserve(&mut self, image: bool, bytes: usize) -> io::Result<()> {
+        if bytes == 0 {
+            return Err(invalid(
+                "Cannot send empty media. Remove the empty attachment.",
+            ));
+        }
+        if image && (self.images >= MAX_IMAGES_PER_TURN || bytes > MAX_IMAGE_MEDIA_BYTES) {
+            return Err(invalid("A turn allows up to six images of 8 MiB each."));
+        }
+        if bytes > MAX_TURN_MEDIA_BYTES - self.bytes {
+            return Err(invalid("Combined media exceeds 48 MiB for one turn."));
+        }
+        self.images += usize::from(image);
+        self.bytes += bytes;
+        Ok(())
+    }
 }
 
 pub(crate) fn parse_attachments_param(params: &Value) -> io::Result<Vec<Value>> {
@@ -91,7 +120,11 @@ pub(crate) fn parse_attachments_param(params: &Value) -> io::Result<Vec<Value>> 
         {
             return Err(invalid("Invalid attachment media type."));
         }
-        let mime = infer_mime_type(&parsed.name, parsed.media_type.as_deref());
+        let mime = attachment_mime(
+            &parsed.name,
+            parsed.media_type.as_deref(),
+            parsed.relative_path.as_deref(),
+        );
         if is_image_mime(&mime) {
             images += 1;
             if images > MAX_IMAGES_PER_TURN {
@@ -110,10 +143,17 @@ pub(crate) fn parse_attachments_param(params: &Value) -> io::Result<Vec<Value>> 
 
 pub(crate) fn sanitize_attachment_filename(raw: &str) -> io::Result<String> {
     let trimmed = raw.trim();
+    let reserved = |c: char| {
+        c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+    };
+    // Desktop preserves the selected leaf. Internal dots in a plain name
+    // (draft..old.txt) are data, never a parent segment in a supplied path.
+    let internal_dots =
+        !trimmed.starts_with("..") && !trimmed.ends_with('.') && !raw.chars().any(reserved);
     if trimmed.is_empty()
         || trimmed.chars().any(char::is_control)
         || trimmed.ends_with(['/', '\\'])
-        || trimmed.contains("..")
+        || (trimmed.contains("..") && !internal_dots)
     {
         return Err(invalid("Invalid attachment filename."));
     }
@@ -123,13 +163,7 @@ pub(crate) fn sanitize_attachment_filename(raw: &str) -> io::Result<String> {
     }
     let mut sanitized: String = leaf
         .chars()
-        .map(|c| {
-            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
-                '_'
-            } else {
-                c
-            }
-        })
+        .map(|c| if reserved(c) { '_' } else { c })
         .collect();
     sanitized = sanitized.trim_end_matches(['.', ' ']).to_owned();
     if sanitized.is_empty()
@@ -339,33 +373,70 @@ fn base_mime(mime: &str) -> &str {
     mime.split(';').next().unwrap_or(mime).trim()
 }
 
+pub(super) fn images_disabled() -> io::Error {
+    invalid("Images are disabled for this model. Change the model settings or remove the image.")
+}
+
 fn is_image_mime(mime: &str) -> bool {
-    matches!(
-        base_mime(mime).to_ascii_lowercase().as_str(),
-        "image/png" | "image/jpeg" | "image/webp" | "image/gif"
-    )
+    MediaKind::of(mime) == Some(MediaKind::Image)
+}
+
+pub(super) fn contains_image(attachments: &[Value]) -> bool {
+    attachments.iter().any(|entry| {
+        let mime = attachment_mime(
+            entry["name"].as_str().unwrap_or_default(),
+            entry["media_type"].as_str(),
+            entry["relative_path"].as_str(),
+        );
+        is_image_mime(&mime)
+    })
+}
+
+// A display name or generic label must not turn a known media file into a
+// prompt excerpt. Staged entries have no relative path after parsing.
+fn attachment_mime(name: &str, supplied: Option<&str>, relative_path: Option<&str>) -> String {
+    let mime = infer_mime_type(name, supplied);
+    if let Some(path) =
+        relative_path.filter(|_| mime != DIRECTORY_MIME && MediaKind::of(&mime).is_none())
+    {
+        let imported = infer_mime_type(path, None);
+        if MediaKind::of(&imported).is_some() {
+            return imported;
+        }
+    }
+    mime
 }
 
 fn infer_mime_type(name: &str, supplied: Option<&str>) -> String {
-    if let Some(raw) = supplied.map(str::trim).filter(|s| !s.is_empty()) {
-        let lower = base_mime(raw).to_ascii_lowercase();
-        if lower != "application/octet-stream" {
-            return lower;
-        }
-    }
     let ext = Path::new(name)
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase())
         .unwrap_or_default();
-    match ext.as_str() {
+    let inferred = match ext.as_str() {
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "webp" => "image/webp",
         "gif" => "image/gif",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "flac" => "audio/flac",
+        "ogg" | "oga" | "opus" => "audio/ogg",
+        "weba" => "audio/webm",
+        "aif" | "aiff" => "audio/aiff",
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
+        "avi" => "video/x-msvideo",
+        "mpg" | "mpeg" => "video/mpeg",
+        "ogv" => "video/ogg",
+        "3gp" => "video/3gpp",
         "md" | "markdown" => "text/markdown",
         "txt" | "log" | "env" | "gitignore" => "text/plain",
-        "json" => "application/json",
+        "json" | "jsonl" => "application/json",
         "xml" => "application/xml",
         "yaml" | "yml" => "application/yaml",
         "csv" => "text/csv",
@@ -376,22 +447,98 @@ fn infer_mime_type(name: &str, supplied: Option<&str>) -> String {
         "rs" | "py" | "js" | "ts" | "tsx" | "jsx" | "kt" | "kts" | "java" | "c" | "cpp" | "cc"
         | "h" | "hpp" | "go" | "sh" | "sql" | "gradle" => "text/plain",
         _ => "application/octet-stream",
+    };
+    if let Some(raw) = supplied.map(base_mime).filter(|s| !s.is_empty()) {
+        let lower = raw.to_ascii_lowercase();
+        // A known extension decides between media and text: `main.ts` is often
+        // declared as video, and a picture as a generic type.
+        let contradicted = match MediaKind::of(&lower) {
+            Some(_) => text_mime(inferred),
+            None => lower != DIRECTORY_MIME && MediaKind::of(inferred).is_some(),
+        };
+        if lower != "application/octet-stream" && !contradicted {
+            return lower;
+        }
     }
-    .to_owned()
+    inferred.to_owned()
 }
 
-fn extract_utf8_preview(bytes: &[u8], max_chars: usize) -> Option<String> {
-    let text = match std::str::from_utf8(bytes) {
-        Ok(s) => s,
-        Err(err) if err.error_len().is_none() => {
-            std::str::from_utf8(&bytes[..err.valid_up_to()]).ok()?
-        }
-        Err(_) => return None,
-    };
-    if text.contains('\0') {
+/// A media type that only the client declared does not hide a readable file.
+fn content_mime(mime: String, name: &str, path: &str, bytes: &[u8]) -> String {
+    let named = |name| MediaKind::of(&infer_mime_type(name, None)).is_some();
+    if MediaKind::of(&mime).is_some()
+        && !named(name)
+        && !named(path)
+        && decode_text(bytes).is_some()
+    {
+        return "text/plain".into();
+    }
+    mime
+}
+
+fn text_mime(mime: &str) -> bool {
+    mime.starts_with("text/")
+        || matches!(
+            mime,
+            "application/json"
+                | "application/toml"
+                | "application/yaml"
+                | "application/xml"
+                | "application/sql"
+        )
+}
+
+/// The type never hides a readable file: only its bytes, or a known media
+/// type, keep it out of the prompt.
+fn extract_text_preview(mime: &str, bytes: &[u8], max_chars: usize) -> Option<String> {
+    // Audio, video and PDF can contain valid UTF-8. Never excerpt their bytes.
+    if MediaKind::of(mime).is_some() {
         return None;
     }
-    Some(text.chars().take(max_chars).collect())
+    let text = decode_text(bytes)?;
+    // Colour codes and page breaks are common in logs. They mean nothing here.
+    Some(
+        text.chars()
+            .filter(|c| !matches!(c, '\u{1b}' | '\u{c}'))
+            .take(max_chars)
+            .collect(),
+    )
+}
+
+/// UTF-8, or UTF-16 with its byte order mark (common on Windows). A buffer cut
+/// inside its last character is still text.
+fn decode_text(bytes: &[u8]) -> Option<Cow<'_, str>> {
+    let utf16 = |unit: fn([u8; 2]) -> u16| {
+        let mut units: Vec<u16> = bytes[2..]
+            .as_chunks()
+            .0
+            .iter()
+            .map(|pair| unit(*pair))
+            .collect();
+        units.pop_if(|last| (0xd800..0xdc00).contains(last));
+        String::from_utf16(&units).ok().map(Cow::Owned)
+    };
+    let text = if bytes.starts_with(&[0xff, 0xfe]) {
+        utf16(u16::from_le_bytes)?
+    } else if bytes.starts_with(&[0xfe, 0xff]) {
+        utf16(u16::from_be_bytes)?
+    } else {
+        match std::str::from_utf8(bytes) {
+            Ok(text) => Cow::Borrowed(text),
+            Err(err) if err.error_len().is_none() => {
+                Cow::Borrowed(std::str::from_utf8(&bytes[..err.valid_up_to()]).ok()?)
+            }
+            Err(_) => return None,
+        }
+    };
+    let pdf = text
+        .trim_start_matches('\u{feff}')
+        .trim_start()
+        .starts_with("%PDF-");
+    let binary = text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n' | '\u{1b}' | '\u{c}'));
+    (!pdf && !binary).then_some(text)
 }
 
 fn format_byte_size(bytes: u64) -> String {
@@ -491,14 +638,14 @@ impl Daemon {
             .and_then(Value::as_str)
             .ok_or_else(|| invalid("upload_attachment requires data_base64"))?;
         let bytes = decode_attachment_base64(data_b64)?;
-        let media_type =
-            infer_mime_type(&safe_name, params.get("media_type").and_then(Value::as_str));
+        let media_type = content_mime(
+            infer_mime_type(&safe_name, params.get("media_type").and_then(Value::as_str)),
+            &safe_name,
+            "",
+            &bytes,
+        );
         let is_image = is_image_mime(&media_type);
-        let text_preview = if is_image {
-            None
-        } else {
-            extract_utf8_preview(&bytes, MAX_UPLOAD_TEXT_PREVIEW_CHARS)
-        };
+        let text_preview = extract_text_preview(&media_type, &bytes, MAX_UPLOAD_TEXT_PREVIEW_CHARS);
 
         if is_image && bytes.len() > MAX_IMAGE_MEDIA_BYTES {
             return Err(invalid("Image exceeds 8 MiB per-image limit."));
@@ -569,7 +716,7 @@ impl Daemon {
             (&mut file)
                 .take(MAX_PREVIEW_TEXT_BYTES as u64)
                 .read_to_end(&mut buf)?;
-            let preview = extract_utf8_preview(&buf, MAX_PREVIEW_TEXT_BYTES);
+            let preview = extract_text_preview(&media_type, &buf, MAX_PREVIEW_TEXT_BYTES);
             (None, preview)
         };
 
@@ -584,15 +731,37 @@ impl Daemon {
         }))
     }
 
+    #[cfg(test)]
     pub(crate) fn resolve_turn_attachments(
         &self,
         journal: &Journal,
         raw_prompt: &str,
         attachments: &[Value],
     ) -> io::Result<ResolvedTurnAttachments> {
+        self.resolve_turn_attachments_with_inputs(
+            journal,
+            raw_prompt,
+            attachments,
+            Default::default(),
+        )
+    }
+
+    pub(super) fn resolve_turn_attachments_with_inputs(
+        &self,
+        journal: &Journal,
+        raw_prompt: &str,
+        attachments: &[Value],
+        inputs: super::settings::ModelInputs,
+    ) -> io::Result<ResolvedTurnAttachments> {
+        if attachments.len() > MAX_ATTACHMENTS_PER_TURN {
+            return Err(invalid(format!(
+                "Too many attachments (maximum {MAX_ATTACHMENTS_PER_TURN})."
+            )));
+        }
         let (write_root, write_in_cwd) = self.attachment_storage_root(journal)?;
         let mut effective_prompt = raw_prompt.to_owned();
         let mut media_parts = Vec::new();
+        let mut budget = MediaBudget::default();
         let mut attachment_metas = Vec::with_capacity(attachments.len());
         let mut pending = Vec::new();
         let mut seen_staged = BTreeSet::new();
@@ -600,8 +769,14 @@ impl Daemon {
             let parsed: AttachmentInput = serde_json::from_value(raw.clone())
                 .map_err(|_| invalid("Invalid attachment metadata."))?;
             let name = sanitize_attachment_filename(&parsed.name)?;
-            let media_type = infer_mime_type(&name, parsed.media_type.as_deref());
-            let is_image = is_image_mime(&media_type);
+            let mut media_type = attachment_mime(
+                &name,
+                parsed.media_type.as_deref(),
+                parsed.relative_path.as_deref(),
+            );
+            if is_image_mime(&media_type) && inputs.images_refused {
+                return Err(images_disabled());
+            }
             let (path, rel, stored_inside_cwd) = if let Some(id) = &parsed.staged_id {
                 validate_upload_id(id)?;
                 if !seen_staged.insert(id.to_ascii_lowercase()) {
@@ -623,7 +798,7 @@ impl Daemon {
                 let (path, stored_inside_cwd) = self.resolve_existing_attachment(
                     journal,
                     &rel_path,
-                    media_type == "inode/directory",
+                    media_type == DIRECTORY_MIME,
                 )?;
                 (path, rel, stored_inside_cwd)
             };
@@ -640,38 +815,51 @@ impl Daemon {
             } else {
                 let bytes = read_attachment(&path)?;
                 let len = bytes.len() as u64;
-                if is_image {
-                    if media_parts.len() >= MAX_IMAGES_PER_TURN
-                        || bytes.len() > MAX_IMAGE_MEDIA_BYTES
-                    {
-                        return Err(invalid("A turn allows up to six images of 8 MiB each."));
-                    }
+                media_type = content_mime(media_type, &name, &rel, &bytes);
+                let send = match MediaKind::of(&media_type) {
+                    Some(MediaKind::Image) => inputs.send.vision,
+                    Some(MediaKind::Audio) => inputs.send.audio,
+                    Some(MediaKind::Video) => inputs.send.video,
+                    Some(MediaKind::File) => inputs.send.file,
+                    None => false,
+                };
+                if send {
+                    budget.reserve(is_image_mime(&media_type), bytes.len())?;
                     media_parts.push(MediaPart {
                         media_type: media_type.clone(),
                         data: BASE64_STANDARD.encode(&bytes),
                     });
-                } else {
-                    let size = format_byte_size(len);
-                    let excerpt_limit = if stored_inside_cwd {
-                        effective_prompt.push_str(&format!("\n\n[Attached file: {rel} ({size})]"));
+                } else if let Some(excerpt) = extract_text_preview(
+                    &media_type,
+                    &bytes,
+                    if stored_inside_cwd {
                         MAX_PROMPT_EXCERPT_CHARS
+                    } else {
+                        MAX_OUTSIDE_CWD_PROMPT_EXCERPT_CHARS
+                    },
+                ) {
+                    let size = format_byte_size(len);
+                    if stored_inside_cwd {
+                        effective_prompt.push_str(&format!("\n\n[Attached file: {rel} ({size})]"));
                     } else {
                         effective_prompt.push_str(&format!(
                             "\n\n[Attached file: {name} ({size}), stored in session uploads outside project workspace]"
                         ));
-                        MAX_OUTSIDE_CWD_PROMPT_EXCERPT_CHARS
-                    };
-                    if let Some(excerpt) = extract_utf8_preview(&bytes, excerpt_limit) {
-                        text_preview = Some(
-                            excerpt
-                                .chars()
-                                .take(MAX_UPLOAD_TEXT_PREVIEW_CHARS)
-                                .collect::<String>(),
-                        );
-                        effective_prompt.push_str("\n[File excerpt]\n");
-                        effective_prompt.push_str(&excerpt);
-                        effective_prompt.push_str("\n[/File excerpt]");
                     }
+                    text_preview = Some(
+                        excerpt
+                            .chars()
+                            .take(MAX_UPLOAD_TEXT_PREVIEW_CHARS)
+                            .collect::<String>(),
+                    );
+                    effective_prompt.push_str("\n[File excerpt]\n");
+                    effective_prompt.push_str(&excerpt);
+                    effective_prompt.push_str("\n[/File excerpt]");
+                } else {
+                    // Project tools can open the file, so say where it is.
+                    let shown = if stored_inside_cwd { &rel } else { &name };
+                    let size = format_byte_size(len);
+                    effective_prompt.push_str(&format!("\n\n[Attached file: {shown} ({size})]"));
                 }
                 if let Some(id) = parsed.staged_id {
                     pending.push((id, path, name.clone(), bytes));
@@ -683,7 +871,7 @@ impl Daemon {
                 "relative_path": rel,
                 "media_type": media_type,
                 "size_bytes": size_bytes,
-                "is_image": is_image,
+                "is_image": is_image_mime(&media_type),
                 "text_preview": text_preview,
             }));
         }
@@ -720,6 +908,9 @@ impl Daemon {
 }
 
 #[cfg(test)]
+mod inputs_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::DaemonConfig;
@@ -727,6 +918,49 @@ mod tests {
 
     const ONE_BY_ONE_PNG_B64: &str =
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+
+    #[tokio::test]
+    async fn internal_dots_survive_desktop_import_without_allowing_parent_paths() {
+        let home = tempfile::tempdir().unwrap();
+        let d = Daemon::new(DaemonConfig::loopback(home.path())).unwrap();
+        let session = d.new_session(&json!({"model":"fixture"})).unwrap();
+        let journal = d.open_client_journal(&session.session_id).unwrap();
+        let root = Path::new(&session.cwd);
+        let file = "attachments-abcdef1234/1/draft..old.txt";
+        let folder = "attachments-abcdef1234/2/notes..old";
+        std::fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+        std::fs::write(root.join(file), "old draft").unwrap();
+        std::fs::create_dir_all(root.join(folder)).unwrap();
+        let entries = parse_attachments_param(&json!({"attachments":[
+            {"name":"draft..old.txt","relative_path":file,"media_type":"text/plain"},
+            {"name":"notes..old","relative_path":folder,"media_type":"inode/directory"}
+        ]}))
+        .unwrap();
+        let result = d.resolve_turn_attachments(&journal, "", &entries).unwrap();
+        assert_eq!(result.attachment_metas[0]["name"], "draft..old.txt");
+        assert_eq!(result.attachment_metas[1]["relative_path"], folder);
+        assert!(result.effective_prompt.contains("old draft"));
+        assert!(result.effective_prompt.contains(folder));
+
+        for name in [
+            "..",
+            "../escape.txt",
+            r"hidden\..\escape.txt",
+            "folder/.. /escape.txt",
+            "drive:..file",
+            "bad..name?",
+            "bad..\nname",
+            "bad..",
+            ".kepik",
+            ".kern",
+        ] {
+            assert!(sanitize_attachment_filename(name).is_err(), "{name:?}");
+        }
+        assert!(parse_attachments_param(&json!({"attachments":[{
+            "name":"draft..old.txt","relative_path":"attachments-abcdef1234/../draft..old.txt"
+        }]}))
+        .is_err());
+    }
 
     #[tokio::test]
     async fn upload_and_preview_attachment_work_and_reject_traversal() {

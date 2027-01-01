@@ -13,11 +13,12 @@
 
 use crate::config::DaemonConfig;
 use kepik_core::provider::{
-    is_valid_catalog_model_id, validate_endpoint, ModelEntry, ProviderClient, ProviderError,
-    MODEL_CATALOG_TIMEOUT,
+    is_valid_catalog_model_id, validate_endpoint, ModelEntry, ModelLimits, ProviderClient,
+    ProviderError, MODEL_CATALOG_TIMEOUT,
 };
 use kepik_core::storage::redaction::redact_text_full;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -139,6 +140,16 @@ fn read_settings(kepik_home: &Path) -> Option<Value> {
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
 }
 
+/// Older pickers read only context_length. Keep that display fallback out
+/// of the cache: a limit on input alone does not include generated tokens.
+fn picker_model(entry: &ModelEntry) -> Value {
+    let mut model = serde_json::to_value(entry).unwrap_or_else(|_| json!({"id": entry.id}));
+    if let (None, Some(input)) = (entry.context_length, entry.max_input_tokens) {
+        model["context_length"] = json!(input);
+    }
+    model
+}
+
 /// Provider entries first (provider order), then known session/default
 /// models the provider did not list. Deduplicated by id and bounded.
 ///
@@ -159,7 +170,7 @@ pub(crate) fn merge_model_results(provider: &[ModelEntry], known: &[String]) -> 
             continue;
         }
         if seen.insert(entry.id.clone()) {
-            models.push(serde_json::to_value(entry).unwrap_or_else(|_| json!({"id": entry.id})));
+            models.push(picker_model(entry));
         }
     }
     for id in known {
@@ -234,7 +245,12 @@ fn safe_configuration_detail(reason: &str) -> String {
 struct CachedCatalog {
     endpoint: ProviderEndpoint,
     fetched_at: Instant,
+    // Keep prior limit facts, but never serve a rejected login as fresh.
+    access_denied: bool,
     entries: Vec<ModelEntry>,
+    // Native labels belong to the exact catalog that supplied the limits.
+    native_labels: Vec<Option<String>>,
+    facts: BTreeMap<String, Value>,
 }
 
 /// What a cold miss learned from the in-flight probe registry.
@@ -264,6 +280,8 @@ enum ProbeStart {
     /// probe on its own: the total wait stays inside one catalog deadline
     /// instead of stacking a long wait plus a full retry.
     Exhausted,
+    /// Settings changed while this call was waiting for another probe.
+    EndpointChanged,
 }
 
 /// Per-daemon catalog state: endpoint-resolution policy, a single-entry
@@ -351,7 +369,16 @@ impl ModelCatalog {
         )
     }
 
+    #[cfg(test)]
     fn cached(&self, endpoint: &ProviderEndpoint) -> Option<Vec<ModelEntry>> {
+        self.cached_since(endpoint, None)
+    }
+
+    fn cached_since(
+        &self,
+        endpoint: &ProviderEndpoint,
+        since: Option<Instant>,
+    ) -> Option<Vec<ModelEntry>> {
         let cache = self
             .cache
             .lock()
@@ -360,20 +387,66 @@ impl ModelCatalog {
             .as_ref()
             .filter(|cached| {
                 cached.endpoint == *endpoint
+                    && !cached.access_denied
+                    && since.is_none_or(|start| cached.fetched_at >= start)
                     && cached.fetched_at.elapsed() < MODEL_CATALOG_CACHE_TTL
             })
             .map(|cached| cached.entries.clone())
     }
 
-    fn store(&self, endpoint: ProviderEndpoint, entries: Vec<ModelEntry>) {
-        *self
+    pub(crate) fn reported_facts(&self, endpoint: &ProviderEndpoint, model: &str) -> Option<Value> {
+        let catalog = self
             .cache
             .lock()
-            .expect("model catalog cache lock poisoned") = Some(CachedCatalog {
+            .expect("model catalog cache lock poisoned");
+        let row = catalog
+            .as_ref()
+            .filter(|cache| cache.endpoint == *endpoint && !cache.access_denied)?
+            .facts
+            .get(model)?;
+        Some(row.clone())
+    }
+
+    fn publish(
+        &self,
+        endpoint: ProviderEndpoint,
+        entries: Vec<ModelEntry>,
+        native_labels: Vec<Option<String>>,
+        facts: BTreeMap<String, Value>,
+        checked_at: Instant,
+    ) -> bool {
+        let mut cache = self
+            .cache
+            .lock()
+            .expect("model catalog cache lock poisoned");
+        // Settings I/O stays outside the lock. A different endpoint may
+        // already have published while we were checking those settings.
+        if cache
+            .as_ref()
+            .is_some_and(|c| c.endpoint != endpoint && c.fetched_at >= checked_at)
+        {
+            return false;
+        }
+        *cache = Some(CachedCatalog {
             endpoint,
             fetched_at: Instant::now(),
+            access_denied: false,
             entries,
+            native_labels,
+            facts,
         });
+        true
+    }
+
+    #[cfg(test)]
+    fn store(&self, endpoint: ProviderEndpoint, entries: Vec<ModelEntry>) {
+        assert!(self.publish(
+            endpoint,
+            entries,
+            Vec::new(),
+            BTreeMap::new(),
+            Instant::now()
+        ));
     }
 
     /// Serve a cold miss from the exact-endpoint cache, or decide who probes.
@@ -382,10 +455,22 @@ impl ModelCatalog {
     /// its guard. Failures are never shared. The whole operation is bounded by
     /// the provider's one catalog deadline; a waiter does not start a second
     /// full probe after consuming that budget.
+    #[cfg(test)]
     async fn start_probe(
         &self,
         endpoint: &ProviderEndpoint,
         deadline: tokio::time::Instant,
+    ) -> ProbeStart {
+        self.start_probe_since(endpoint, deadline, None, || true)
+            .await
+    }
+
+    async fn start_probe_since(
+        &self,
+        endpoint: &ProviderEndpoint,
+        deadline: tokio::time::Instant,
+        since: Option<Instant>,
+        still_current: impl Fn() -> bool,
     ) -> ProbeStart {
         loop {
             // A wake and the deadline can become ready together. Recheck
@@ -393,7 +478,7 @@ impl ModelCatalog {
             if tokio::time::Instant::now() >= deadline {
                 return ProbeStart::Exhausted;
             }
-            match self.claim_probe(endpoint) {
+            match self.claim_probe(endpoint, since) {
                 Claimed::Cached(entries) => return ProbeStart::Cached(entries),
                 Claimed::Probe { lease } => {
                     return if tokio::time::Instant::now() >= deadline {
@@ -409,6 +494,11 @@ impl ModelCatalog {
                     {
                         return ProbeStart::Exhausted;
                     }
+                    // A discarded owner response must not make a waiter
+                    // retry the previous account's URL or key.
+                    if !still_current() {
+                        return ProbeStart::EndpointChanged;
+                    }
                 }
             }
         }
@@ -420,8 +510,8 @@ impl ModelCatalog {
     /// The registry lock and the cache lock are never held together. A
     /// successful owner stores the catalog and then drops its guard; a waiter
     /// that nested those locks in the opposite order would deadlock that drop.
-    fn claim_probe(&self, endpoint: &ProviderEndpoint) -> Claimed {
-        if let Some(entries) = self.cached(endpoint) {
+    fn claim_probe(&self, endpoint: &ProviderEndpoint, since: Option<Instant>) -> Claimed {
+        if let Some(entries) = self.cached_since(endpoint, since) {
             return Claimed::Cached(entries);
         }
         let lease = match self.in_flight.claim(endpoint) {
@@ -434,23 +524,20 @@ impl ModelCatalog {
         // registration. Recheck after releasing the registry so the two locks
         // never nest; if the catalog is there, drop the unused registration
         // and serve it.
-        if let Some(entries) = self.cached(endpoint) {
+        if let Some(entries) = self.cached_since(endpoint, since) {
             return Claimed::Cached(entries);
         }
         Claimed::Probe { lease: Some(lease) }
     }
 
-    /// Look up a cached `context_length` for `model_id` on this exact endpoint
-    /// without issuing any network call.
-    ///
-    /// Once a successful `/v1/models` response has been cached for `endpoint`,
-    /// the model's reported context window remains reusable for subsequent turns
-    /// on that same endpoint even after the 30s picker refresh TTL elapses.
-    pub(crate) fn cached_context_window(
+    /// Reuse only the limits reported for this endpoint, credential and model.
+    /// Turn preparation never probes the network. The picker TTL governs
+    /// listing freshness, not the lifetime of the last successful limits.
+    pub(crate) fn cached_model_limits(
         &self,
         endpoint: &ProviderEndpoint,
         model_id: &str,
-    ) -> Option<u64> {
+    ) -> Option<ModelLimits> {
         let cache = self
             .cache
             .lock()
@@ -459,28 +546,100 @@ impl ModelCatalog {
             .as_ref()
             .filter(|cached| cached.endpoint == *endpoint)
             .and_then(|cached| cached.entries.iter().find(|entry| entry.id == model_id))
-            .and_then(|entry| entry.context_length)
-            .filter(|window| *window > 0)
+            .map(ModelEntry::limits)
+            .filter(|limits| *limits != ModelLimits::default())
     }
 
     /// Build the `models` RPC result. `known` is the session/default
     /// fallback list.
     pub(crate) async fn models_result(&self, config: &DaemonConfig, known: Vec<String>) -> Value {
+        self.resolve_models(config, &known, false, || merge_model_results(&[], &known))
+            .await
+    }
+
+    /// A successful default picker lists only advertised models and the
+    /// explicitly configured choice. Consult cross-provider session history
+    /// only when no catalog is available.
+    pub(crate) async fn picker_models(
+        &self,
+        config: &DaemonConfig,
+        configured: Option<String>,
+        manual_reload: bool,
+        history: impl FnOnce() -> Vec<String>,
+    ) -> Value {
+        self.resolve_models(config, configured.as_slice(), manual_reload, || {
+            if manual_reload {
+                Vec::new()
+            } else {
+                merge_model_results(&[], &history())
+            }
+        })
+        .await
+    }
+
+    async fn resolve_models(
+        &self,
+        config: &DaemonConfig,
+        extras: &[String],
+        manual_reload: bool,
+        fallback: impl FnOnce() -> Vec<Value>,
+    ) -> Value {
         if let Some(route) = config.first_party_route() {
             if let Some(id) = route.model() {
                 return json!({"models":[{"id":id}],"source":"session_metadata","network_probed":false});
             }
-            if let Ok(client) = route.build_client() {
-                if let Ok(rows) = client.list_native_models().await {
-                    return json!({"models":rows.into_iter().map(|m|json!({"id":m.id,"label":m.label})).collect::<Vec<_>>(),"source":"provider","network_probed":true});
+            let endpoint = self.resolve_endpoint(config);
+            let response = match route.build_client() {
+                Ok(client) => client.list_native_models().await,
+                Err(error) => Err(error),
+            };
+            let denied = response
+                .as_ref()
+                .is_err_and(|e| matches!(e.http_status(), Some(401 | 403)));
+            let (probed, detail) = match response {
+                Ok(rows) if !rows.is_empty() => {
+                    let mut entries = Vec::with_capacity(rows.len());
+                    let mut labels = Vec::with_capacity(rows.len());
+                    let mut models = Vec::with_capacity(rows.len());
+                    let mut facts = BTreeMap::new();
+                    for row in rows {
+                        if let Some(thinking) = row.capabilities.get("thinking") {
+                            facts.insert(row.id.clone(), json!({"reasoning":thinking}));
+                        }
+                        let entry = ModelEntry {
+                            id: row.id,
+                            context_length: None,
+                            max_input_tokens: row.max_input_tokens.filter(|n| *n > 0),
+                            max_output_tokens: row.max_output_tokens.filter(|n| *n > 0),
+                        };
+                        let mut model = picker_model(&entry);
+                        model["label"] = json!(row.label);
+                        labels.push(row.label);
+                        entries.push(entry);
+                        models.push(model);
+                    }
+                    // This dedicated route is immutable for the daemon lifetime.
+                    if !self.publish(endpoint, entries, labels, facts, Instant::now()) {
+                        return account_changed(true);
+                    }
+                    return json!({"models":models,"source":"provider","network_probed":true});
                 }
+                Ok(_) => (true, EMPTY_CATALOG_DETAIL.to_owned()),
+                Err(error) => (
+                    !matches!(error, ProviderError::Configuration(_)),
+                    catalog_failure_detail(&error),
+                ),
+            };
+            let mut result = json!({"models":[],"source":"session_metadata","network_probed":probed,"detail":detail});
+            if manual_reload && !denied {
+                self.restore_previous(&endpoint, &[], &mut result);
             }
-            return json!({"models":[],"source":"session_metadata","network_probed":true,"detail":"Direct provider catalog unavailable."});
+            return result;
         }
         let endpoint = self.resolve_endpoint(config);
         if endpoint.base_url.is_empty() {
             return json!({
-                "models": merge_model_results(&[], &known),
+                "models": fallback(),
                 "source": "session_metadata",
                 "network_probed": false,
             });
@@ -491,18 +650,73 @@ impl ModelCatalog {
         // fault.
         if let Err(error) = validate_endpoint(&endpoint.base_url, &endpoint.api_key) {
             return json!({
-                "models": merge_model_results(&[], &known),
+                "models": fallback(),
                 "source": "session_metadata",
                 "network_probed": false,
                 "detail": catalog_failure_detail(&error),
             });
         }
-        if let Some(entries) = self.cached(&endpoint) {
-            // The catalog came from a successful probe of this exact endpoint
-            // within the TTL. No request was made for this call, so it is not
-            // reported as probed; `cached` says where the data came from.
-            return cached_catalog_result(&entries, &known);
+        // A click can share a concurrent probe, but cannot be satisfied by
+        // the catalog already on screen. Keep it intact for automatic reads.
+        let since = manual_reload.then(Instant::now);
+        self.probe_models(config, &endpoint, extras, since, fallback)
+            .await
+    }
+
+    fn restore_previous(&self, endpoint: &ProviderEndpoint, extras: &[String], result: &mut Value) {
+        let cache = self
+            .cache
+            .lock()
+            .expect("model catalog cache lock poisoned");
+        let Some(previous) = cache.as_ref().filter(|c| c.endpoint == *endpoint) else {
+            return;
+        };
+        let mut models = merge_model_results(&previous.entries, extras);
+        for (model, label) in models.iter_mut().zip(&previous.native_labels) {
+            model["label"] = json!(label);
         }
+        result["models"] = Value::Array(models);
+        result["source"] = json!("provider");
+        result["cached"] = json!(true);
+        result["stale"] = json!(true);
+    }
+
+    async fn probe_models(
+        &self,
+        config: &DaemonConfig,
+        endpoint: &ProviderEndpoint,
+        extras: &[String],
+        since: Option<Instant>,
+        fallback: impl FnOnce() -> Vec<Value>,
+    ) -> Value {
+        // Keep the typed HTTP status until the fallback decision. The public
+        // detail is sanitized for display and cannot establish authorization.
+        let failed = |network_probed: bool, detail: &str, status: Option<u16>| {
+            let denied = matches!(status, Some(401 | 403));
+            let mut result = json!({
+                "models": if denied { Vec::new() } else { fallback() },
+                "source": "session_metadata",
+                "network_probed": network_probed,
+                "detail": detail,
+            });
+            if denied {
+                // Still holding the probe lease for this endpoint. A later
+                // successful probe will replace the entire cache entry.
+                let mut cache = self
+                    .cache
+                    .lock()
+                    .expect("model catalog cache lock poisoned");
+                if let Some(previous) = cache.as_mut().filter(|c| c.endpoint == *endpoint) {
+                    previous.access_denied = true;
+                }
+            } else if since.is_some() {
+                if self.resolve_endpoint(config) != *endpoint {
+                    return account_changed(network_probed);
+                }
+                self.restore_previous(endpoint, extras, &mut result);
+            }
+            result
+        };
         // Cold miss. Concurrent calls for this exact endpoint are coalesced
         // onto one probe: the waiters recheck the exact-endpoint cache instead
         // of dialing the provider again. The wait and probe share the provider
@@ -512,36 +726,46 @@ impl ModelCatalog {
         // The guard lives for the whole probe: releasing it — here, or because
         // this future was cancelled mid-request — frees the endpoint slot and
         // wakes every waiter at once.
-        let _lease = match self.start_probe(&endpoint, deadline).await {
-            ProbeStart::Cached(entries) => return cached_catalog_result(&entries, &known),
+        let start = self
+            .start_probe_since(endpoint, deadline, since, || {
+                self.resolve_endpoint(config) == *endpoint
+            })
+            .await;
+        let _lease = match start {
+            ProbeStart::Cached(entries) => return cached_catalog_result(&entries, extras),
             ProbeStart::Probe { lease } => lease,
+            ProbeStart::EndpointChanged => return account_changed(false),
             ProbeStart::Exhausted => {
-                return json!({
-                    "models": merge_model_results(&[], &known),
-                    "source": "session_metadata",
-                    "network_probed": false,
-                    "detail": "provider catalog request timed out",
-                });
+                return failed(false, "provider catalog request timed out", None);
             }
         };
         let client = ProviderClient::new(&endpoint.base_url, &endpoint.api_key);
-        match tokio::time::timeout_at(deadline, client.list_models()).await {
-            Ok(Ok(entries)) => {
+        let response = tokio::time::timeout_at(deadline, client.list_models_with_facts()).await;
+        let checked_at = Instant::now();
+        if self.resolve_endpoint(config) != *endpoint {
+            return account_changed(true);
+        }
+        match response {
+            Ok(Ok(listed)) => {
+                let entries = listed.entries;
                 // A provider that answered but listed no usable model is not a
                 // successful catalog. It is also not cached, so the next
                 // request probes again.
                 if entries.is_empty() {
-                    return json!({
-                        "models": merge_model_results(&[], &known),
-                        "source": "session_metadata",
-                        "network_probed": true,
-                        "detail": EMPTY_CATALOG_DETAIL,
-                    });
+                    return failed(true, EMPTY_CATALOG_DETAIL, None);
                 }
-                let models = merge_model_results(&entries, &known);
+                let models = merge_model_results(&entries, extras);
                 // Publish before the guard drops: a waiter that wakes must
                 // find the exact-endpoint cache entry.
-                self.store(endpoint, entries);
+                if !self.publish(
+                    endpoint.clone(),
+                    entries,
+                    Vec::new(),
+                    listed.facts,
+                    checked_at,
+                ) {
+                    return account_changed(true);
+                }
                 json!({
                     "models": models,
                     "source": "provider",
@@ -550,21 +774,20 @@ impl ModelCatalog {
             }
             Ok(Err(error)) => {
                 let network_probed = !matches!(error, ProviderError::Configuration(_));
-                json!({
-                    "models": merge_model_results(&[], &known),
-                    "source": "session_metadata",
-                    "network_probed": network_probed,
-                    "detail": catalog_failure_detail(&error),
-                })
+                failed(
+                    network_probed,
+                    &catalog_failure_detail(&error),
+                    error.http_status(),
+                )
             }
-            Err(_) => json!({
-                "models": merge_model_results(&[], &known),
-                "source": "session_metadata",
-                "network_probed": true,
-                "detail": "provider catalog request timed out",
-            }),
+            Err(_) => failed(true, "provider catalog request timed out", None),
         }
     }
+}
+
+fn account_changed(probed: bool) -> Value {
+    json!({"models":[],"source":"session_metadata","network_probed":probed,
+           "detail":"Account changed. Load models again."})
 }
 
 /// `models` RPC payload for a catalog served from the success cache.
@@ -599,8 +822,38 @@ mod tests {
         ModelEntry {
             id: id.into(),
             context_length: None,
+            max_input_tokens: None,
             max_output_tokens: None,
         }
+    }
+
+    #[test]
+    fn launcher_facts_follow_the_exact_endpoint_and_access_decision() {
+        let catalog = ModelCatalog::default();
+        let first = endpoint("http://provider.invalid", "synthetic");
+        let facts = BTreeMap::from([("shared".to_owned(), json!({"audio":true}))]);
+        assert!(catalog.publish(
+            first.clone(),
+            vec![entry("shared")],
+            Vec::new(),
+            facts,
+            Instant::now()
+        ));
+        assert_eq!(
+            catalog.reported_facts(&first, "shared"),
+            Some(json!({"audio":true}))
+        );
+        assert!(catalog.reported_facts(&first, "other").is_none());
+        let next = endpoint("http://provider.invalid", "another");
+        assert!(catalog.reported_facts(&next, "shared").is_none());
+        catalog
+            .cache
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .access_denied = true;
+        assert!(catalog.reported_facts(&first, "shared").is_none());
     }
 
     /// A successful catalog older than the TTL must not be served: the daemon
@@ -615,7 +868,10 @@ mod tests {
         *catalog.cache.lock().unwrap() = Some(CachedCatalog {
             endpoint: resolved.clone(),
             fetched_at: stale_at,
+            access_denied: false,
             entries: vec![entry("stale-model")],
+            native_labels: Vec::new(),
+            facts: BTreeMap::new(),
         });
         assert!(
             catalog.cached(&resolved).is_none(),
@@ -631,6 +887,37 @@ mod tests {
         catalog.store(resolved.clone(), vec![entry("fresh-model")]);
         let served = catalog.cached(&resolved).expect("a fresh entry is served");
         assert_eq!(served, vec![entry("fresh-model")]);
+    }
+
+    #[test]
+    fn late_catalog_probe_cannot_publish_across_a_concurrent_settings_check() {
+        let catalog = ModelCatalog::test_daemon();
+        let old = endpoint("http://provider.invalid", "old-key");
+        let current = endpoint(&old.base_url, "current-key");
+        let checking_old = Instant::now();
+        catalog.store(current.clone(), vec![entry("current-model")]);
+        assert!(!catalog.publish(
+            old,
+            vec![entry("old-model")],
+            Vec::new(),
+            BTreeMap::new(),
+            checking_old
+        ));
+        assert_eq!(catalog.cached(&current), Some(vec![entry("current-model")]));
+    }
+
+    #[tokio::test]
+    async fn default_picker_without_a_configured_model_never_adds_an_implicit_choice() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = DaemonConfig::loopback(root.path());
+        config.provider_base_url = "https://fixture.invalid".into();
+        let catalog = ModelCatalog::test_daemon();
+        catalog.store(catalog.resolve_endpoint(&config), vec![entry("listed")]);
+        let result = catalog
+            .picker_models(&config, None, false, || panic!("unexpected history scan"))
+            .await;
+        assert_eq!(result["models"], json!([{"id":"listed"}]));
+        assert_eq!(result["cached"], true);
     }
 
     /// The cache key is the exact endpoint: a different API key or base URL
@@ -780,6 +1067,12 @@ mod tests {
 
     impl CatalogFixture {
         async fn start(body: String) -> Self {
+            Self::responses(vec![("200 OK", body)]).await
+        }
+
+        async fn responses(replies: Vec<(&'static str, String)>) -> Self {
+            let last = replies.last().unwrap().clone();
+            let mut replies = replies.into_iter();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
                 .await
                 .expect("the fixture binds an ephemeral loopback port");
@@ -801,7 +1094,7 @@ mod tests {
                         let hits = hits.clone();
                         let hit_signal = hit_signal.clone();
                         let release = release.clone();
-                        let body = body.clone();
+                        let (status, body) = replies.next().unwrap_or_else(|| last.clone());
                         tokio::spawn(async move {
                             let mut request = Vec::new();
                             let mut chunk = [0_u8; 1024];
@@ -828,7 +1121,7 @@ mod tests {
                             // still waiting when the first probe is in flight.
                             released.await;
                             let header = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                                 body.len()
                             );
                             let _ = socket.write_all(header.as_bytes()).await;
@@ -851,6 +1144,479 @@ mod tests {
     impl Drop for CatalogFixture {
         fn drop(&mut self) {
             self.task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn catalog_limits_keep_the_input_alias_out_of_cached_context() {
+        let fixture = CatalogFixture::start(
+            json!({"data":[
+                {"id":"both","context_length":8192,"max_input_tokens":4096,"max_output_tokens":768},
+                {"id":"input","limit":{"input":2048}},
+                {"id":"unknown","context_length":0,"max_input_tokens":-1}
+            ]})
+            .to_string(),
+        )
+        .await;
+        let home = tempfile::tempdir().unwrap();
+        let mut config = DaemonConfig::loopback(home.path());
+        config.provider_base_url = fixture.base_url.clone();
+        config.provider_api_key = "fixture-key".into();
+        let catalog = ModelCatalog::test_daemon();
+        let resolved = catalog.resolve_endpoint(&config);
+        fixture.release.notify_one();
+        let fresh = catalog.models_result(&config, vec![]).await;
+        let cached = catalog.models_result(&config, vec![]).await;
+        assert_eq!(cached["cached"], true);
+        assert_eq!(fresh["models"], cached["models"]);
+        assert_eq!(
+            fresh["models"],
+            json!([
+                {"id":"both","context_length":8192,"max_input_tokens":4096,"max_output_tokens":768},
+                {"id":"input","context_length":2048,"max_input_tokens":2048},
+                {"id":"unknown"}
+            ])
+        );
+        catalog.cache.lock().unwrap().as_mut().unwrap().fetched_at =
+            Instant::now().checked_sub(MODEL_CATALOG_CACHE_TTL).unwrap();
+        assert!(catalog.cached(&resolved).is_none());
+        let limits = |id| catalog.cached_model_limits(&resolved, id);
+        let both = limits("both").unwrap();
+        assert_eq!(both.context_length, Some(8192));
+        assert_eq!(both.max_input_tokens, Some(4096));
+        assert_eq!(both.max_output_tokens, Some(768));
+        assert_eq!(both.window(), Some(4096));
+        assert_eq!(
+            limits("input"),
+            Some(ModelLimits {
+                max_input_tokens: Some(2048),
+                ..Default::default()
+            })
+        );
+        assert_eq!(limits("unknown"), None);
+        assert_eq!(fixture.hits.load(Ordering::SeqCst), 1);
+    }
+
+    fn native_config(home: &Path, fixture: &CatalogFixture, pin: Option<&str>) -> DaemonConfig {
+        native_config_with_key(home, fixture, pin, "fixture-key")
+    }
+
+    fn native_config_with_key(
+        home: &Path,
+        fixture: &CatalogFixture,
+        pin: Option<&str>,
+        api_key: &str,
+    ) -> DaemonConfig {
+        let route = crate::provider_routes::resolve_first_party_route(&|key| match key {
+            "KEPIK_PROVIDER" => Some("google".into()),
+            "GEMINI_API_KEY" => Some(api_key.into()),
+            "KEPIK_GEMINI_BASE_URL" => Some(fixture.base_url.strip_suffix("/v1").unwrap().into()),
+            "KEPIK_MODEL" => pin.map(str::to_owned),
+            _ => None,
+        })
+        .unwrap()
+        .unwrap();
+        let mut config = DaemonConfig::loopback(home);
+        config.set_first_party_route(route);
+        config
+    }
+
+    #[tokio::test]
+    async fn native_catalog_limits_replace_previous_metadata_for_only_the_exact_account() {
+        let fixture = CatalogFixture::start(
+            json!({"models":[
+                {"name":"models/gemini-A","displayName":"Preview","inputTokenLimit":8192,"thinking":true},
+                {"name":"models/output","outputTokenLimit":256,"thinking":false},
+                {"name":"models/unknown","inputTokenLimit":0,"outputTokenLimit":0}
+            ]})
+            .to_string(),
+        )
+        .await;
+        let home = tempfile::tempdir().unwrap();
+        let config = native_config(home.path(), &fixture, None);
+        let catalog = ModelCatalog::test_daemon();
+        let resolved = catalog.resolve_endpoint(&config);
+        let old = |id| ModelEntry {
+            context_length: Some(1024),
+            max_output_tokens: Some(128),
+            ..entry(id)
+        };
+        catalog.store(resolved.clone(), vec![old("gemini-A"), old("removed")]);
+        fixture.release.notify_one();
+        let result = catalog
+            .picker_models(&config, None, true, || panic!("history scan"))
+            .await;
+        assert_eq!(
+            result["models"],
+            json!([
+                {"id":"gemini-A","label":"Preview","context_length":8192,"max_input_tokens":8192},
+                {"id":"output","label":null,"max_output_tokens":256},
+                {"id":"unknown","label":null}
+            ])
+        );
+        assert_eq!(
+            catalog.reported_facts(&resolved, "gemini-A"),
+            Some(json!({"reasoning":true}))
+        );
+        assert_eq!(
+            catalog.reported_facts(&resolved, "output"),
+            Some(json!({"reasoning":false}))
+        );
+        assert_eq!(catalog.reported_facts(&resolved, "unknown"), None);
+        let limits = |id| catalog.cached_model_limits(&resolved, id);
+        assert_eq!(
+            limits("gemini-A"),
+            Some(ModelLimits {
+                max_input_tokens: Some(8192),
+                ..Default::default()
+            })
+        );
+        assert_eq!(
+            limits("output"),
+            Some(ModelLimits {
+                max_output_tokens: Some(256),
+                ..Default::default()
+            })
+        );
+        for id in ["removed", "unknown", "gemini-a", "models/gemini-A"] {
+            assert_eq!(limits(id), None);
+        }
+        for other in [
+            endpoint(&resolved.base_url, "another-key"),
+            endpoint("https://other.invalid", &resolved.api_key),
+        ] {
+            assert_eq!(catalog.cached_model_limits(&other, "gemini-A"), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn native_catalog_limits_survive_a_failed_probe_and_a_pin_never_probes() {
+        let fixture = CatalogFixture::start(json!({"models":[{}]}).to_string()).await;
+        let home = tempfile::tempdir().unwrap();
+        let catalog = ModelCatalog::test_daemon();
+        let pinned = native_config(home.path(), &fixture, Some("gemini-A"));
+        let result = catalog.models_result(&pinned, vec![]).await;
+        assert_eq!(result["models"], json!([{"id":"gemini-A"}]));
+        assert_eq!(result["network_probed"], false);
+        assert_eq!(fixture.hits.load(Ordering::SeqCst), 0);
+
+        let config = native_config(home.path(), &fixture, None);
+        let resolved = catalog.resolve_endpoint(&config);
+        let previous = ModelEntry {
+            max_input_tokens: Some(1024),
+            ..entry("gemini-A")
+        };
+        let expected = previous.limits();
+        catalog.store(resolved.clone(), vec![previous]);
+        fixture.release.notify_one();
+        let failed = catalog.models_result(&config, vec![]).await;
+        assert_eq!(failed["models"], json!([]));
+        assert_eq!(failed["source"], "session_metadata");
+        assert_eq!(failed["network_probed"], true);
+        assert_eq!(
+            catalog.cached_model_limits(&resolved, "gemini-A"),
+            Some(expected)
+        );
+    }
+
+    #[tokio::test]
+    async fn native_picker_reload_retains_labels_and_limits_only_for_the_same_account() {
+        let fixture = CatalogFixture::responses(vec![
+            (
+                "200 OK",
+                json!({"models":[{"name":"models/gemini-A","displayName":"Preview",
+                                 "inputTokenLimit":8192}]})
+                .to_string(),
+            ),
+            ("200 OK", json!({"models":[]}).to_string()),
+            ("503 Offline", "private vendor diagnostic".into()),
+            ("401 Unauthorized", "private vendor diagnostic".into()),
+            ("503 Offline", "private vendor diagnostic".into()),
+        ])
+        .await;
+        let home = tempfile::tempdir().unwrap();
+        let catalog = ModelCatalog::test_daemon();
+        let config = native_config(home.path(), &fixture, None);
+        let endpoint = catalog.resolve_endpoint(&config);
+        fixture.release.notify_one();
+        let fresh = catalog.models_result(&config, vec![]).await;
+        assert_eq!(fresh["models"][0]["label"], "Preview");
+        let fetched_at = || catalog.cache.lock().unwrap().as_ref().unwrap().fetched_at;
+        let original = fetched_at();
+        for detail in [
+            EMPTY_CATALOG_DETAIL,
+            "provider catalog request failed: HTTP 503",
+        ] {
+            fixture.release.notify_one();
+            let failed = catalog
+                .picker_models(&config, Some("unrelated".into()), true, || {
+                    panic!("history scan")
+                })
+                .await;
+            assert_eq!(failed["models"], fresh["models"]);
+            assert_eq!(failed["network_probed"], true);
+            assert_eq!(failed["cached"], true);
+            assert_eq!(failed["stale"], true);
+            assert_eq!(failed["detail"], detail);
+            assert_eq!(fetched_at(), original);
+            assert_eq!(
+                catalog
+                    .cached_model_limits(&endpoint, "gemini-A")
+                    .unwrap()
+                    .max_input_tokens,
+                Some(8192)
+            );
+        }
+        fixture.release.notify_one();
+        let denied = catalog
+            .picker_models(&config, None, true, || panic!("history scan"))
+            .await;
+        assert_eq!(denied["models"], json!([]));
+        assert_ne!(denied["stale"], true);
+        assert_eq!(
+            denied["detail"],
+            "provider catalog request failed: HTTP 401"
+        );
+        let other = CatalogFixture::responses(vec![("503 Offline", String::new())]).await;
+        for (server, key) in [(&fixture, "rotated-key"), (&other, "fixture-key")] {
+            let changed = native_config_with_key(home.path(), server, None, key);
+            server.release.notify_one();
+            let result = catalog
+                .picker_models(&changed, None, true, || panic!("history scan"))
+                .await;
+            assert_eq!(result["models"], json!([]));
+            assert_ne!(result["stale"], true);
+            assert_eq!(
+                result["detail"],
+                "provider catalog request failed: HTTP 503"
+            );
+            assert!(!result.to_string().contains("private vendor diagnostic"));
+        }
+    }
+
+    #[tokio::test]
+    async fn late_catalog_probes_cannot_displace_the_current_endpoint_or_retry_old_credentials() {
+        for reload in [false, true] {
+            let first = CatalogFixture::start(
+                json!({"data":[{"id":"private-A"},{"id":"shared","context_length":131072}]})
+                    .to_string(),
+            )
+            .await;
+            let second = CatalogFixture::start(
+                json!({"data":[{"id":"shared","context_length":8192}]}).to_string(),
+            )
+            .await;
+            let home = tempfile::tempdir().unwrap();
+            let mut config = DaemonConfig::loopback(home.path());
+            config.provider_base_url = first.base_url.clone();
+            config.provider_api_key = "fixture-key".into();
+            let catalog = ModelCatalog::test_daemon();
+            let original = catalog.resolve_endpoint(&config);
+            let read =
+                |manual| catalog.picker_models(&config, None, manual, || panic!("history scan"));
+            let switch = async {
+                while first.hits.load(Ordering::SeqCst) == 0
+                    || !catalog.in_flight.has_waiters(&original)
+                {
+                    tokio::task::yield_now().await;
+                }
+                std::fs::write(
+                    home.path().join("settings.json"),
+                    json!({"KEPIK_BASE_URL":second.base_url}).to_string(),
+                )
+                .unwrap();
+                second.release.notify_one();
+                let current = read(false).await;
+                assert_eq!(current["models"][0]["context_length"], 8192);
+                first.release.notify_waiters();
+                first.release.notify_one();
+            };
+            let (owner, waiter, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(biased; read(reload), read(reload), switch)
+            })
+            .await
+            .expect("both old requests must complete when the old probe finishes");
+            for (result, probed) in [(owner, true), (waiter, false)] {
+                assert_eq!(result["models"], json!([]));
+                assert_eq!(result["network_probed"], probed);
+                assert_eq!(result["detail"], "Account changed. Load models again.");
+                assert!(!result.to_string().contains("private-A"));
+            }
+            let current = catalog.resolve_endpoint(&config);
+            assert_eq!(catalog.cached_model_limits(&original, "shared"), None);
+            assert_eq!(
+                catalog
+                    .cached_model_limits(&current, "shared")
+                    .unwrap()
+                    .context_length,
+                Some(8192)
+            );
+            assert_eq!(read(false).await["cached"], true);
+            assert_eq!(first.hits.load(Ordering::SeqCst), 1);
+            assert_eq!(second.hits.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn late_catalog_probe_discards_results_after_key_rotation_at_the_same_url() {
+        let fixture = CatalogFixture::start(json!({"data":[{"id":"private-A"}]}).to_string()).await;
+        let home = tempfile::tempdir().unwrap();
+        let mut config = DaemonConfig::loopback(home.path());
+        config.provider_base_url = fixture.base_url.clone();
+        config.provider_api_key = "first-key".into();
+        let catalog = ModelCatalog::test_daemon();
+        let rotate = async {
+            while fixture.hits.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+            std::fs::write(
+                home.path().join("settings.json"),
+                json!({"KEPIK_API_KEY":"second-key"}).to_string(),
+            )
+            .unwrap();
+            fixture.release.notify_one();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(catalog.models_result(&config, vec![]), rotate)
+        })
+        .await
+        .unwrap();
+        assert_eq!(result["models"], json!([]));
+        assert_eq!(result["detail"], "Account changed. Load models again.");
+        assert!(catalog.cache.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn picker_reload_bypasses_the_ttl_and_coalesces_concurrent_clicks() {
+        let fixture = CatalogFixture::start(
+            json!({"data":[{"id":"updated","context_length":8192}]}).to_string(),
+        )
+        .await;
+        let home = tempfile::tempdir().unwrap();
+        let mut config = DaemonConfig::loopback(home.path());
+        config.provider_base_url = fixture.base_url.clone();
+        config.provider_api_key = "fixture-key".into();
+        let catalog = ModelCatalog::test_daemon();
+        let endpoint = catalog.resolve_endpoint(&config);
+        catalog.store(endpoint.clone(), vec![entry("previous")]);
+        let read = |reload| catalog.picker_models(&config, None, reload, || panic!("history scan"));
+        assert_eq!(read(false).await["models"][0]["id"], "previous");
+        let release = async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while fixture.hits.load(Ordering::SeqCst) == 0
+                    || !catalog.in_flight.has_waiters(&endpoint)
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("reload must join the in-flight provider probe");
+            fixture.release.notify_waiters();
+        };
+        let (first, second, ()) = tokio::join!(read(true), read(true), release);
+        for result in [first, second, read(false).await] {
+            assert_eq!(result["models"][0]["id"], "updated");
+        }
+        assert_eq!(fixture.hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            catalog.cached_model_limits(&endpoint, "updated"),
+            Some(ModelLimits {
+                context_length: Some(8192),
+                ..Default::default()
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn compatible_picker_reload_never_reuses_models_for_rejected_credentials() {
+        let fixture = CatalogFixture::responses(vec![
+            ("503 Offline", String::new()),
+            ("401 Unauthorized", "private vendor diagnostic".into()),
+            ("403 Forbidden", "private vendor diagnostic".into()),
+            ("503 Offline", String::new()),
+            ("200 OK", json!({"data":[{"id":"updated"}]}).to_string()),
+        ])
+        .await;
+        let home = tempfile::tempdir().unwrap();
+        let mut config = DaemonConfig::loopback(home.path());
+        config.provider_base_url = fixture.base_url.clone();
+        config.provider_api_key = "fixture-key".into();
+        let catalog = ModelCatalog::test_daemon();
+        let endpoint = catalog.resolve_endpoint(&config);
+        let mut previous = entry("previous");
+        previous.context_length = Some(8192);
+        catalog.store(endpoint.clone(), vec![previous]);
+        let original = Instant::now() - MODEL_CATALOG_CACHE_TTL / 2;
+        catalog.cache.lock().unwrap().as_mut().unwrap().fetched_at = original;
+        let read = |manual_reload| {
+            fixture.release.notify_one();
+            catalog.picker_models(&config, Some("configured".into()), manual_reload, || {
+                panic!("history scan")
+            })
+        };
+        let stale = read(true).await;
+        assert_eq!(stale["stale"], true);
+        assert_eq!(stale["models"][0]["id"], "previous");
+        assert!(catalog.cached(&endpoint).is_some());
+        for (status, manual_reload) in [(401, true), (403, false)] {
+            let denied = read(manual_reload).await;
+            assert_eq!(denied["models"], json!([]));
+            assert_ne!(denied["cached"], true);
+            assert_ne!(denied["stale"], true);
+            assert_eq!(denied["network_probed"], true);
+            assert_eq!(
+                denied["detail"],
+                format!("provider catalog request failed: HTTP {status}")
+            );
+            assert!(!denied.to_string().contains("private vendor diagnostic"));
+            assert_eq!(
+                catalog.cache.lock().unwrap().as_ref().unwrap().fetched_at,
+                original
+            );
+            assert!(catalog.cached(&endpoint).is_none());
+            assert_eq!(
+                catalog
+                    .cached_model_limits(&endpoint, "previous")
+                    .unwrap()
+                    .context_length,
+                Some(8192)
+            );
+        }
+        let outage = read(true).await;
+        assert_eq!(outage["stale"], true);
+        assert_eq!(outage["models"], stale["models"]);
+        assert!(catalog.cached(&endpoint).is_none());
+        let fresh = read(false).await;
+        assert_eq!(fresh["models"][0]["id"], "updated");
+        assert_ne!(fresh["stale"], true);
+        assert_eq!(catalog.cached(&endpoint).unwrap()[0].id, "updated");
+    }
+
+    #[tokio::test]
+    async fn picker_reload_on_failure_never_shares_cached_models_across_keys() {
+        let fixture = CatalogFixture::start(json!({"data":[]}).to_string()).await;
+        let home = tempfile::tempdir().unwrap();
+        let mut config = DaemonConfig::loopback(home.path());
+        config.provider_base_url = fixture.base_url.clone();
+        config.provider_api_key = "fixture-key".into();
+        let catalog = ModelCatalog::test_daemon();
+        catalog.store(catalog.resolve_endpoint(&config), vec![entry("previous")]);
+        for changed in [false, true] {
+            if changed {
+                config.provider_api_key = "other-fixture".into();
+            }
+            fixture.release.notify_one();
+            let result = catalog
+                .picker_models(&config, None, true, || panic!("history scan"))
+                .await;
+            assert_eq!(result["network_probed"], true);
+            if changed {
+                assert_eq!(result["models"], json!([]));
+                assert_ne!(result["stale"], true);
+            } else {
+                assert_eq!(result["models"][0]["id"], "previous");
+                assert_eq!(result["stale"], true);
+            }
         }
     }
 
@@ -1292,7 +2058,10 @@ mod tests {
         *catalog.cache.lock().unwrap() = Some(CachedCatalog {
             endpoint: resolved.clone(),
             fetched_at: stale_at,
+            access_denied: false,
             entries: vec![entry("stale-model")],
+            native_labels: Vec::new(),
+            facts: BTreeMap::new(),
         });
         drop(lease);
 

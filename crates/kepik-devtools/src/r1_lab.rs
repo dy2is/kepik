@@ -11,8 +11,9 @@ use crate::support::{
     git_output, pretty_json, refuse_output_inside_repo, repo_root, sha256_hex, write_new_file,
     ExitCode, Subcommand, ToolError, ToolResult,
 };
+use kepik_core::engine::engine_error::EngineError;
 use kepik_core::tools::registry::EffectsScope;
-use kepik_core::{Engine, FsTool, Journal, RuntimeToolHost, SteeringQueue};
+use kepik_core::{Engine, EngineEvent, FsTool, Journal, RuntimeToolHost, SteeringQueue};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -328,9 +329,17 @@ async fn run_engine_scenario(
         SteeringQueue::default(),
         false,
     )
-    .map_err(|error| ToolError::at("cannot construct scratch engine", error))?;
+    .map_err(|error| ToolError::at("cannot construct scratch engine", error))?
+    .with_step_cap(STEP_CAP as u32);
 
-    let turn_result = timeout(DEADLINE, engine.chat_events("inspect", |_| {}))
+    // The control must stop on its own limit, not a closed fixture socket.
+    let mut capped = false;
+    let turn = engine.chat_events("inspect", |event| {
+        if let EngineEvent::TurnEnded { reason, axis } = event {
+            capped = reason == "budget" && axis == Some("steps");
+        }
+    });
+    let turn_result = timeout(DEADLINE, turn)
         .await
         .map_err(|_| ToolError::new("offline engine turn exceeded deadline"))?;
 
@@ -340,16 +349,20 @@ async fn run_engine_scenario(
         .map_err(|_| ToolError::new("loopback fixture shutdown exceeded deadline"))?
         .map_err(|error| ToolError::at("loopback fixture task failed", error))??;
 
-    let error = match turn_result {
+    let (tripped_no_progress, error) = match turn_result {
+        Ok(()) if capped && requests == STEP_CAP => (false, "step cap reached".to_owned()),
         Ok(()) => {
             return Err(ToolError::new(
                 "offline scenario unexpectedly succeeded without hitting detector or step cap",
             ));
         }
-        Err(error) => error.to_string(),
+        Err(EngineError::ContinuationExhausted { message })
+            if message.contains("no progress") && message.contains("identical arguments") =>
+        {
+            (true, message)
+        }
+        Err(error) => return Err(ToolError::at("unexpected offline engine failure", error)),
     };
-    let tripped_no_progress =
-        error.contains("no progress") && error.contains("identical arguments");
 
     Ok(ArmOutcome {
         requests,
@@ -506,6 +519,21 @@ mod tests {
         repo
     }
 
+    #[tokio::test]
+    async fn a_provider_failure_is_not_evidence_of_progress() {
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"part\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let error = run_engine_scenario("r1-truncated", "hello", vec![body.into()])
+            .await
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("unexpected offline engine failure"));
+    }
+
     #[test]
     fn clean_temp_git_repo_succeeds_and_writes_hash_pinned_evidence_outside_repo() {
         let repo = init_clean_repo();
@@ -533,6 +561,7 @@ mod tests {
         assert_eq!(parsed["aa_identical"], true);
         assert_eq!(parsed["loop_requests"], 3);
         assert_eq!(parsed["progress_requests"], 8);
+        assert_eq!(parsed["progress_runs"][0]["error"], "step cap reached");
         assert_eq!(parsed["requests_saved"], 5);
 
         let recorded_sha = parsed["payload_sha256"]

@@ -217,6 +217,14 @@ fn location_file(local: &Path) -> PathBuf {
 }
 
 fn discover(profile: &Path, local: &Path) -> PathBuf {
+    discover_with_registry(profile, local, native::installed_location_from_registry)
+}
+
+fn discover_with_registry(
+    profile: &Path,
+    local: &Path,
+    registry: impl FnOnce() -> Option<PathBuf>,
+) -> PathBuf {
     let default = local.join("Programs/Kepik");
     let remembered = location_file(local);
     if install::check_directory(remembered.parent().unwrap()).is_ok()
@@ -231,7 +239,7 @@ fn discover(profile: &Path, local: &Path) -> PathBuf {
             }
         }
     }
-    if let Some(reg_path) = native::installed_location_from_registry() {
+    if let Some(reg_path) = registry() {
         if known(&reg_path) {
             return reg_path;
         }

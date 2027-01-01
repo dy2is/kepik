@@ -2,7 +2,7 @@
 //! No attach, actor, recovery, gate reconstruction or stream subscription.
 
 use super::*;
-use crate::wire::{public_summary, set_unverified_outcome};
+use crate::wire::{public_reasoning, set_unverified_outcome};
 use kepik_core::journal::JournalEvent;
 
 pub(super) fn is_child(id: &str, meta: &Map<String, Value>) -> bool {
@@ -192,16 +192,31 @@ fn scalars(fields: &Map<String, Value>, keys: &[&str]) -> Map<String, Value> {
         .collect()
 }
 
+fn strings(fields: &Map<String, Value>, key: &str) -> Option<Value> {
+    let items = fields.get(key)?.as_array()?;
+    Some(items.iter().filter_map(Value::as_str).collect())
+}
+
 // Project only the transcript fields used by the inspector. In particular,
 // unknown journal kinds, provider payloads and wire framing never pass through.
 fn transcript_frame(id: &str, row: &JournalEvent, n: u64, unverified: bool) -> Option<WireEvent> {
     let kind = row.kind()?;
     let fields: &[&str] = match kind {
-        "stream_thinking" => return public_summary(id, row),
-        "turn_start" | "provider_request" => &[],
+        "stream_thinking" => return public_reasoning(id, row),
+        "turn_start" => &[],
+        // A retry replaces the draft of the request before it. The client needs
+        // both identities, and the completion that keeps a finished reply.
+        "provider_request" | "provider_done" => &["request_id", "context_n"],
         "turn_end" => &["reason"],
         "user" | "assistant" | "note" => &["text", "partial", "interrupted"],
-        "error" => &["message", "text", "provider_code"],
+        "error" => &[
+            "message",
+            "text",
+            "provider_code",
+            "http_status",
+            "stage",
+            "classification",
+        ],
         "action" => &["call_id", "name", "tool", "action_id"],
         "tool_result" => &[
             "call_id",
@@ -226,6 +241,7 @@ fn transcript_frame(id: &str, row: &JournalEvent, n: u64, unverified: bool) -> O
             "to_name",
             "text",
             "direction",
+            "source",
         ],
         "subagent_spawn" | "subagent_progress" | "subagent_finish" => &[
             "session_id",
@@ -256,25 +272,32 @@ fn transcript_frame(id: &str, row: &JournalEvent, n: u64, unverified: bool) -> O
     if let Some(turn) = row.get("turn_id").and_then(Value::as_str) {
         payload.insert("turn_id".into(), json!(turn));
     }
+    if kind == "subagent_message" && payload.get("source").is_some_and(|s| s == "collected") {
+        // Reports handed over without a request: say whose, never their text.
+        payload.remove("text");
+        for key in ["ids", "names"] {
+            payload.extend(strings(&row.fields, key).map(|list| (key.to_owned(), list)));
+        }
+    }
     if kind == "action" {
         if let Some(args) = row.get("arguments").and_then(Value::as_object) {
-            payload.insert(
-                "arguments".into(),
-                Value::Object(scalars(
-                    args,
-                    &[
-                        "path",
-                        "pattern",
-                        "offset",
-                        "limit",
-                        "cmd",
-                        "command",
-                        "query",
-                        "objective",
-                        "task",
-                    ],
-                )),
+            let mut shown = scalars(
+                args,
+                &[
+                    "path",
+                    "pattern",
+                    "offset",
+                    "limit",
+                    "cmd",
+                    "command",
+                    "query",
+                    "objective",
+                    "task",
+                    "id",
+                ],
             );
+            shown.extend(strings(args, "ids").map(|list| ("ids".to_owned(), list)));
+            payload.insert("arguments".into(), Value::Object(shown));
         }
     }
     if kind == "tool_result" {
@@ -304,6 +327,7 @@ fn transcript_frame(id: &str, row: &JournalEvent, n: u64, unverified: bool) -> O
                     "console_footer_bytes",
                     "subagent_handle",
                     "child_session_id",
+                    "launched",
                 ],
             );
             if let Some(paths) = meta.get("path_evidence").and_then(Value::as_array) {
@@ -450,6 +474,25 @@ mod tests {
                 "direction":"received","from_handle":"b","to_handle":"a","text":"Peer note"
             }),
         );
+        for (kind, payload) in [
+            (
+                "action",
+                json!({"tool":"wait_agent","call_id":"w","arguments":{"ids":["sub_1",{"x":"PRIVATE"}]}}),
+            ),
+            (
+                "tool_result",
+                json!({"tool":"spawn","call_id":"s","status":"succeeded","meta":{"launched":true}}),
+            ),
+            (
+                "subagent_message",
+                json!({
+                    "source":"collected","direction":"received","ids":["sub_1"],"names":["Joy"],
+                    "text":"PRIVATE","reports":[{"text":"PRIVATE"}]
+                }),
+            ),
+        ] {
+            emit(&mut child, kind, payload);
+        }
         emit(
             &mut child,
             "stream_text",
@@ -474,6 +517,15 @@ mod tests {
         assert_eq!(page["replay"][4]["text"], "Output");
         assert!(page["replay"][4]["meta"]["path_evidence"][0]["error"].is_null());
         assert_eq!(page["replay"][5]["direction"], "received");
+        assert_eq!(page["replay"][5]["text"], "Peer note");
+        assert_eq!(page["replay"][6]["arguments"]["ids"], json!(["sub_1"]));
+        assert_eq!(page["replay"][7]["meta"]["launched"], true);
+        let collected = &page["replay"][8];
+        assert_eq!(collected["source"], "collected");
+        assert_eq!(collected["direction"], "received");
+        assert_eq!(collected["ids"], json!(["sub_1"]));
+        assert_eq!(collected["names"], json!(["Joy"]));
+        assert!(collected.get("text").is_none());
         assert_eq!(page["live_tail"][0]["text"], "Draft");
         assert_eq!(page["live_tail"][0]["session"], "child");
         assert!(!page.to_string().contains("PRIVATE"));
@@ -516,6 +568,103 @@ mod tests {
             .all(|e| e["session"] == "child"));
         assert!(!all.to_string().contains("PRIVATE"));
         assert!(!all.to_string().contains("Draft"));
+    }
+
+    #[test]
+    fn thread_replay_names_each_provider_attempt_without_its_payload() {
+        for (kind, context) in [
+            ("provider_request", Value::Null),
+            ("provider_done", json!(4)),
+        ] {
+            let row = JournalEvent {
+                fields: json!({
+                    "kind":kind,"turn_id":"t","request_id":"r","context_n":context,
+                    "model":"private","route":"private","context_budget":{"private":1}
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            };
+            let frame = transcript_frame("child", &row, 9, false).unwrap();
+            assert_eq!(
+                frame.payload,
+                json!({"request_id":"r","context_n":context,"turn_id":"t"})
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn child_page_replays_only_explicitly_marked_reasoning() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let daemon = Daemon::new(DaemonConfig::loopback(root)).unwrap();
+        let mut parent = journal(root, "parent", None);
+        let mut child = journal(root, "child", Some("parent"));
+        emit(
+            &mut parent,
+            "subagent_spawn",
+            json!({
+                "session_id":"child","child_session_id":"child","handle":"a"
+            }),
+        );
+        emit(&mut child, "turn_start", json!({"turn_id":"t"}));
+        emit(
+            &mut child,
+            "stream_thinking",
+            json!({
+                "event":"thinking","event_n":2,"turn_id":"t",
+                "payload":{"text":"PRIVATE","summary":false,"response_id":"r"}
+            }),
+        );
+        let cursor = child.events().last().unwrap().n().unwrap();
+        emit(
+            &mut child,
+            "stream_thinking",
+            json!({
+                "event":"thinking","event_n":17,"turn_id":"t",
+                "payload":{"text":"Step","summary":false,"reasoning":"raw","response_id":"r",
+                "elapsed_ms":1250,"signature":"PRIVATE","encrypted_content":"PRIVATE"}
+            }),
+        );
+        emit(
+            &mut child,
+            "assistant",
+            json!({
+                "text":"Answer","thinking":"PRIVATE","provider_artifacts":["PRIVATE"]
+            }),
+        );
+        emit(&mut child, "turn_end", json!({"reason":"done"}));
+        let params = json!({"session_id":"parent","handle":"a"});
+        let all = daemon
+            .subagent_thread("parent", &params, &mut None)
+            .unwrap();
+        assert!(!all.to_string().contains("PRIVATE"));
+        let mut incremental = params;
+        incremental["since_event_n"] = cursor.into();
+        let page = daemon
+            .subagent_thread("parent", &incremental, &mut None)
+            .unwrap();
+        assert_eq!(page["replay"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            page["replay"][0],
+            json!({
+                "event":"thinking","session":"child","event_id":"e_child_17","event_n":17,
+                "journal_n":cursor+1,"wire_revision":1,"turn_id":"t","text":"Step",
+                "summary":false,"reasoning":"raw","response_id":"r","elapsed_ms":1250
+            })
+        );
+        assert_eq!(page["replay"][1]["text"], "Answer");
+        assert_eq!(page["live_tail"], json!([]));
+    }
+
+    #[test]
+    fn thread_replay_keeps_service_error_fields_only() {
+        let row = JournalEvent {fields: json!({"kind":"error","stage":"setup","classification":"content","http_status":401,"provider_code":"invalid_api_key","source":"private"}).as_object().unwrap().clone()};
+        let wire = transcript_frame("child", &row, 9, false).unwrap();
+        for field in ["stage", "classification", "http_status", "provider_code"] {
+            assert_eq!(wire.payload.get(field), row.get(field));
+        }
+        assert!(wire.payload.get("source").is_none());
     }
 
     #[test]

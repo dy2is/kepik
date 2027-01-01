@@ -125,6 +125,7 @@ struct Pairing {
     control: String,
     review: Option<bool>,
     context_spine: Option<bool>,
+    model_compaction: Option<bool>,
 }
 
 async fn connect(pid: u32, nonce: &str) -> io::Result<(NamedPipeClient, Pairing)> {
@@ -205,6 +206,7 @@ pub fn run() -> io::Result<()> {
     for (key, value) in [
         ("KEPIK_REVIEW", pair.review),
         ("KEPIK_CONTEXT_SPINE", pair.context_spine),
+        ("KEPIK_MODEL_COMPACTION", pair.model_compaction),
     ] {
         if let Some(value) = value {
             std::env::set_var(key, if value { "1" } else { "0" });

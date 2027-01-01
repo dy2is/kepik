@@ -41,7 +41,8 @@ impl Daemon {
         // accounts. Include the default route in every such response.
         let info = match op {
             Some("preview_provider") => return self.settings.preview_custom(p, id).await,
-            Some("save_provider") => self.settings.save_custom(p)?,
+            Some("save_provider") => self.save_provider(p)?,
+            Some("set_model_override") => self.set_model_override(p)?,
             Some("remove_provider") => self.settings.remove_custom(p, id)?,
             Some("save_key" | "connect" | "start" | "switch_model") if id == "zai" => {
                 return Err(invalid(presets::RETIRED_ZAI));
@@ -59,7 +60,9 @@ impl Daemon {
                     .model_catalog
                     .models_result(&self.config, vec![self.configured_default_model()])
                     .await;
+                self.project_default_models(&mut catalog);
                 info["models"] = catalog["models"].take();
+                info["reasoning_configurable"] = catalog["reasoning_configurable"].take();
                 if let Some(detail) = catalog["detail"].as_str() {
                     info["notice"] = json!(detail);
                     info["partial"] = json!(true);
@@ -110,6 +113,9 @@ impl Daemon {
             if !id.is_empty() {
                 meta["connection"] = json!(id);
             }
+            if let Some(facts) = self.facts_snapshot(id, model) {
+                meta["model_facts"] = facts;
+            }
             journal.emit("meta", meta)?;
             (journal, false)
         } else {
@@ -118,6 +124,9 @@ impl Daemon {
                 Journal::create_session(&self.config.kepik_home, &sid, &cwd_path, None, model)?;
             if !id.is_empty() || is_managed {
                 let mut update = serde_json::Map::new();
+                if let Some(facts) = self.facts_snapshot(id, model) {
+                    update.insert("model_facts".into(), facts);
+                }
                 if !id.is_empty() {
                     update.insert("connection".into(), json!(id));
                 }

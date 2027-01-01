@@ -275,6 +275,13 @@ fn launch_help_describes_the_operator_network_opt_in() {
         "launch --help must describe the operator network opt-in:\n{stdout}"
     );
     let flattened = stdout.split_whitespace().collect::<Vec<_>>().join(" ");
+    for rule in [
+        "--machine with KEPIK_EXEC_ROOT=machine extends MXC file access when isolated",
+        "Adding KEPIK_EXEC_NET=full runs commands directly",
+        "including private files",
+    ] {
+        assert!(flattened.contains(rule), "missing {rule:?} in {stdout}");
+    }
     assert!(
         !flattened.contains("exec and network stay refused"),
         "launch --help must not claim exec/network are refused:\n{stdout}"

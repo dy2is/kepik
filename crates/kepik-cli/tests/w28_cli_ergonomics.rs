@@ -75,18 +75,36 @@ fn command_scope_requires_both_grants_and_separate_network_consent() {
     ] {
         assert!(plan.contains(expected), "{plan}");
     }
-    let wide = cli(
-        &["launch", "--machine", "--dry-run"],
-        &[("KEPIK_EXEC_ROOT", "machine")],
-    );
-    assert_eq!(wide.status.success(), cfg!(windows));
-    if cfg!(windows) {
-        let plan = String::from_utf8_lossy(&wide.stdout);
-        assert!(
-            plan.contains("KEPIK_EXEC_ROOT=machine") && plan.contains("KEPIK_EXEC_NET=isolated")
-        );
-    } else {
-        assert!(String::from_utf8_lossy(&wide.stderr).contains("Windows MXC"));
+    // Both Windows executors accept a machine root. The network grant
+    // selects one of them and never enables machine commands elsewhere.
+    for network in [None, Some("isolated"), Some("full")] {
+        let mut envs = vec![("KEPIK_EXEC_ROOT", "machine")];
+        if let Some(value) = network {
+            envs.push(("KEPIK_EXEC_NET", value));
+        }
+        let wide = cli(&["launch", "--machine", "--dry-run"], &envs);
+        envs.push(("KEPIK_EFFECTS", "machine"));
+        let status = cli(&["status", "--json"], &envs);
+        let report = json(&status);
+        let expected = network.unwrap_or("isolated");
+        assert_eq!(report["configured_exec_net"], expected);
+        assert_eq!(report["ok"], cfg!(windows));
+        if cfg!(windows) {
+            assert!(wide.status.success() && status.status.success());
+            assert_eq!(report["configured_exec_root"], "machine");
+            let plan = String::from_utf8_lossy(&wide.stdout);
+            assert!(plan.contains("KEPIK_EXEC_ROOT=machine"));
+            assert!(plan.contains(&format!("KEPIK_EXEC_NET={expected}")));
+        } else {
+            let reason =
+                "KEPIK_EXEC_ROOT=machine requires Windows. Use project commands on this platform.";
+            assert_eq!(wide.status.code(), Some(2));
+            assert!(wide.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&wide.stderr).contains(reason));
+            assert_eq!(status.status.code(), Some(2));
+            assert_eq!(report["configured_exec_root"], "invalid");
+            assert_eq!(report["configuration_errors"], serde_json::json!([reason]));
+        }
     }
 }
 

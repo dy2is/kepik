@@ -1,21 +1,25 @@
 //! Conversations select a provider and model. The paired launcher's settings
 //! supply that provider's active credentials when each turn starts.
 use super::*;
-use crate::{presets, vault};
+use crate::{catalog::ProviderEndpoint, presets, vault};
 use std::path::PathBuf;
 mod custom;
+mod facts;
+mod overrides;
+pub(super) use facts::ModelInputs;
 mod library;
 mod profiles;
 use profiles::{Accounts, Credential, Pool};
 
 use crate::provider_routes::resolve_first_party_route_os;
 use crate::sign_in::{self, Account};
-use kepik_core::provider::ProviderProtocol;
+use kepik_core::provider::{ModelLimits, ProviderError, ProviderProtocol};
 use kepik_core::tools::runtime::ReferenceFolder;
 use std::collections::BTreeMap;
 use std::time::Instant;
 
 const MAX_CACHED_CATALOGS: usize = 32;
+const MODEL_SELECTION_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 
 type CatalogKey = (String, Option<uuid::Uuid>, uuid::Uuid);
 type CatalogCache = BTreeMap<CatalogKey, Catalog>;
@@ -30,6 +34,9 @@ pub(super) struct Settings {
     // the daemon uses Auto (wire value zero) for parent turns.
     steps: Mutex<Option<u32>>,
     catalog: Mutex<CatalogCache>,
+    detections: Mutex<BTreeMap<CatalogKey, facts::Detection>>,
+    own_facts: Mutex<overrides::Cached>,
+    learned_reasoning: kepik_core::provider::LearnedReasoning,
     preview: Mutex<Option<custom::Preview>>,
     pub(super) reference: Mutex<Option<Arc<ReferenceFolder>>>,
     pub(super) serial: tokio::sync::Mutex<()>,
@@ -40,9 +47,116 @@ struct Catalog {
     provider: String,
     active: Option<uuid::Uuid>,
     revision: uuid::Uuid,
+    // Typing an ID authorizes just that picker choice. It is not a new
+    // discovery result and must not discard or renew existing model limits.
+    manual_selection: Option<(String, Instant)>,
     models: Vec<Value>,
+    // Keep an exact-ID limit separate from current metadata. Repeated outages
+    // must not renew its age or turn the fallback into a newly discovered fact.
+    fallback_windows: BTreeMap<String, (Instant, u64)>,
     detail_endpoint_unsupported: bool,
     created: Instant,
+}
+
+fn catalog_access_denied() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "Access denied. Check the key and server.",
+    )
+}
+
+fn model_limits(entry: &Value) -> ModelLimits {
+    let positive = |name: &str| entry[name].as_u64().filter(|n| *n > 0);
+    ModelLimits {
+        context_length: positive("context_length"),
+        max_input_tokens: positive("max_input_tokens"),
+        max_output_tokens: positive("max_output_tokens"),
+        ..Default::default()
+    }
+}
+
+fn model_window(entry: &Value) -> Option<u64> {
+    model_limits(entry).window()
+}
+
+// Older selections and known-name fallbacks provide a planning window only.
+// They never authorize an adapter to change its actual output limit.
+fn planning_window(window: u64) -> ModelLimits {
+    ModelLimits {
+        fallback_window: Some(window),
+        ..ModelLimits::default()
+    }
+}
+
+/// One dispatch snapshot. Only the unbound default needs its endpoint again
+/// for the controller adapters. Never serialize or log this structure.
+pub(super) struct TurnRoute {
+    pub(super) client: ProviderClient,
+    pub(super) inputs: ModelInputs,
+    pub(super) limits: ModelLimits,
+    pub(super) default_endpoint: Option<ProviderEndpoint>,
+}
+
+impl TurnRoute {
+    fn new(client: ProviderClient, model: &str, limits: Option<ModelLimits>) -> Self {
+        let mut limits = limits.unwrap_or_default();
+        if limits.window().is_none() {
+            limits.fallback_window = kepik_core::context_budget::known_model_context_window(model);
+        }
+        Self {
+            client,
+            limits,
+            inputs: ModelInputs::default(),
+            default_endpoint: None,
+        }
+    }
+}
+
+impl Catalog {
+    fn selected_at(&self) -> Instant {
+        self.manual_selection
+            .as_ref()
+            .map_or(self.created, |(_, at)| *at)
+    }
+
+    fn retain_transient_windows(&mut self, previous: &Self) {
+        for row in &self.models {
+            if row["detail_transient"] != true || model_window(row).is_some() {
+                continue;
+            }
+            let Some(id) = row["id"].as_str() else {
+                continue;
+            };
+            let known = previous.fallback_windows.get(id).copied().or_else(|| {
+                previous
+                    .models
+                    .iter()
+                    .find(|m| m["id"] == id)
+                    .and_then(model_window)
+                    .map(|w| (previous.created, w))
+            });
+            if let Some(window) = known.filter(|(at, _)| at.elapsed() < MODEL_SELECTION_TTL) {
+                self.fallback_windows.insert(id.to_owned(), window);
+            }
+        }
+    }
+}
+
+fn active_catalog<'a>(cache: &'a CatalogCache, id: &str, pool: &Pool) -> Option<&'a Catalog> {
+    cache
+        .get(&(id.to_owned(), pool.active, pool.revision))
+        .or_else(|| {
+            // A renewed first-party credential may change the revision while
+            // retaining its account. A custom or compatible revision can
+            // represent a different destination.
+            if id == "compatible" || custom::is_id(id) {
+                return None;
+            }
+            cache
+                .values()
+                .filter(|c| c.provider == id && c.active == pool.active)
+                .max_by_key(|c| c.selected_at())
+        })
 }
 
 fn name(id: &str) -> &'static str {
@@ -50,7 +164,7 @@ fn name(id: &str) -> &'static str {
         "chatgpt" => "Using ChatGPT plan",
         "openai" => "OpenAI API",
         "anthropic" => "Anthropic API",
-        "google" => "Gemini API (text)",
+        "google" => "Gemini API",
         "zai" => "Z.ai Coding Plan",
         "openrouter" => "OpenRouter credits",
         "compatible" => "Compatible API",
@@ -178,12 +292,37 @@ impl Settings {
         vault::save(&self.home, slot, value).unwrap();
     }
     fn store_catalog(&self, entry: Catalog) {
+        self.cache_catalog(entry, false);
+    }
+
+    fn cache_catalog(&self, mut entry: Catalog, background: bool) {
         let key = (entry.provider.clone(), entry.active, entry.revision);
         let mut guard = self.catalog.lock().unwrap();
+        if background {
+            if let Some(known) = guard.get_mut(&key) {
+                // A typed ID leaves an empty list behind. Fill it, and keep
+                // the choice it stands for.
+                if known.models.is_empty() {
+                    known.models = entry.models;
+                    known.detail_endpoint_unsupported = entry.detail_endpoint_unsupported;
+                    known.created = entry.created;
+                }
+                return;
+            }
+        }
+        if entry.manual_selection.is_some() {
+            if let Some(previous) = guard.get_mut(&key) {
+                previous.manual_selection = entry.manual_selection;
+                return;
+            }
+            entry.models.clear();
+        } else if let Some(previous) = guard.get(&key) {
+            entry.retain_transient_windows(previous);
+        }
         if guard.len() >= MAX_CACHED_CATALOGS && !guard.contains_key(&key) {
             if let Some(oldest) = guard
                 .iter()
-                .min_by_key(|(_, cached)| cached.created)
+                .min_by_key(|(_, cached)| cached.selected_at())
                 .map(|(k, _)| k.clone())
             {
                 guard.remove(&oldest);
@@ -208,33 +347,44 @@ impl Settings {
             .unwrap_or_default()
     }
 
-    pub(super) fn cached_context_window(&self, provider_id: &str, model: &str) -> Option<u64> {
-        let pool = self.accounts.pool(provider_id).ok();
-        let guard = self.catalog.lock().unwrap();
-        let catalog = pool
-            .as_ref()
-            .and_then(|pool| guard.get(&(provider_id.to_owned(), pool.active, pool.revision)))
-            .or_else(|| {
-                guard
-                    .iter()
-                    .filter(|((p, _, _), _)| p == provider_id)
-                    .max_by_key(|(_, c)| c.created)
-                    .map(|(_, c)| c)
-            })?;
+    #[cfg(test)]
+    fn cached_context_window(&self, provider_id: &str, model: &str) -> Option<u64> {
+        let pool = self.accounts.pool(provider_id).ok()?;
+        self.limits_for_pool(provider_id, &pool, model)?.window()
+    }
 
-        let window_of = |entry: &Value| {
-            entry["context_length"]
-                .as_u64()
-                .or_else(|| entry["max_input_tokens"].as_u64())
-                .filter(|w| *w > 0)
-        };
+    fn limits_for_pool(&self, provider_id: &str, pool: &Pool, model: &str) -> Option<ModelLimits> {
+        let guard = self.catalog.lock().unwrap();
+        let catalog = active_catalog(&guard, provider_id, pool)?;
 
         if let Some(entry) = catalog
             .models
             .iter()
             .find(|entry| entry["id"].as_str() == Some(model))
         {
-            return window_of(entry);
+            let mut limits = model_limits(entry);
+            if catalog.revision != pool.revision {
+                // A credential renewal can reuse a planning window for the
+                // same account, never a new hard cap on response length.
+                return limits.window().map(planning_window);
+            }
+            if limits.window().is_none() {
+                if let Some((_, window)) = catalog
+                    .fallback_windows
+                    .get(model)
+                    .filter(|(at, _)| at.elapsed() < MODEL_SELECTION_TTL)
+                {
+                    limits.fallback_window = Some(*window);
+                }
+            }
+            return (limits != ModelLimits::default()).then_some(limits);
+        }
+        if catalog
+            .manual_selection
+            .as_ref()
+            .is_some_and(|(selected, _)| selected == model)
+        {
+            return None;
         }
 
         let provider_prefix = format!("{provider_id}/");
@@ -253,7 +403,7 @@ impl Settings {
                     .zip(strip_known_prefix(entry_id, &provider_prefix))
                     .is_some_and(|(m, e)| m == e)
         }) {
-            return window_of(entry);
+            return model_window(entry).map(planning_window);
         }
 
         fn strip_first_segment(id: &str) -> Option<&str> {
@@ -266,15 +416,12 @@ impl Settings {
             };
             model_tail.is_some_and(|m| m == entry_id)
                 || strip_first_segment(entry_id).is_some_and(|e| e == model)
-                || model_tail
-                    .zip(strip_first_segment(entry_id))
-                    .is_some_and(|(m, e)| m == e)
         });
         let first = matches.next()?;
         if matches.next().is_some() {
             return None;
         }
-        window_of(first)
+        model_window(first).map(planning_window)
     }
 
     pub(super) fn permission_settings(&self) -> permissions::PersistedPermissionSettings {
@@ -316,6 +463,10 @@ impl Settings {
             .map(|r| { json!({"path": r.path(), "name": r.name()}) }));
         let (pools, unavailable) = self.accounts.snapshot();
         info["custom_providers"] = json!(true);
+        match overrides::load(&self.home) {
+            Ok(table) => info["overrides"] = overrides::public(&table),
+            Err(_) => info["notice"] = json!(overrides::UNREADABLE),
+        }
         let mut providers: Vec<_> = pools
             .iter()
             .filter_map(|(id, pool)| Some(pool.custom.as_ref()?.describe(id, pool.revision)))
@@ -383,6 +534,8 @@ impl Settings {
             })
             .transpose()?;
         let required = || target.ok_or_else(|| invalid("Select a saved account."));
+        // Only a switching preference keeps the same account and destination.
+        let mut same_account = None;
         let notice = match action {
             "add_account" => {
                 self.accounts.add_account(id, target, false).await?;
@@ -421,7 +574,9 @@ impl Settings {
                         let enabled = request["enabled"]
                             .as_bool()
                             .ok_or_else(|| invalid("Choose on or off."))?;
+                        let previous = pool.revision;
                         pool.enable(enabled)?;
+                        same_account = Some((pool.active, previous, pool.revision));
                         if enabled {
                             "Automatic switching enabled for this provider."
                         } else {
@@ -461,7 +616,16 @@ impl Settings {
                 notice
             }
         };
-        self.catalog.lock().unwrap().retain(|(p, _, _), _| p != id);
+        {
+            let mut cache = self.catalog.lock().unwrap();
+            let kept = same_account.and_then(|(active, previous, revision)| {
+                let mut catalog = cache.remove(&(id.to_owned(), active, previous))?;
+                catalog.revision = revision;
+                Some(((id.to_owned(), active, revision), catalog))
+            });
+            cache.retain(|(p, _, _), _| p != id);
+            cache.extend(kept);
+        }
         let mut info = self.account_info();
         if let Some(warning) = info["notice"].as_str() {
             if matches!(
@@ -511,7 +675,9 @@ impl Daemon {
 
     fn provider_pool(&self, id: &str) -> io::Result<Pool> {
         if id == "compatible" {
-            return Ok(Pool::default());
+            return Ok(Pool::compatible(
+                &self.model_catalog.resolve_endpoint(&self.config),
+            ));
         }
         let pool = self.settings.accounts.pool(id)?;
         if custom::is_id(id) {
@@ -528,6 +694,7 @@ impl Daemon {
         Ok(pool)
     }
 
+    #[cfg(test)]
     fn compatible_client(&self, id: &str) -> io::Result<ProviderClient> {
         self.compatible_for(id, &self.provider_pool(id)?)
     }
@@ -543,18 +710,30 @@ impl Daemon {
                 .ok_or_else(|| invalid("Enter a key for this provider."))?;
             (preset.origin.to_owned(), key)
         } else if id == "compatible" {
-            if self.config.first_party_route().is_some() {
-                return Err(invalid(
-                    "Unset KEPIK_PROVIDER before selecting a compatible endpoint.",
-                ));
-            }
             let endpoint = self.model_catalog.resolve_endpoint(&self.config);
-            (endpoint.base_url, endpoint.api_key)
+            if Pool::compatible(&endpoint).revision != pool.revision {
+                return Err(invalid("Account changed. Load models again."));
+            }
+            return self.compatible_at(&endpoint);
         } else {
             return Err(invalid("Unknown provider."));
         };
         ProviderClient::with_direct_protocol(base, key, ProviderProtocol::OpenAi)
             .map_err(|_| invalid("Check KEPIK_BASE_URL and the compatible endpoint configuration."))
+    }
+
+    fn compatible_at(&self, endpoint: &ProviderEndpoint) -> io::Result<ProviderClient> {
+        if self.config.first_party_route().is_some() {
+            return Err(invalid(
+                "Unset KEPIK_PROVIDER before selecting a compatible endpoint.",
+            ));
+        }
+        ProviderClient::with_direct_protocol(
+            &endpoint.base_url,
+            &endpoint.api_key,
+            ProviderProtocol::OpenAi,
+        )
+        .map_err(|_| invalid("Check KEPIK_BASE_URL and the compatible endpoint configuration."))
     }
 
     async fn connect_models(
@@ -563,10 +742,15 @@ impl Daemon {
         pool: &Pool,
         read: custom::CatalogRead,
     ) -> io::Result<kepik_core::provider::DiscoveredModels> {
-        let unavailable =
-            |_| invalid("Cannot load this provider's models. Check access and connectivity.");
-        let (previous, detail_unsupported) = self.settings.cached_catalog_hint(id, pool, read);
+        let unavailable = |error: ProviderError| {
+            if matches!(error.http_status(), Some(401 | 403)) {
+                catalog_access_denied()
+            } else {
+                invalid("Cannot load this provider's models. Check access and connectivity.")
+            }
+        };
         let discover = |client: ProviderClient| async move {
+            let (previous, detail_unsupported) = self.settings.cached_catalog_hint(id, pool, read);
             client
                 .discover_chat_models_cached(
                     kepik_core::provider::CatalogSource::Standard,
@@ -646,9 +830,29 @@ impl Daemon {
         }
     }
 
+    /// The provider protocol can disable the workspace loop independently
+    /// of the folder and permission grants. Keep the default route unbound
+    /// and inspect no account credentials when reattaching a saved chat.
+    pub(super) fn connection_workspace_tools(&self, id: &str, model: &str) -> bool {
+        if self.tools_refused(id, model) {
+            return false;
+        }
+        match id {
+            // endpoint_route enables stateless tools on direct Responses, and
+            // every other first-party route carries them itself.
+            "" => {
+                self.config.first_party_route().is_some()
+                    || !ProviderClient::text_only_route(None, model)
+            }
+            _ => true,
+        }
+    }
+
     pub(super) fn with_default_provider(&self, mut info: Value) -> Value {
         let endpoint = self.model_catalog.resolve_endpoint(&self.config);
-        info["default_model"] = json!(self.configured_default_model());
+        let model = self.configured_default_model();
+        info["default_workspace_tools"] = json!(self.connection_workspace_tools("", &model));
+        info["default_model"] = json!(model);
         info["default_available"] = json!(!endpoint.base_url.is_empty());
         // Never forward the configured endpoint or credential in a status snapshot.
         info["can_import"] = json!(
@@ -748,7 +952,8 @@ impl Daemon {
         let id = p["provider"].as_str().unwrap_or_default();
         match p["op"].as_str() {
             Some("preview_provider") => self.settings.preview_custom(p, id).await,
-            Some("save_provider") => self.settings.save_custom(p),
+            Some("save_provider") => self.save_provider(p),
+            Some("set_model_override") => self.set_model_override(p),
             Some("remove_provider") => self.settings.remove_custom(p, id),
             Some("continue_in_project") => self.continue_in_project(p),
             Some("save_key" | "connect" | "start" | "switch_model") if id == "zai" => {
@@ -909,38 +1114,31 @@ impl Daemon {
             self.settings.accounts.await_renewal().await?;
         }
         self.selected_client(sid, &meta, model)?;
-        let mut result = self
-            .send_model_choice(sid, model.into(), Some(id.into()))
-            .await?;
+        self.send_model_choice(sid, model.into(), Some(id.into()))
+            .await
+    }
+
+    pub(crate) fn describe_switch(&self, result: &mut Value, id: &str, model: &str) {
         result["provider"] = json!(id);
         result["connection_name"] = json!(self.settings.route_name(id));
+        result["connection_workspace_tools"] = json!(self.connection_workspace_tools(id, model));
         if custom::is_id(id) {
             result["custom_provider_id"] = json!(id);
         }
-        Ok(result)
     }
 
     pub(super) fn has_cached_catalog_model(&self, id: &str, model: &str) -> io::Result<bool> {
         let pool = self.provider_pool(id)?;
         let catalog_guard = self.settings.catalog.lock().unwrap();
-        let entry = catalog_guard
-            .get(&(id.to_owned(), pool.active, pool.revision))
-            .or_else(|| {
-                (!custom::is_id(id))
-                    .then(|| {
-                        catalog_guard
-                            .iter()
-                            .filter(|((p, active, _), _)| p == id && *active == pool.active)
-                            .max_by_key(|(_, c)| c.created)
-                            .map(|(_, c)| c)
-                    })
-                    .flatten()
-            });
-        Ok(entry.is_some_and(|c| {
-            c.created.elapsed() < std::time::Duration::from_secs(300)
-                && c.models
-                    .iter()
-                    .any(|entry| entry["id"] == model && entry["chat"] != false)
+        Ok(active_catalog(&catalog_guard, id, &pool).is_some_and(|c| {
+            c.selected_at().elapsed() < MODEL_SELECTION_TTL
+                && match &c.manual_selection {
+                    Some((selected, _)) => selected == model,
+                    None => c
+                        .models
+                        .iter()
+                        .any(|entry| entry["id"] == model && entry["chat"] != false),
+                }
         }))
     }
 
@@ -963,19 +1161,19 @@ impl Daemon {
             self.settings.accounts.add_account(id, None, false).await?;
         }
         let pool = self.provider_pool(id)?;
-        let discovered = if let Some(model) = p["model"]
+        let manual = p["model"]
             .as_str()
-            .filter(|_| presets::find(id).is_some() || id == "compatible" || custom::is_id(id))
-        {
+            .filter(|_| presets::find(id).is_some() || id == "compatible" || custom::is_id(id));
+        let discovered = if let Some(model) = manual {
             require_real_model(Some(model))?;
             if !kepik_core::provider::is_valid_catalog_model_id(model) {
                 return Err(invalid("Check the model ID."));
             }
-            self.compatible_client(id)?;
-            kepik_core::provider::DiscoveredModels {
+            self.compatible_for(id, &pool)?;
+            Ok(kepik_core::provider::DiscoveredModels {
                 models: vec![json!({"id":model})],
                 ..Default::default()
-            }
+            })
         } else {
             let read = if p["refresh"] != true {
                 custom::CatalogRead::Open
@@ -984,18 +1182,68 @@ impl Daemon {
             } else {
                 custom::CatalogRead::Automatic
             };
-            self.connect_models(id, &pool, read).await?
+            self.connect_models(id, &pool, read).await
         };
         let current = self.provider_pool(id)?;
         if current.active != pool.active || current.revision != pool.revision {
             return Err(invalid("Account changed. Load models again."));
         }
-        if discovered.models.is_empty() {
-            return Err(invalid("No models available for this account."));
+        let discovered = discovered.and_then(|list| {
+            if list.models.is_empty() {
+                Err(invalid("No models available for this account."))
+            } else {
+                Ok(list)
+            }
+        });
+        // A custom server can still be opened with manual IDs during an
+        // outage. Reopening must not replace a fresh remote list (and its
+        // limits), or restart its selection clock.
+        let manual_fallback = custom::is_id(id)
+            && discovered
+                .as_ref()
+                .is_ok_and(|list| list.partial && list.models.iter().all(|m| m["manual"] == true));
+        let refresh = p["refresh"] == true;
+        // A periodic refresh may use the same verified fallback as a manual
+        // reload. Only the manual request bypasses discovery hints above.
+        let picker_reload = refresh && p["prefer_provider"] == true;
+        let failed_reload = picker_reload
+            && discovered
+                .as_ref()
+                .is_err_and(|e| e.kind() != io::ErrorKind::PermissionDenied);
+        if manual_fallback || failed_reload {
+            let mut cache = self.settings.catalog.lock().unwrap();
+            if let Some(previous) = cache
+                .get_mut(&(id.to_owned(), pool.active, pool.revision))
+                .filter(|c| !manual_fallback || c.models.iter().any(|m| m["manual"] != true))
+            {
+                if (!refresh || picker_reload)
+                    && (manual_fallback || previous.manual_selection.is_none())
+                    && previous.created.elapsed() < MODEL_SELECTION_TTL
+                {
+                    // Every listed row can be picked again, as after any
+                    // successful read. A typed ID only narrowed the last one.
+                    previous.manual_selection = None;
+                    // The terminal client replaces its whole account view
+                    // with each reply. Never answer with the list alone.
+                    let mut response = self.settings.account_info();
+                    response["models"] = self.settings.project_models(id, &previous.models);
+                    response["reasoning_configurable"] = json!(self.takes_levels(id));
+                    response["stale"] = json!(true);
+                    if !refresh {
+                        response["partial"] = json!(true);
+                    }
+                    return Ok(response);
+                }
+                if manual_fallback && refresh {
+                    return Err(invalid("Refresh failed. Try again."));
+                }
+            }
         }
+        let discovered = discovered?;
         let mut info = self.settings.account_info();
         info["partial"] = json!(discovered.partial);
-        info["models"] = custom::public_models(&discovered.models);
+        info["models"] = self.settings.project_models(id, &discovered.models);
+        info["reasoning_configurable"] = json!(self.takes_levels(id));
         if info["notice"].is_null() {
             info["notice"] = if let Some(plan) = presets::plan(id) {
                 json!(format!("{} Access depends on your plan.", plan.billing))
@@ -1006,14 +1254,25 @@ impl Daemon {
                 ))
             };
         }
+        let created = Instant::now();
+        let first_list = manual.is_none()
+            && self.is_chat_connection(id)
+            && active_catalog(&self.settings.catalog.lock().unwrap(), id, &pool)
+                .is_none_or(|known| known.models.is_empty());
         self.settings.store_catalog(Catalog {
             provider: id.into(),
             active: pool.active,
             revision: pool.revision,
+            manual_selection: manual.map(|id| (id.to_owned(), created)),
             models: discovered.models,
+            fallback_windows: BTreeMap::new(),
             detail_endpoint_unsupported: discovered.detail_endpoint_unsupported,
-            created: Instant::now(),
+            created,
         });
+        if first_list {
+            // Conversations opened before this list knew nothing of their model.
+            self.publish_model_settings(id, None);
+        }
         Ok(info)
     }
 
@@ -1077,6 +1336,9 @@ impl Daemon {
         let mut meta = json!({
             "cwd":cwd, "parent":null, "model":model, "connection":connection
         });
+        if let Some(facts) = self.facts_snapshot(connection, model) {
+            meta["model_facts"] = facts;
+        }
         if self.config.folderless {
             meta["folderless"] = json!(true);
         }
@@ -1089,90 +1351,143 @@ impl Daemon {
         Ok(json!({"session_id":sid}))
     }
 
-    pub(super) fn selected_client(
+    /// Preflight for starting, repeating or switching a saved conversation.
+    /// The unbound default has no selected connection to validate.
+    fn selected_client(
         &self,
         sid: &str,
         meta: &Map<String, Value>,
         model: &str,
     ) -> io::Result<Option<ProviderClient>> {
-        let error = |_| invalid("Provider configuration is invalid.");
-        let connection = meta.get("connection").and_then(Value::as_str);
-        let pool = connection
-            .map(|id| self.provider_pool(id))
-            .transpose()?
-            .unwrap_or_default();
-        let (client, responses) = match meta.get("connection") {
-            None => {
-                let Some(route) = self.config.first_party_route() else {
-                    return Ok(None);
-                };
-                route.admit_model(model)?;
-                (
-                    route.build_client().map_err(error)?,
-                    route.protocol() == ProviderProtocol::OpenAiResponses,
-                )
+        if !meta.contains_key("connection") && self.config.first_party_route().is_none() {
+            return Ok(None);
+        }
+        Ok(Some(self.turn_route(sid, meta, model)?.client))
+    }
+
+    pub(super) fn turn_route(
+        &self,
+        sid: &str,
+        meta: &Map<String, Value>,
+        model: &str,
+    ) -> io::Result<TurnRoute> {
+        let compatible = match meta.get("connection") {
+            None => false,
+            Some(value) if value == "compatible" => true,
+            Some(value) => {
+                let id = value
+                    .as_str()
+                    .ok_or_else(|| invalid("Invalid connection."))?;
+                let pool = self.provider_pool(id)?;
+                let route = self.account_route(sid, id, model, &pool)?;
+                return Ok(self.fit_route(route, meta, model));
             }
-            Some(value) => match value
-                .as_str()
-                .ok_or_else(|| invalid("Invalid connection."))?
-            {
-                "chatgpt" => {
-                    let a = pool
-                        .current()
-                        .and_then(profiles::Profile::account)
-                        .filter(|a| a.connected())
-                        .ok_or_else(|| invalid("Sign in to ChatGPT in Accounts & models."))?;
-                    if !a.valid() {
-                        return Err(invalid("ChatGPT is renewing access. Try again shortly."));
-                    }
-                    (
-                        ProviderClient::with_direct_protocol(
-                            "https://api.openai.com",
-                            a.access.clone(),
-                            ProviderProtocol::OpenAiResponses,
-                        )
-                        .map_err(error)?
-                        .without_explicit_prompt_cache(),
-                        true,
-                    )
-                }
-                id @ ("openai" | "google" | "anthropic") => {
-                    let route = direct(
-                        id,
-                        pool.current()
-                            .and_then(profiles::Profile::key)
-                            .map(str::to_owned),
-                    )?;
-                    route.admit_model(model)?;
-                    (route.build_client().map_err(error)?, id == "openai")
-                }
-                "openrouter" => (Self::router_for(&pool)?, false),
-                "zai" => return Err(invalid(presets::RETIRED_ZAI)),
-                "go" => (
-                    self.compatible_for("go", &pool)?
-                        .with_opencode_go_session(sid)
-                        .map_err(error)?,
-                    false,
-                ),
-                id if id == "compatible" || presets::find(id).is_some() || custom::is_id(id) => {
-                    (self.compatible_for(id, &pool)?, false)
-                }
-                _ => return Err(invalid("Unknown connection. Open /connect.")),
-            },
         };
-        let client = if responses {
+        // Only the compatible connection shares the launch endpoint. Resolve
+        // it once, including the credential used as the catalog identity.
+        let endpoint = self.model_catalog.resolve_endpoint(&self.config);
+        #[cfg(test)]
+        let endpoint = match &self.native_responses_fixture {
+            Some(fixture) if !compatible && self.config.first_party_route().is_none() => {
+                fixture.endpoint()
+            }
+            _ => endpoint,
+        };
+        let route = self.endpoint_route(endpoint, compatible, model)?;
+        Ok(self.fit_route(route, meta, model))
+    }
+
+    fn endpoint_route(
+        &self,
+        endpoint: ProviderEndpoint,
+        compatible: bool,
+        model: &str,
+    ) -> io::Result<TurnRoute> {
+        let default_limits = || self.model_catalog.cached_model_limits(&endpoint, model);
+        if compatible {
+            let client = self.compatible_at(&endpoint)?;
+            let limits = self
+                .settings
+                .limits_for_pool("compatible", &Pool::compatible(&endpoint), model)
+                .or_else(default_limits);
+            return Ok(TurnRoute::new(client, model, limits));
+        }
+        let limits = default_limits();
+        if let Some(route) = self.config.first_party_route() {
+            route.admit_model(model)?;
+            let mut client = route
+                .build_client()
+                .map_err(|_| invalid("Provider configuration is invalid."))?;
+            if route.protocol() == ProviderProtocol::OpenAiResponses {
+                client = client.with_stateless_tools(Default::default());
+            }
+            return Ok(TurnRoute::new(client, model, limits));
+        }
+        let client = ProviderClient::new(&endpoint.base_url, &endpoint.api_key);
+        let mut route = TurnRoute::new(client, model, limits);
+        route.default_endpoint = Some(endpoint);
+        Ok(route)
+    }
+
+    fn account_route(
+        &self,
+        sid: &str,
+        id: &str,
+        model: &str,
+        pool: &Pool,
+    ) -> io::Result<TurnRoute> {
+        let error = |_| invalid("Provider configuration is invalid.");
+        let client = match id {
+            "chatgpt" => {
+                let a = pool
+                    .current()
+                    .and_then(profiles::Profile::account)
+                    .filter(|a| a.connected())
+                    .ok_or_else(|| invalid("Sign in to ChatGPT in Accounts & models."))?;
+                if !a.valid() {
+                    return Err(invalid("ChatGPT is renewing access. Try again shortly."));
+                }
+                ProviderClient::with_direct_protocol(
+                    "https://api.openai.com",
+                    a.access.clone(),
+                    ProviderProtocol::OpenAiResponses,
+                )
+                .map_err(error)?
+                .without_explicit_prompt_cache()
+            }
+            "openai" | "google" | "anthropic" => {
+                let route = direct(
+                    id,
+                    pool.current()
+                        .and_then(profiles::Profile::key)
+                        .map(str::to_owned),
+                )?;
+                route.admit_model(model)?;
+                route.build_client().map_err(error)?
+            }
+            "openrouter" => Self::router_for(pool)?,
+            "zai" => return Err(invalid(presets::RETIRED_ZAI)),
+            "go" => self
+                .compatible_for(id, pool)?
+                .with_opencode_go_session(sid)
+                .map_err(error)?,
+            _ if presets::find(id).is_some() || custom::is_id(id) => {
+                self.compatible_for(id, pool)?
+            }
+            _ => return Err(invalid("Unknown connection. Open /connect.")),
+        };
+        let client = if matches!(id, "chatgpt" | "openai") {
             // The engine owns one live Responses exchange. A daemon-wide
             // cache would survive rewinds and reuse journal positions.
             client.with_stateless_tools(Default::default())
         } else {
             client
         };
-        let client = if let Some(id) = connection {
-            self.settings.accounts.bind(client, id, model, &pool)?
-        } else {
-            client
-        };
-        Ok(Some(client))
+        let client = self.settings.accounts.bind(client, id, model, pool)?;
+        // Enabling failover does not change the account. The engine drops
+        // hard limits when the selector actually installs a replacement.
+        let limits = self.settings.limits_for_pool(id, pool, model);
+        Ok(TurnRoute::new(client, model, limits))
     }
 }
 
@@ -1188,6 +1503,62 @@ mod tests {
         daemon.settings = Arc::new(Settings::new(root, Some("test-ui".into())));
         daemon
     }
+
+    #[tokio::test]
+    async fn workspace_tools_follow_the_actual_default_and_selected_provider() {
+        // The same opaque model ID and "Default" label can take either route.
+        for (provider, key, other) in [
+            ("google", "GEMINI_API_KEY", "openai"),
+            ("openai", "OPENAI_API_KEY", "google"),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let cwd = tempfile::tempdir().unwrap();
+            let mut d = paired(home.path());
+            let route = crate::provider_routes::resolve_first_party_route(&|name| match name {
+                "KEPIK_PROVIDER" => Some(provider.into()),
+                "KEPIK_MODEL" => Some("fixture".into()),
+                name if name == key => Some("synthetic-key".into()),
+                _ => None,
+            })
+            .unwrap()
+            .unwrap();
+            d.config.set_first_party_route(route);
+            let status = d.with_default_provider(json!({}));
+            assert_eq!(status["default_workspace_tools"], true);
+            assert!(!status.to_string().contains("synthetic-key"));
+
+            let sid = "s_route";
+            Journal::create_session(home.path(), sid, cwd.path(), None, "fixture").unwrap();
+            let check = |label: &str, enabled: bool| {
+                let attached = d.attach(&json!({"session_id":sid})).unwrap();
+                assert_eq!(attached["connection_name"], label);
+                assert_eq!(attached["connection_workspace_tools"], enabled);
+                let meta = d.open_client_journal(sid).unwrap().meta();
+                let actual = d.turn_route(sid, &meta, "fixture").unwrap();
+                assert_eq!(
+                    !ProviderClient::text_only_route(Some(&actual.client), "fixture"),
+                    enabled
+                );
+                meta
+            };
+            let meta = check("Default", true);
+            d.settings.fixture_key(other, "synthetic-second-key");
+            let switched = d
+                .switch_provider_model(sid, meta, other, "fixture")
+                .await
+                .unwrap();
+            assert_eq!(switched["connection_workspace_tools"], true);
+            check(name(other), true);
+            assert!(!name(other).contains("text"));
+            // The person can still switch tools off for one model.
+            d.settings_request(&json!({"op":"set_model_override","control":"test-ui",
+                "provider":other,"model":"fixture","override":{"tools":false}}))
+                .await
+                .unwrap();
+            check(name(other), false);
+        }
+    }
+
     #[tokio::test]
     async fn project_history_only_previews_matching_paired_conversations() {
         let root = tempfile::tempdir().unwrap();
@@ -1389,6 +1760,499 @@ mod tests {
         }
     }
 
+    #[test]
+    fn route_limits_bind_output_to_exact_model_revision_and_account() {
+        let root = tempfile::tempdir().unwrap();
+        let d = paired(root.path());
+        d.settings.fixture_key("go", "first-fixture");
+        let pool = d.provider_pool("go").unwrap();
+        d.settings.store_catalog(Catalog {
+            provider: "go".into(), active: pool.active, revision: pool.revision,
+            manual_selection: None, fallback_windows: BTreeMap::new(),
+            models: vec![
+                json!({"id":"org/exact","context_length":131072,"max_input_tokens":8192,"max_output_tokens":733}),
+                json!({"id":"input","max_input_tokens":8192,"max_output_tokens":512}),
+                json!({"id":"output","max_output_tokens":999}),
+                json!({"id":"zero","context_length":0,"max_input_tokens":-1,"max_output_tokens":true}),
+            ],
+            detail_endpoint_unsupported:true, created:Instant::now()
+        });
+        let meta = json!({"connection":"go"});
+        let limits = |model| {
+            d.turn_route("s_test", meta.as_object().unwrap(), model)
+                .unwrap()
+                .limits
+        };
+        assert_eq!(
+            limits("org/exact"),
+            ModelLimits {
+                context_length: Some(131072),
+                max_input_tokens: Some(8192),
+                max_output_tokens: Some(733),
+                ..Default::default()
+            }
+        );
+        assert_eq!(limits("org/exact").window(), Some(8192));
+        assert_eq!(limits("exact"), planning_window(8192));
+        assert_eq!(limits("go/org/exact"), planning_window(8192));
+        assert_eq!(
+            limits("input"),
+            ModelLimits {
+                context_length: None,
+                max_input_tokens: Some(8192),
+                max_output_tokens: Some(512),
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            limits("output"),
+            ModelLimits {
+                max_output_tokens: Some(999),
+                ..Default::default()
+            }
+        );
+        for missing in ["zero", "unlisted"] {
+            assert_eq!(limits(missing), ModelLimits::default());
+        }
+        let mut revised = pool;
+        revised.revision = uuid::Uuid::new_v4();
+        assert_eq!(
+            d.settings.limits_for_pool("go", &revised, "org/exact"),
+            Some(planning_window(8192))
+        );
+        d.settings.fixture_key("go", "second-fixture");
+        assert_eq!(limits("org/exact"), ModelLimits::default());
+    }
+
+    #[test]
+    fn turn_route_uses_one_account_snapshot_until_the_account_actually_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let d = paired(root.path());
+        let id = "anthropic";
+        let model = "claude-fixture";
+        let store = |pool: &Pool, shared: u64, output: u64| {
+            d.settings.store_catalog(Catalog {
+                provider: id.into(),
+                active: pool.active,
+                revision: pool.revision,
+                manual_selection: None,
+                models: vec![json!({
+                    "id":model, "context_length":shared, "max_output_tokens":output
+                })],
+                fallback_windows: BTreeMap::new(),
+                detail_endpoint_unsupported: false,
+                created: Instant::now(),
+            });
+        };
+        d.settings.fixture_key(id, "fixture-first");
+        let first = d.provider_pool(id).unwrap();
+        store(&first, 8192, 733);
+
+        // Simulate a manual account change between resolving the pool and
+        // binding the transport. The selector still checks it before I/O.
+        d.settings.fixture_key(id, "fixture-second");
+        let second = d.provider_pool(id).unwrap();
+        store(&second, 65536, 4096);
+        let previous = d.account_route("s_test", id, model, &first).unwrap();
+        assert_eq!(previous.limits.window(), Some(8192));
+        assert_eq!(previous.limits.max_output_tokens, Some(733));
+        let meta = json!({"connection":id});
+        let current = d
+            .turn_route("s_test", meta.as_object().unwrap(), model)
+            .unwrap();
+        assert_eq!(current.limits.window(), Some(65536));
+        assert_eq!(current.limits.max_output_tokens, Some(4096));
+
+        let mut switchable = second;
+        switchable
+            .add(Credential::Key("fixture-backup".into()), None)
+            .unwrap();
+        switchable.enable(true).unwrap();
+        store(&switchable, 8192, 512);
+        let route = d.account_route("s_test", id, model, &switchable).unwrap();
+        assert_eq!(route.limits.context_length, Some(8192));
+        assert_eq!(route.limits.max_output_tokens, Some(512));
+    }
+
+    #[tokio::test]
+    async fn auto_switch_request_keeps_limits_for_only_the_same_active_account() {
+        let root = tempfile::tempdir().unwrap();
+        let d = paired(root.path());
+        let (id, model) = ("anthropic", "claude-fixture");
+        d.settings.fixture_key(id, "fixture-first");
+        let backup = {
+            let mut edit = d.settings.accounts.edit(id).unwrap();
+            let active = edit.pool.active.unwrap();
+            edit.pool
+                .add(Credential::Key("fixture-backup".into()), None)
+                .unwrap();
+            let backup = edit.pool.active.unwrap();
+            edit.pool.select(active).unwrap();
+            edit.commit().unwrap();
+            backup
+        };
+        let pool = d.provider_pool(id).unwrap();
+        assert_ne!(pool.active, Some(backup));
+        d.settings.store_catalog(Catalog {
+            provider: id.into(),
+            active: pool.active,
+            revision: pool.revision,
+            manual_selection: None,
+            models: vec![json!({"id":model, "context_length":8192, "max_output_tokens":733})],
+            fallback_windows: BTreeMap::new(),
+            detail_endpoint_unsupported: false,
+            created: Instant::now(),
+        });
+        let meta = json!({"connection":id});
+        let limits = || {
+            d.turn_route("s_test", meta.as_object().unwrap(), model)
+                .unwrap()
+                .limits
+        };
+        for enabled in [true, false] {
+            d.settings_request(&json!({
+                "control":"test-ui", "op":"auto_switch", "provider":id, "enabled":enabled
+            }))
+            .await
+            .unwrap();
+            assert_eq!(limits().context_length, Some(8192));
+            assert_eq!(limits().max_output_tokens, Some(733));
+            assert!(d.has_cached_catalog_model(id, model).unwrap());
+        }
+        d.settings_request(&json!({
+            "control":"test-ui", "op":"select_account", "provider":id, "account_id":backup
+        }))
+        .await
+        .unwrap();
+        assert_eq!(limits().context_length, None);
+        assert_eq!(limits().max_output_tokens, None);
+        assert!(!d.has_cached_catalog_model(id, model).unwrap());
+    }
+
+    #[tokio::test]
+    async fn manual_model_selection_preserves_discovered_windows_without_reopening_other_choices() {
+        let root = tempfile::tempdir().unwrap();
+        let d = paired(root.path());
+        d.settings.fixture_key("go", "first-fixture");
+        let pool = d.provider_pool("go").unwrap();
+        d.settings.store_catalog(Catalog {
+            provider: "go".into(),
+            active: pool.active,
+            revision: pool.revision,
+            manual_selection: None,
+            fallback_windows: BTreeMap::new(),
+            models: vec![
+                json!({"id":"org/fixture","context_length":196608}),
+                json!({"id":"small","context_length":0,"max_input_tokens":8192}),
+            ],
+            detail_endpoint_unsupported: true,
+            created: Instant::now(),
+        });
+        let window = |model| d.settings.cached_context_window("go", model);
+        assert_eq!(window("other/fixture"), None);
+        for id in ["org/fixture", "unlisted"] {
+            let reply = d
+                .settings_request(&json!({
+                    "control":"test-ui","op":"connect","provider":"go","model":id
+                }))
+                .await
+                .unwrap();
+            assert_eq!(reply["models"], json!([{"id":id}]));
+            assert!(d.has_cached_catalog_model("go", id).unwrap());
+            assert!(!d.has_cached_catalog_model("go", "small").unwrap());
+            assert_eq!(window("org/fixture"), Some(196_608));
+            assert_eq!(window("small"), Some(8192));
+            assert_eq!(window("unlisted"), None);
+        }
+        assert!(!d.has_cached_catalog_model("go", "org/fixture").unwrap());
+        d.settings.fixture_key("go", "other-account");
+        assert_eq!(window("org/fixture"), None);
+        assert!(!d.has_cached_catalog_model("go", "unlisted").unwrap());
+    }
+
+    #[test]
+    fn manual_selection_does_not_extend_expired_limits_during_a_detail_outage() {
+        let root = tempfile::tempdir().unwrap();
+        let d = paired(root.path());
+        d.settings.fixture_key("go", "synthetic-detail-account");
+        let pool = d.provider_pool("go").unwrap();
+        let now = Instant::now();
+        let original = Catalog {
+            provider: "go".into(),
+            active: pool.active,
+            revision: pool.revision,
+            manual_selection: None,
+            models: vec![json!({"id":"small","max_input_tokens":8192})],
+            fallback_windows: BTreeMap::new(),
+            detail_endpoint_unsupported: false,
+            created: now - MODEL_SELECTION_TTL,
+        };
+        d.settings.store_catalog(original.clone());
+        assert!(!d.has_cached_catalog_model("go", "small").unwrap());
+
+        d.settings.store_catalog(Catalog {
+            manual_selection: Some(("typed".into(), now)),
+            models: vec![json!({"id":"typed"})],
+            created: now,
+            ..original.clone()
+        });
+        assert!(d.has_cached_catalog_model("go", "typed").unwrap());
+        assert!(!d.has_cached_catalog_model("go", "small").unwrap());
+        assert_eq!(d.settings.cached_context_window("go", "small"), Some(8192));
+
+        d.settings.store_catalog(Catalog {
+            models: vec![json!({"id":"small","detail_transient":true})],
+            created: now,
+            ..original
+        });
+        assert_eq!(d.settings.cached_context_window("go", "small"), None);
+        assert!(!d.has_cached_catalog_model("go", "typed").unwrap());
+    }
+
+    #[test]
+    fn transient_detail_windows_never_cross_accounts_revisions_or_their_original_expiry() {
+        let root = tempfile::tempdir().unwrap();
+        let d = paired(root.path());
+        d.settings.fixture_key("go", "synthetic-detail-account");
+        let pool = d.provider_pool("go").unwrap();
+        let original = Catalog {
+            provider: "go".into(),
+            active: pool.active,
+            revision: pool.revision,
+            manual_selection: None,
+            models: vec![json!({"id":"fixture","context_length":8192})],
+            fallback_windows: BTreeMap::new(),
+            detail_endpoint_unsupported: false,
+            created: Instant::now(),
+        };
+        let outage = Catalog {
+            models: vec![json!({"id":"fixture","detail_transient":true})],
+            ..original.clone()
+        };
+        let window = || d.settings.cached_context_window("go", "fixture");
+        for (active, revision) in [
+            (Some(uuid::Uuid::new_v4()), pool.revision),
+            (pool.active, uuid::Uuid::new_v4()),
+        ] {
+            d.settings.store_catalog(Catalog {
+                active,
+                revision,
+                // On an account renewal, the freshest first-party catalog
+                // wins. Create this older observation at a distinct time so
+                // random UUID ordering cannot decide which revision is newest.
+                created: original.created - std::time::Duration::from_secs(1),
+                models: vec![json!({"id":"fixture","context_length":4096})],
+                ..original.clone()
+            });
+            d.settings.store_catalog(outage.clone());
+            assert_eq!(window(), None);
+        }
+        d.settings.store_catalog(original.clone());
+        for _ in 0..2 {
+            d.settings.store_catalog(outage.clone());
+            assert_eq!(window(), Some(8192));
+            let mut revised = pool.clone();
+            revised.revision = uuid::Uuid::new_v4();
+            assert_eq!(d.settings.limits_for_pool("go", &revised, "fixture"), None);
+        }
+        let key = ("go".to_owned(), pool.active, pool.revision);
+        {
+            let mut guard = d.settings.catalog.lock().unwrap();
+            let prior = &mut guard.get_mut(&key).unwrap().fallback_windows;
+            let retained = prior.get_mut("fixture").unwrap();
+            assert_eq!(retained.0, original.created);
+            retained.0 = Instant::now() - MODEL_SELECTION_TTL;
+        }
+        assert_eq!(window(), None);
+        d.settings.store_catalog(outage);
+        assert_eq!(window(), None);
+    }
+
+    #[test]
+    fn context_window_reuses_a_renewed_account_but_not_a_revised_custom_route() {
+        let root = tempfile::tempdir().unwrap();
+        let d = paired(root.path());
+        for (id, expected) in [
+            ("go", Some(48_000)),
+            ("custom-11111111111111111111111111111111", None),
+        ] {
+            d.settings.fixture_key(id, "fixture");
+            let pool = d.settings.accounts.pool(id).unwrap();
+            d.settings.store_catalog(Catalog {
+                provider: id.into(),
+                active: pool.active,
+                revision: uuid::Uuid::new_v4(),
+                manual_selection: None,
+                fallback_windows: BTreeMap::new(),
+                models: vec![json!({"id":"fixture","context_length":48000})],
+                detail_endpoint_unsupported: false,
+                created: Instant::now(),
+            });
+            assert_eq!(d.settings.cached_context_window(id, "fixture"), expected);
+            // The provider and model ID can be identical across accounts.
+            // Renewal must not transfer a different account's catalog.
+            d.settings.fixture_key(id, "other-account");
+            assert_eq!(d.settings.cached_context_window(id, "fixture"), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn compatible_refresh_only_restores_a_matching_catalog_during_an_outage() {
+        use crate::daemon::native_route_fixture_tests::read_request;
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let root = tempfile::tempdir().unwrap();
+        let d = paired(root.path());
+        let configure = |key: &str| {
+            std::fs::write(
+                root.path().join("settings.json"),
+                json!({"KEPIK_BASE_URL":base,"KEPIK_API_KEY":key}).to_string(),
+            )
+            .unwrap();
+        };
+        configure("fixture-key");
+        let pool = d.provider_pool("compatible").unwrap();
+        let original = Instant::now() - MODEL_SELECTION_TTL / 2;
+        d.settings.store_catalog(Catalog {
+            provider: "compatible".into(),
+            active: pool.active,
+            revision: pool.revision,
+            manual_selection: None,
+            fallback_windows: BTreeMap::new(),
+            models: vec![json!({"id":"previous","context_length":8192})],
+            detail_endpoint_unsupported: true,
+            created: original,
+        });
+        let server = tokio::spawn(async move {
+            for (status, key) in [
+                (503, "fixture-key"),
+                (401, "fixture-key"),
+                (503, "fixture-key"),
+                (403, "fixture-key"),
+                (503, "other-key"),
+            ] {
+                let (mut socket, _) = read_request(&listener, "GET /v1/models", key).await;
+                let reply = format!(
+                    "HTTP/1.1 {status} Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                socket.get_mut().write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let mut request = json!({"control":"test-ui","op":"connect","provider":"compatible",
+                                 "refresh":true,"prefer_provider":true});
+        for reload in [false, true] {
+            request["manual_reload"] = json!(reload);
+            let stale = d.settings_request(&request).await.unwrap();
+            assert_eq!(stale["stale"], true);
+            assert_eq!(stale["models"][0]["id"], "previous");
+            let denied = d.settings_request(&request).await.unwrap_err();
+            assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(
+                denied.to_string(),
+                "Access denied. Check the key and server."
+            );
+            let key = ("compatible".to_owned(), pool.active, pool.revision);
+            assert_eq!(d.settings.catalog.lock().unwrap()[&key].created, original);
+        }
+        configure("other-key");
+        request["manual_reload"] = json!(false);
+        let changed = d.settings_request(&request).await.unwrap_err();
+        assert!(changed
+            .to_string()
+            .contains("Cannot load this provider's models"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn compatible_catalog_follows_live_endpoint_and_key_for_manual_and_discovered_models() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let d = paired(root.path());
+        let configure = |path: &str, key: &str| {
+            std::fs::write(
+                root.path().join("settings.json"),
+                json!({
+                    "KEPIK_BASE_URL": format!("https://fixture.invalid/{path}/v1"),
+                    "KEPIK_API_KEY": key,
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+        let meta = json!({"connection":"compatible"});
+        let window = || {
+            d.turn_route("s_test", meta.as_object().unwrap(), "shared")
+                .unwrap()
+                .limits
+                .window()
+        };
+        configure("a", "fixture-key");
+        let initial_endpoint = d.model_catalog.resolve_endpoint(&d.config);
+        let first = d.provider_pool("compatible").unwrap();
+        d.settings.store_catalog(Catalog {
+            provider: "compatible".into(),
+            active: first.active,
+            revision: first.revision,
+            manual_selection: None,
+            fallback_windows: BTreeMap::new(),
+            models: vec![json!({"id":"shared","context_length":196608})],
+            detail_endpoint_unsupported: true,
+            created: Instant::now(),
+        });
+        let connect = json!({
+            "control":"test-ui","op":"connect","provider":"compatible","model":"manual"
+        });
+        let start = json!({
+            "control":"test-ui","op":"start","provider":"compatible","model":"manual",
+            "cwd":cwd.path()
+        });
+        d.settings_request(&connect).await.unwrap();
+        let started = d.settings_request(&start).await.unwrap();
+        let sid = started["session_id"].as_str().unwrap();
+        let switch = json!({
+            "control":"test-ui","op":"switch_model","provider":"compatible","model":"manual",
+            "session_id":sid,"cwd":cwd.path()
+        });
+        assert_eq!(window(), Some(196_608));
+        for (path, key) in [("b", "fixture-key"), ("a", "other-key")] {
+            configure(path, key);
+            let current = d.provider_pool("compatible").unwrap();
+            assert!(d.compatible_for("compatible", &first).is_err());
+            // A turn that captured the old identity cannot silently pick
+            // limits or the transport path from the replacement endpoint.
+            let captured = d
+                .endpoint_route(initial_endpoint.clone(), true, "shared")
+                .unwrap();
+            assert_eq!(captured.limits.window(), Some(196_608));
+            assert_eq!(
+                captured.client.route_fingerprint("shared"),
+                d.compatible_at(&initial_endpoint)
+                    .unwrap()
+                    .route_fingerprint("shared")
+            );
+            assert_eq!(window(), None);
+            assert_eq!(
+                d.settings
+                    .cached_catalog_hint("compatible", &current, custom::CatalogRead::Open),
+                (Vec::new(), false)
+            );
+            let count = d.open_client_journal(sid).unwrap().event_count();
+            for request in [&start, &switch] {
+                let error = d.settings_request(request).await.unwrap_err();
+                assert!(error.to_string().contains("refresh its models"));
+            }
+            assert_eq!(d.open_client_journal(sid).unwrap().event_count(), count);
+            d.settings_request(&connect).await.unwrap();
+            assert!(d.has_cached_catalog_model("compatible", "manual").unwrap());
+            assert_eq!(window(), None);
+        }
+        configure("a", "fixture-key");
+        assert!(d.has_cached_catalog_model("compatible", "manual").unwrap());
+        assert_eq!(window(), Some(196_608));
+    }
+
     #[tokio::test]
     async fn settings_uses_the_current_key_without_recording_it_in_sessions() {
         let root = tempfile::tempdir().unwrap();
@@ -1543,6 +2407,8 @@ mod tests {
             provider: "chatgpt".into(),
             active: d.settings.accounts.pool("chatgpt").unwrap().active,
             revision: uuid::Uuid::nil(),
+            manual_selection: None,
+            fallback_windows: BTreeMap::new(),
             models: vec![json!({"id":"fixture-model"})],
             detail_endpoint_unsupported: false,
             created: Instant::now(),

@@ -83,6 +83,21 @@ fn stale() -> io::Error {
 }
 
 impl Pool {
+    /// The launch endpoint has no saved account. Give its in-memory catalog
+    /// the same identity as the default picker, including the credential.
+    /// This pool never enters the vault or a session.
+    pub(super) fn compatible(endpoint: &crate::catalog::ProviderEndpoint) -> Self {
+        let digest = Sha256::new()
+            .chain_update(endpoint.base_url.len().to_le_bytes())
+            .chain_update(endpoint.base_url.as_bytes())
+            .chain_update(endpoint.api_key.as_bytes())
+            .finalize();
+        Self {
+            revision: Uuid::from_slice(&digest[..16]).expect("16-byte catalog revision"),
+            ..Self::default()
+        }
+    }
+
     #[cfg(test)]
     fn legacy(credential: Credential) -> Self {
         let mut pool = Self::default();

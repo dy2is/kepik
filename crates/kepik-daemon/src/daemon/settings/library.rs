@@ -117,6 +117,16 @@ impl Stamp {
             created: m.created()?,
         })
     }
+
+    /// A running turn only appends. The text read before that growth is still
+    /// in the file. A shorter or replaced file proves nothing about it.
+    fn grew_from(&self, earlier: &Self) -> bool {
+        #[cfg(unix)]
+        let same = (self.identity.0, self.identity.1) == (earlier.identity.0, earlier.identity.1);
+        #[cfg(windows)]
+        let same = self.created == earlier.created;
+        same && self.bytes >= earlier.bytes
+    }
 }
 
 // Keep ordered IDs and revisions only. No raw messages or path permissions
@@ -196,18 +206,18 @@ impl Cache {
         let mut originals = Vec::new();
         for hit in hits {
             let fallback;
+            // A long scan can outlive a rewind even on the first page, and a
+            // running turn appends all the time. Read a changed journal again
+            // instead of serving its old text or dropping the conversation.
+            // Oversized documents can also match without being retained.
             let document = match self.entries.get(&hit.id) {
-                Some((stamp, Some(c))) if *stamp == hit.stamp => c,
+                Some((stamp, Some(c)))
+                    if *stamp == hit.stamp && current(&dir, &hit.id, hit.stamp) =>
+                {
+                    c
+                }
                 _ => {
-                    // Oversized documents can match without being retained.
-                    // Check the path before reopening it as well as before serving it.
-                    if !current(&dir, &hit.id, hit.stamp) {
-                        return json!({"stale":true});
-                    }
-                    let Some(c) = Journal::open_existing(home, &hit.id)
-                        .ok()
-                        .and_then(|j| Conversation::read(&hit.id, j))
-                    else {
+                    let Ok((_, Some(c))) = read_current(home, &dir, &hit.id) else {
                         return json!({"stale":true});
                     };
                     fallback = c;
@@ -231,12 +241,9 @@ impl Cache {
             }
             sessions.push(row);
         }
-        // A long scan can outlive a rewind even on the first page. Validate
-        // only the outgoing rows and the originals used to collapse duplicates.
-        if hits
-            .iter()
-            .map(|hit| (hit.id.as_str(), hit.stamp))
-            .chain(originals)
+        // The originals can collapse a duplicate, so they must not have moved.
+        if originals
+            .into_iter()
             .any(|(id, stamp)| !current(&dir, id, stamp))
         {
             return json!({"stale":true});
@@ -305,22 +312,18 @@ impl Cache {
         let mut remaining = MAX_CACHE_BYTES;
         let mut hits = Vec::new();
         for (id, stamp) in files {
-            let conversation = match old.remove(&id) {
-                Some((prev, item)) if prev == stamp => item,
+            let (stamp, conversation) = match old.remove(&id) {
+                Some((prev, item)) if prev == stamp => (stamp, item),
                 _ => {
                     #[cfg(test)]
                     {
                         self.reads += 1;
                     }
-                    let Ok(journal) = Journal::open_existing(home, &id) else {
+                    let Ok(read) = read_current(home, &dir, &id) else {
                         partial = true;
                         continue;
                     };
-                    if !journal.warnings().is_empty() || !current(&dir, &id, stamp) {
-                        partial = true;
-                        continue;
-                    }
-                    Conversation::read(&id, journal)
+                    read
                 }
             };
             if let Some(c) = conversation.as_ref().filter(|c| {
@@ -359,11 +362,38 @@ impl Cache {
     }
 }
 
-fn current(dir: &Path, id: &str, stamp: Stamp) -> bool {
+/// The journal's revision, only through real directories.
+fn revision(dir: &Path, id: &str) -> io::Result<Stamp> {
     let path = dir.join(id);
-    dir.symlink_metadata().is_ok_and(|m| m.is_dir())
-        && path.symlink_metadata().is_ok_and(|m| m.is_dir())
-        && Stamp::read(&path.join("events.jsonl")).is_ok_and(|m| m == stamp)
+    if !dir.symlink_metadata()?.is_dir() || !path.symlink_metadata()?.is_dir() {
+        return Err(invalid("Expected a regular conversation directory."));
+    }
+    Stamp::read(&path.join("events.jsonl"))
+}
+
+fn current(dir: &Path, id: &str, stamp: Stamp) -> bool {
+    revision(dir, id).is_ok_and(|now| now == stamp)
+}
+
+/// Read one conversation while its turn may still be appending. The returned
+/// revision predates the read, so any growth is picked up by the next scan.
+/// An unfinished last row is ignored here and left for the writer to repair.
+fn read_current(home: &Path, dir: &Path, id: &str) -> io::Result<(Stamp, Option<Conversation>)> {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let stamp = revision(dir, id)?;
+        #[cfg(test)]
+        tests::race();
+        match Journal::open_existing(home, id) {
+            Ok(journal) if revision(dir, id)?.grew_from(&stamp) => {
+                return Ok((stamp, Conversation::read(id, journal)));
+            }
+            Err(e) if e.kind() != io::ErrorKind::WouldBlock => return Err(e),
+            _ if attempt == 3 => return Err(invalid("The conversation is being replaced.")),
+            _ => {}
+        }
+    }
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -491,11 +521,12 @@ impl Conversation {
                         messages.push(MessageText::new(e, &text));
                     }
                 }
-                // A turn can contain several reviews, tool batches, partial
-                // answers and steering boundaries. Only its final answer is
-                // searchable, and only after the terminal row is durable.
+                // A queued message can be withdrawn after the engine records
+                // a steering boundary. Keep that answer as a candidate until
+                // a delivered user message clears it or another reply replaces
+                // it. Only a completed turn makes the candidate searchable.
                 Some("assistant") => {
-                    answer = (!["interrupted", "partial", "steer_boundary"]
+                    answer = (!["interrupted", "partial"]
                         .iter()
                         .any(|k| e.get(k) == Some(&Value::Bool(true)))
                         && e.get("tool_calls").is_none_or(|v| {
@@ -688,7 +719,22 @@ impl MessageText {
 mod tests {
     use super::super::tests::paired;
     use super::*;
+    use std::cell::RefCell;
     use std::fs;
+
+    type Race = Option<Box<dyn FnMut()>>;
+    thread_local! {
+        /// Another writer's work between the revision check and the read.
+        static RACE: RefCell<Race> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn race() {
+        RACE.with_borrow_mut(|race| {
+            if let Some(run) = race {
+                run();
+            }
+        });
+    }
 
     fn start(home: &Path, id: &str, meta: Value) -> Journal {
         let mut j = Journal::new(home, id).unwrap();
@@ -867,6 +913,73 @@ mod tests {
             .unwrap()
             .iter()
             .all(|row| row["original_unchanged"] == false));
+    }
+
+    #[tokio::test]
+    async fn library_steering_keeps_the_final_answer_when_the_queue_item_is_withdrawn() {
+        let home = tempfile::tempdir().unwrap();
+        let d = paired(home.path());
+        let mut j = start(home.path(), "chat", json!({"folderless":true,"cwd":null}));
+        j.emit("turn_start", json!({"turn_id":"t"})).unwrap();
+        j.emit("user", json!({"turn_id":"t","text":"Which drink?"}))
+            .unwrap();
+        j.emit("queue_added", json!({"qid":"q","text":"Withdrawn draft"}))
+            .unwrap();
+        let answer = j
+            .emit(
+                "assistant",
+                json!({"turn_id":"t","text":"Coffee","steer_boundary":true}),
+            )
+            .unwrap();
+        j.emit("queue_cancelled", json!({"qid":"q"})).unwrap();
+        assert_eq!(search(&d, "coffee").await["total"], 0);
+        j.emit("turn_end", json!({"turn_id":"t","reason":"done"}))
+            .unwrap();
+        let result = search(&d, "coffee").await;
+        let hit = &result["sessions"][0];
+        assert_eq!(hit["match_role"], "assistant");
+        assert_eq!(hit["match_journal_n"], answer.n().unwrap());
+        assert_eq!(search(&d, "").await["sessions"][0]["snippet"], "Coffee");
+        assert_eq!(search(&d, "withdrawn").await["total"], 0);
+    }
+
+    #[tokio::test]
+    async fn library_steering_excludes_superseded_interrupted_and_tool_responses() {
+        let home = tempfile::tempdir().unwrap();
+        let d = paired(home.path());
+        let mut j = start(home.path(), "project", json!({"cwd":"/fixture"}));
+        for (turn, reason) in [
+            ("interrupted", "interrupted"),
+            ("tool", "done"),
+            ("steered", "done"),
+            ("corrected", "done"),
+        ] {
+            j.emit("turn_start", json!({"turn_id":turn})).unwrap();
+            j.emit("user", json!({"turn_id":turn,"text":"Which drink?"}))
+                .unwrap();
+            let mut first = json!({"turn_id":turn,"text":"Grape juice","steer_boundary":true});
+            if turn == "tool" {
+                first["tool_calls"] = json!([{"id":"read"}]);
+            }
+            j.emit("assistant", first).unwrap();
+            if matches!(turn, "steered" | "corrected") {
+                j.emit(
+                    "user",
+                    json!({"turn_id":turn,"text":"One word, please.","steer":true}),
+                )
+                .unwrap();
+            }
+            if turn == "corrected" {
+                j.emit("assistant", json!({"turn_id":turn,"text":"Coffee"}))
+                    .unwrap();
+            }
+            j.emit("turn_end", json!({"turn_id":turn,"reason":reason}))
+                .unwrap();
+        }
+        assert_eq!(search(&d, "grape").await["total"], 0);
+        let result = search(&d, "coffee").await;
+        assert_eq!(result["sessions"][0]["turn_id"], "corrected");
+        assert_eq!(result["sessions"][0]["match_role"], "assistant");
     }
 
     #[tokio::test]
@@ -1087,6 +1200,64 @@ mod tests {
         assert_eq!(cache.page(home.path(), first, 1), json!({"stale":true}));
         assert_eq!(cache.reads, 1);
         assert_eq!(cache.search(home.path(), query()).unwrap()["total"], 0);
+    }
+
+    /// Sub-agents report progress into the parent journal many times a second.
+    /// The conversation the user is watching must not leave the list for it.
+    #[test]
+    fn library_keeps_a_conversation_whose_journal_grows_during_the_scan() {
+        let home = tempfile::tempdir().unwrap();
+        let mut j = start(home.path(), "busy", json!({"folderless":true,"cwd":null}));
+        j.emit("user", json!({"text":"Compare the plans"})).unwrap();
+        start(home.path(), "idle", json!({"folderless":true,"cwd":null}))
+            .emit("user", json!({"text":"Another plans question"}))
+            .unwrap();
+        for query in ["", "plans"] {
+            let mut cache = Cache::default();
+            let query = || Query::parse(&json!({"query":query})).unwrap();
+            // Growth between the directory listing and each journal read.
+            let mut j = Journal::open_existing(home.path(), "busy").unwrap();
+            RACE.set(Some(Box::new(move || {
+                j.emit("subagent_progress", json!({"handle":"sub_1"}))
+                    .unwrap();
+            })));
+            let first = cache.scan(home.path(), query().terms).unwrap();
+            assert!(!first.partial);
+            assert_eq!(first.hits.len(), 2);
+            RACE.set(None);
+            // Growth between the scan and the reply.
+            Journal::open_existing(home.path(), "busy")
+                .unwrap()
+                .emit("subagent_progress", json!({"handle":"sub_1"}))
+                .unwrap();
+            let page = cache.page(home.path(), first, 10);
+            assert_eq!(page["total"], 2, "{page}");
+            assert!(page["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["session_id"] == "busy" && row["title"] == "Compare the plans"));
+            // The next scan sees the growth instead of the older projection.
+            let reads = cache.reads;
+            cache.search(home.path(), query()).unwrap();
+            assert_eq!(cache.reads, reads + 1);
+        }
+    }
+
+    #[test]
+    fn library_lists_a_conversation_that_ends_in_an_unfinished_row() {
+        let home = tempfile::tempdir().unwrap();
+        let mut j = start(home.path(), "torn", json!({"folderless":true,"cwd":null}));
+        j.emit("user", json!({"text":"Keep me"})).unwrap();
+        let mut raw = fs::read(j.events_path()).unwrap();
+        raw.extend_from_slice(b"{\"n\":2,\"kind\":\"assist");
+        fs::write(j.events_path(), &raw).unwrap();
+        let page = Cache::default()
+            .search(home.path(), Query::parse(&json!({})).unwrap())
+            .unwrap();
+        assert_eq!(page["sessions"][0]["title"], "Keep me");
+        // Browsing reads the journal. Only its writer may repair it.
+        assert_eq!(fs::read(j.events_path()).unwrap(), raw);
     }
 
     #[test]

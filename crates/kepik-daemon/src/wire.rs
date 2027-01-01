@@ -1,6 +1,7 @@
 //! Wire projection: translating engine events into client-facing frames and
 //! deriving per-session summaries from the journal.
 
+use kepik_core::engine::ObservedUsageTotals;
 use kepik_core::engine_event::PhaseObservation;
 use kepik_core::journal::{Journal, JournalEvent};
 use kepik_core::provider::ProviderEvent;
@@ -94,6 +95,43 @@ pub(crate) fn unix_seconds() -> u64 {
         .unwrap_or_default()
 }
 
+/// Recover only an unexpired wait in the running turn. The replay cursor
+/// can already be past this row. Never copy the service's free-form reason.
+pub(crate) fn active_retry(events: &[JournalEvent]) -> Option<Value> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+    let start = events
+        .iter()
+        .rposition(|r| r.kind() == Some("turn_start"))?;
+    let turn = events[start].get("turn_id")?.as_str()?;
+    let row = events[start + 1..].iter().rev().find(|r| {
+        matches!(
+            r.kind(),
+            Some("retry" | "provider_request" | "turn_end" | "error")
+        )
+    })?;
+    if row.kind() != Some("retry") || row.get("turn_id")?.as_str()? != turn {
+        return None;
+    }
+    let started = std::time::Duration::try_from_secs_f64(row.get("ts")?.as_f64()?).ok()?;
+    let delay = row.get("delay_ms")?.as_u64()?;
+    let left = delay.saturating_sub(u64::try_from(now.checked_sub(started)?.as_millis()).ok()?);
+    if left < 1000 {
+        return None;
+    }
+    let status = row
+        .get("status")
+        .and_then(Value::as_u64)
+        .and_then(|n| u16::try_from(n).ok());
+    let class = kepik_types::provider_retry_class(row.get("class")?.as_str()?, status);
+    // The row names the attempt when it differs from the total of the turn.
+    let attempt = row.get("attempt").or_else(|| row.get("retry"))?.as_u64()?;
+    let mut payload = json!({"turn_id":turn,"class":class,"attempt":attempt,"delay_ms":left});
+    if let Some(status) = status {
+        payload["status"] = json!(status);
+    }
+    Some(payload)
+}
+
 pub(crate) fn session_id_from<'a>(params: &'a Value, method: &str) -> io::Result<&'a str> {
     params
         .get("session_id")
@@ -109,6 +147,7 @@ pub(crate) fn event_to_wire(
     sequence: &Mutex<BTreeMap<String, u64>>,
     turn_id: Option<&str>,
 ) -> Option<WireEvent> {
+    let mut retry_row = None;
     let mut error_row = None;
     let (kind, mut payload) = match event {
         EngineEvent::TurnStarted {
@@ -155,10 +194,20 @@ pub(crate) fn event_to_wire(
         // rides M10 as a recorded deferral. `stream_spool_kind` stays
         // thinking/text/tool/result, so note frames never enter the spool.
         EngineEvent::PlanUpdated(snapshot) => ("todo", snapshot),
-        EngineEvent::ProviderRetry { attempt, delay_ms } => (
-            "provider_retry",
-            json!({"status": 524, "attempt": attempt, "delay_ms": delay_ms}),
-        ),
+        EngineEvent::ProviderRetry {
+            retry_n,
+            class,
+            status,
+            attempt,
+            delay_ms,
+        } => {
+            retry_row = Some(retry_n);
+            let mut payload = json!({"class":class,"attempt":attempt,"delay_ms":delay_ms});
+            if let Some(status) = status {
+                payload["status"] = json!(status);
+            }
+            ("provider_retry", payload)
+        }
         EngineEvent::Note { text } => ("note", json!({"text": text})),
         EngineEvent::ToolCall {
             call_id,
@@ -264,6 +313,10 @@ pub(crate) fn event_to_wire(
                 "source": "engine",
             }),
         ),
+        EngineEvent::SubagentReports { ids, names } => (
+            "subagent_message",
+            json!({"source": "collected", "direction": "received", "ids": ids, "names": names}),
+        ),
         EngineEvent::SubagentMessage {
             group_id,
             from_handle,
@@ -305,6 +358,8 @@ pub(crate) fn event_to_wire(
             request_id,
             turn_id,
             context_n,
+            omitted_input_media_n,
+            input_image_omission,
             model,
             context_window,
             context_usage,
@@ -323,6 +378,15 @@ pub(crate) fn event_to_wire(
             if let Some(window) = context_window {
                 fields.insert("context_window".into(), Value::from(window));
             }
+            if let Some(n) = omitted_input_media_n {
+                fields.insert("omitted_input_media_n".into(), Value::from(n));
+                if let Some(counts) = input_image_omission {
+                    fields.insert(
+                        "input_image_omission".into(),
+                        serde_json::to_value(counts).ok()?,
+                    );
+                }
+            }
             if let Some(usage) = context_usage {
                 let Ok(usage) = serde_json::to_value(usage) else {
                     return None;
@@ -334,6 +398,7 @@ pub(crate) fn event_to_wire(
         EngineEvent::Error {
             message,
             provider_code,
+            http_status,
             stage,
             classification,
             journal_n,
@@ -343,6 +408,9 @@ pub(crate) fn event_to_wire(
                 "stage":stage.as_str(),"classification":classification.as_str()});
             if let Some(code) = provider_code {
                 payload["provider_code"] = json!(code);
+            }
+            if let Some(status) = http_status {
+                payload["http_status"] = json!(status);
             }
             ("error", payload)
         }
@@ -359,22 +427,32 @@ pub(crate) fn event_to_wire(
             }
             ("turn_end", payload)
         }
-        EngineEvent::ThinkingSummaryDelta { request_id, text } => (
-            "thinking",
-            json!({"text": text, "summary": true, "response_id": request_id}),
-        ),
+        EngineEvent::ReasoningDelta {
+            request_id,
+            text,
+            summary,
+            elapsed_ms,
+        } => {
+            if request_id.is_empty() || text.is_empty() {
+                return None;
+            }
+            (
+                "thinking",
+                thinking_payload(&text, &request_id, summary, Some(elapsed_ms)),
+            )
+        }
         // Opaque provider artifacts belong to session continuation only.
         EngineEvent::Provider(ProviderEvent::Artifact(_)) => return None,
-        EngineEvent::Provider(ProviderEvent::FinishMetadata(value)) => {
-            ("finish_metadata", json!({"value": value}))
-        }
+        EngineEvent::Provider(ProviderEvent::FinishMetadata(value)) => (
+            "finish_metadata",
+            json!({"value": public_finish_metadata(&value)}),
+        ),
         EngineEvent::Provider(ProviderEvent::Usage(usage)) => (
             "usage",
             json!({
                 "prompt_tokens": usage.prompt_tokens,
                 "completion_tokens": usage.completion_tokens,
                 "total_tokens": usage.total_tokens,
-                "raw": usage.raw,
             }),
         ),
         EngineEvent::Provider(ProviderEvent::Error(message)) => {
@@ -382,12 +460,16 @@ pub(crate) fn event_to_wire(
         }
         EngineEvent::Provider(_) => return None,
         EngineEvent::DeepThink(dt) => {
+            if dt.kind == "thinking" {
+                return None;
+            }
             let mut payload = if dt.payload.is_object() {
                 dt.payload.clone()
             } else {
                 json!({ "value": dt.payload })
             };
             if let Some(object) = payload.as_object_mut() {
+                object.remove("event");
                 object
                     .entry("phase")
                     .or_insert_with(|| Value::String(dt.phase.clone()));
@@ -431,12 +513,54 @@ pub(crate) fn event_to_wire(
         }
     }
     let mut wire = WireEvent::live(session_id, n, kind, payload);
+    // The socket strips this private fence before delivery. A live
+    // wait must not advance the client's journal cursor.
+    if let Some(row) = retry_row {
+        wire.extra.insert("retry_n".into(), json!(row));
+    }
     // A reconnect can replay the error before its delayed live broadcast.
     // Share its identity without advancing the live consumer's replay cursor.
     if let Some(row) = error_row {
         wire.server_event_id = Some(format!("e_journal_{session_id}_{row}"));
     }
     Some(wire)
+}
+
+// A terminal Chat choice can still contain a delta and opaque artifacts.
+fn public_finish_metadata(value: &Value) -> Value {
+    let mut fields = Map::new();
+    for key in ["finish_reason", "stop_reason", "finishReason", "status"] {
+        if let Some(reason) = value[key].as_str() {
+            fields.insert(key.into(), reason.into());
+        }
+    }
+    Value::Object(fields)
+}
+
+fn thinking_payload(text: &str, request: &str, summary: bool, elapsed_ms: Option<u64>) -> Value {
+    let mut payload = json!({"text":text,"response_id":request,"summary":summary});
+    if !summary {
+        payload["reasoning"] = "raw".into();
+    }
+    if let Some(ms) = elapsed_ms {
+        payload["elapsed_ms"] = ms.into();
+    }
+    payload
+}
+
+// Old spools wrote false even when the provider never marked the delta.
+// Validate before coalescing so an unmarked fragment cannot join a raw one.
+fn display_reasoning(payload: &Value) -> Option<(&str, &str, bool, Option<u64>)> {
+    let summary = payload["summary"].as_bool()?;
+    if !summary && payload["reasoning"] != "raw" {
+        return None;
+    }
+    Some((
+        payload["text"].as_str().filter(|s| !s.is_empty())?,
+        payload["response_id"].as_str().filter(|s| !s.is_empty())?,
+        summary,
+        payload["elapsed_ms"].as_u64(),
+    ))
 }
 
 /// F6a4 — the provider attempt that is CURRENT at attach time, projected from
@@ -528,7 +652,7 @@ const STREAM_SPOOL_COALESCE_INTERVAL: std::time::Duration = std::time::Duration:
 const STREAM_SPOOL_COALESCE_BYTES: usize = 2048;
 
 enum SpoolCommand {
-    Event(Box<WireEvent>),
+    Event(Box<WireEvent>, Option<u64>),
     Flush(Option<std::sync::mpsc::SyncSender<()>>),
 }
 
@@ -537,10 +661,56 @@ struct PendingStreamDelta {
     event: String,
     event_n: Option<u64>,
     turn_id: Option<String>,
+    provider_request_n: Option<u64>,
     response_id: Option<String>,
     summary: bool,
+    elapsed_ms: Option<u64>,
     text: String,
     first_at: std::time::Instant,
+}
+
+type SpoolSender = std::sync::mpsc::Sender<SpoolCommand>;
+
+/// Spools of the running turns, by conversation. Weak: a finished turn must
+/// still be able to close its channel.
+#[derive(Clone, Default)]
+pub(crate) struct RunningStreams(
+    std::sync::Arc<Mutex<BTreeMap<String, std::sync::Weak<SpoolSender>>>>,
+);
+
+impl RunningStreams {
+    /// Write the text already sent to clients before a new client reads the
+    /// journal. Without this, the last words before it opened are in neither.
+    pub(crate) fn flush(&self, session_id: &str) {
+        let Some(tx) = self
+            .0
+            .lock()
+            .expect("running stream lock poisoned")
+            .get(session_id)
+            .and_then(std::sync::Weak::upgrade)
+        else {
+            return;
+        };
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        if tx.send(SpoolCommand::Flush(Some(done_tx))).is_ok() {
+            drop(tx);
+            // A stuck disk must not block opening the conversation.
+            let _ = done_rx.recv_timeout(std::time::Duration::from_secs(1));
+        }
+    }
+}
+
+/// Newest text or reasoning a snapshot holds. The same words still waiting in
+/// the live channel must not be sent again. Other events carry exact ids.
+pub(crate) fn streamed_through(result: Option<&Value>) -> u64 {
+    result
+        .and_then(|result| result["live_tail"].as_array())
+        .into_iter()
+        .flatten()
+        .filter(|row| matches!(row["event"].as_str(), Some("text" | "thinking")))
+        .filter_map(|row| row["event_n"].as_u64())
+        .max()
+        .unwrap_or_default()
 }
 
 /// Per-turn non-blocking stream-spool coalescer.
@@ -553,8 +723,10 @@ struct PendingStreamDelta {
 pub(crate) struct StreamSpooler {
     kepik_home: std::path::PathBuf,
     session_id: String,
-    tx: Option<std::sync::mpsc::Sender<SpoolCommand>>,
+    running: RunningStreams,
+    tx: Option<std::sync::Arc<SpoolSender>>,
     worker: Option<tokio::task::JoinHandle<()>>,
+    provider_request_n: Option<u64>,
 }
 
 impl StreamSpooler {
@@ -565,12 +737,19 @@ impl StreamSpooler {
         Self {
             kepik_home: kepik_home.into(),
             session_id: session_id.into(),
+            running: RunningStreams::default(),
             tx: None,
             worker: None,
+            provider_request_n: None,
         }
     }
 
-    fn ensure_worker(&mut self) -> &std::sync::mpsc::Sender<SpoolCommand> {
+    pub(crate) fn listed_in(mut self, running: &RunningStreams) -> Self {
+        self.running = running.clone();
+        self
+    }
+
+    fn ensure_worker(&mut self) -> &SpoolSender {
         if self.tx.is_none() {
             let (tx, rx) = std::sync::mpsc::channel();
             let kepik_home = self.kepik_home.clone();
@@ -578,6 +757,12 @@ impl StreamSpooler {
             let worker = tokio::task::spawn_blocking(move || {
                 run_stream_spool_worker(&kepik_home, &session_id, rx);
             });
+            let tx = std::sync::Arc::new(tx);
+            self.running
+                .0
+                .lock()
+                .expect("running stream lock poisoned")
+                .insert(self.session_id.clone(), std::sync::Arc::downgrade(&tx));
             self.tx = Some(tx);
             self.worker = Some(worker);
         }
@@ -587,14 +772,18 @@ impl StreamSpooler {
     }
 
     pub(crate) fn record(&mut self, wire: &WireEvent) {
-        if stream_spool_kind(&wire.event).is_some() {
+        if wire.event == "provider_request" {
+            self.provider_request_n = wire.payload.get("context_n").and_then(Value::as_u64);
+        } else if stream_spool_kind(&wire.event).is_some() {
+            let attempt = self.provider_request_n;
             let _ = self
                 .ensure_worker()
-                .send(SpoolCommand::Event(Box::new(wire.clone())));
+                .send(SpoolCommand::Event(Box::new(wire.clone()), attempt));
         } else if matches!(
             wire.event.as_str(),
             "assistant_committed" | "turn_start" | "turn_end" | "error"
         ) {
+            self.provider_request_n = None;
             self.flush_hint();
         }
     }
@@ -615,7 +804,15 @@ impl StreamSpooler {
     }
 
     pub(crate) async fn finish(mut self) {
-        drop(self.tx.take());
+        if let Some(tx) = self.tx.take() {
+            let mut running = self.running.0.lock().expect("running stream lock poisoned");
+            if running
+                .get(&self.session_id)
+                .is_some_and(|listed| std::ptr::eq(listed.as_ptr(), std::sync::Arc::as_ptr(&tx)))
+            {
+                running.remove(&self.session_id);
+            }
+        }
         if let Some(worker) = self.worker.take() {
             let _ = worker.await;
         }
@@ -634,16 +831,8 @@ fn flush_pending_stream_delta(
     let Some(journal) = open_spool_journal(kepik_home, session_id, journal) else {
         return;
     };
-    let payload = if delta.kind == "stream_thinking" {
-        let mut object = json!({
-            "text": delta.text,
-            "summary": delta.summary,
-            "response_id": delta.response_id.unwrap_or_default(),
-        });
-        if let Some(turn_id) = &delta.turn_id {
-            object["turn_id"] = Value::String(turn_id.clone());
-        }
-        object
+    let payload = if let Some(request) = &delta.response_id {
+        thinking_payload(&delta.text, request, delta.summary, delta.elapsed_ms)
     } else {
         let mut object = json!({ "text": delta.text });
         if let Some(turn_id) = &delta.turn_id {
@@ -651,15 +840,19 @@ fn flush_pending_stream_delta(
         }
         object
     };
-    let _ = journal.emit_volatile(
-        delta.kind,
-        json!({
-            "event": delta.event,
-            "event_n": delta.event_n,
-            "turn_id": delta.turn_id,
-            "payload": payload,
-        }),
-    );
+    let mut fields = json!({
+        "event": delta.event,
+        "event_n": delta.event_n,
+        "turn_id": delta.turn_id,
+        "payload": payload,
+    });
+    if let Some(n) = delta
+        .provider_request_n
+        .filter(|_| delta.kind == "stream_text")
+    {
+        fields["provider_request_n"] = json!(n);
+    }
+    let _ = journal.emit_volatile(delta.kind, fields);
 }
 
 fn open_spool_journal<'a>(
@@ -713,68 +906,72 @@ fn run_stream_spool_worker(
                     let _ = ack.send(());
                 }
             }
-            SpoolCommand::Event(wire) => {
+            SpoolCommand::Event(wire, provider_request_n) => {
                 let Some(kind) = stream_spool_kind(&wire.event) else {
                     continue;
                 };
                 if matches!(kind, "stream_text" | "stream_thinking") {
-                    if let Some(text) = wire.payload.get("text").and_then(Value::as_str) {
-                        let response_id = wire
-                            .payload
-                            .get("response_id")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned);
-                        let summary = wire
-                            .payload
-                            .get("summary")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
-                        let matches_pending = pending.as_ref().is_some_and(|current| {
-                            current.kind == kind
-                                && current.turn_id == wire.turn_id
-                                && current.response_id == response_id
-                                && current.summary == summary
-                        });
-                        if !matches_pending {
-                            flush_pending_stream_delta(
-                                kepik_home,
-                                session_id,
-                                &mut journal,
-                                &mut pending,
-                            );
-                        }
-                        let flush_now = match pending.as_mut() {
-                            Some(current) => {
-                                current.text.push_str(text);
-                                current.event_n = wire.event_n;
-                                current.text.len() >= STREAM_SPOOL_COALESCE_BYTES
-                                    || current.first_at.elapsed() >= STREAM_SPOOL_COALESCE_INTERVAL
-                            }
-                            None => {
-                                let immediate = text.len() >= STREAM_SPOOL_COALESCE_BYTES;
-                                pending = Some(PendingStreamDelta {
-                                    kind,
-                                    event: wire.event.clone(),
-                                    event_n: wire.event_n,
-                                    turn_id: wire.turn_id.clone(),
-                                    response_id,
-                                    summary,
-                                    text: text.to_owned(),
-                                    first_at: std::time::Instant::now(),
-                                });
-                                immediate
-                            }
+                    let (text, response_id, summary, elapsed_ms) = if kind == "stream_thinking" {
+                        let Some((text, request, summary, ms)) = display_reasoning(&wire.payload)
+                        else {
+                            continue;
                         };
-                        if flush_now {
-                            flush_pending_stream_delta(
-                                kepik_home,
-                                session_id,
-                                &mut journal,
-                                &mut pending,
-                            );
-                        }
-                        continue;
+                        (text, Some(request), summary, ms)
+                    } else {
+                        let Some(text) = wire.payload["text"].as_str() else {
+                            continue;
+                        };
+                        (text, None, false, None)
+                    };
+                    let matches_pending = pending.as_ref().is_some_and(|current| {
+                        current.kind == kind
+                            && current.turn_id == wire.turn_id
+                            && current.provider_request_n == provider_request_n
+                            && current.response_id.as_deref() == response_id
+                            && current.summary == summary
+                    });
+                    if !matches_pending {
+                        flush_pending_stream_delta(
+                            kepik_home,
+                            session_id,
+                            &mut journal,
+                            &mut pending,
+                        );
                     }
+                    let flush_now = match pending.as_mut() {
+                        Some(current) => {
+                            current.text.push_str(text);
+                            current.event_n = wire.event_n;
+                            current.elapsed_ms = elapsed_ms.or(current.elapsed_ms);
+                            current.text.len() >= STREAM_SPOOL_COALESCE_BYTES
+                                || current.first_at.elapsed() >= STREAM_SPOOL_COALESCE_INTERVAL
+                        }
+                        None => {
+                            let immediate = text.len() >= STREAM_SPOOL_COALESCE_BYTES;
+                            pending = Some(PendingStreamDelta {
+                                kind,
+                                event: wire.event.clone(),
+                                event_n: wire.event_n,
+                                turn_id: wire.turn_id.clone(),
+                                provider_request_n,
+                                response_id: response_id.map(str::to_owned),
+                                summary,
+                                elapsed_ms,
+                                text: text.to_owned(),
+                                first_at: std::time::Instant::now(),
+                            });
+                            immediate
+                        }
+                    };
+                    if flush_now {
+                        flush_pending_stream_delta(
+                            kepik_home,
+                            session_id,
+                            &mut journal,
+                            &mut pending,
+                        );
+                    }
+                    continue;
                 }
                 flush_pending_stream_delta(kepik_home, session_id, &mut journal, &mut pending);
                 if let Some(j) = open_spool_journal(kepik_home, session_id, &mut journal) {
@@ -825,18 +1022,16 @@ fn project_spooled_outcome(payload: &mut Value, unverified: &BTreeSet<u64>) {
 
 /// Keep one identity across broadcast, reconnect and history replay.
 /// Never trust old untyped provider reasoning, signatures or opaque artifacts.
-pub(crate) fn public_summary(session_id: &str, event: &JournalEvent) -> Option<WireEvent> {
-    let p = event.get("payload")?;
-    if event.get("event")?.as_str()? != "thinking" || p["summary"] != true {
+pub(crate) fn public_reasoning(session_id: &str, event: &JournalEvent) -> Option<WireEvent> {
+    if event.get("event")?.as_str()? != "thinking" {
         return None;
     }
-    let text = p["text"].as_str().filter(|s| !s.is_empty())?;
-    let request = p["response_id"].as_str().filter(|s| !s.is_empty())?;
+    let (text, request, summary, elapsed_ms) = display_reasoning(event.get("payload")?)?;
     let mut frame = WireEvent::live(
         session_id,
         event.get("event_n")?.as_u64()?,
         "thinking",
-        json!({"summary":true,"text":text,"response_id":request}),
+        thinking_payload(text, request, summary, elapsed_ms),
     );
     frame.journal_n = event.n();
     frame.turn_id = event
@@ -844,6 +1039,67 @@ pub(crate) fn public_summary(session_id: &str, event: &JournalEvent) -> Option<W
         .and_then(Value::as_str)
         .map(str::to_owned);
     Some(frame)
+}
+
+// Assistant rows also carry private continuation data. Only the transcript,
+// call identities and typed observations belong in a client replay.
+pub(crate) fn project_assistant(payload: &mut Map<String, Value>) {
+    // Plain transcript rows predate provider metadata and can carry string
+    // annotations. Once a row has provider fields, project only known values.
+    let plain = !payload.keys().any(|key| {
+        let lower = key.to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "request_id" | "usage" | "finish_metadata" | "tool_calls" | "raw" | "data" | "analysis"
+        ) || [
+            "thinking",
+            "thought",
+            "reasoning",
+            "signature",
+            "encrypted",
+            "opaque",
+            "artifact",
+            "redacted",
+            "provider",
+        ]
+        .iter()
+        .any(|field| lower.contains(field))
+    });
+    payload.retain(|key, value| match key.as_str() {
+        "text" | "turn_id" | "request_id" => value.is_string(),
+        "partial" | "interrupted" | "steer_boundary" | "honesty_qualified" => value.is_boolean(),
+        "tool_calls" => {
+            let Some(calls) = value.as_array_mut() else {
+                return false;
+            };
+            calls.retain_mut(|call| {
+                let Some(fields) = call.as_object_mut() else {
+                    return false;
+                };
+                fields.retain(|k, v| matches!(k.as_str(), "id" | "name") && v.is_string());
+                !fields.is_empty()
+            });
+            true
+        }
+        "usage" => {
+            let Some(usage) = value.as_object_mut() else {
+                return false;
+            };
+            usage.retain(|k, v| {
+                matches!(
+                    k.as_str(),
+                    "prompt_tokens" | "completion_tokens" | "total_tokens"
+                ) && v.is_u64()
+            });
+            true
+        }
+        "finish_metadata" => {
+            *value = public_finish_metadata(value);
+            true
+        }
+        "session" | "session_id" | "payload" | "event_id" | "summary" | "response_id" => false,
+        _ => plain && value.is_string(),
+    });
 }
 
 /// Produce transcript frames without altering the raw journal or history RPC.
@@ -864,7 +1120,7 @@ pub(crate) fn journal_replay(
             }
             let kind = event.kind()?;
             if kind == "stream_thinking" {
-                let mut frame = public_summary(session_id, &event)?;
+                let mut frame = public_reasoning(session_id, &event)?;
                 if replayed {
                     frame.payload["replayed"] = Value::Bool(true);
                 }
@@ -873,15 +1129,17 @@ pub(crate) fn journal_replay(
             // Replay uses assistant/action/tool_result. Only the open tail
             // flattens transport copies. Forwarding a wrapper here would
             // expose its inner event name without the inner call identity.
-            if STREAM_SPOOL
-                .iter()
-                .any(|&(name, spool)| kind == spool || kind == name)
+            if kind == "artifact"
+                || STREAM_SPOOL
+                    .iter()
+                    .any(|&(name, spool)| kind == spool || kind == name)
             {
                 return None;
             }
             let kind = kind.to_owned();
             let mut payload = event.fields;
-            payload.retain(|key, _| !matches!(key.as_str(), "n" | "ts" | "kind"));
+            // A flat payload cannot rename an ordinary row to "thinking".
+            payload.retain(|key, _| !matches!(key.as_str(), "n" | "ts" | "kind" | "event"));
             if kind == "user" && payload.contains_key("attachments") {
                 // Clients fetch bounded previews on demand. A reconnect must
                 // not duplicate every original image and provider excerpt.
@@ -889,8 +1147,17 @@ pub(crate) fn journal_replay(
                 payload.remove("provider_text");
             }
             if kind == "assistant" {
-                payload.remove("thinking");
-                payload.remove("thinking_signature");
+                project_assistant(&mut payload);
+            }
+            if kind == "subagent_message" && payload.get("source") == Some(&json!("collected")) {
+                // The reports are model input. Clients get the same short
+                // notice as live and open an agent to read its report.
+                payload.retain(|key, _| {
+                    matches!(
+                        key.as_str(),
+                        "source" | "direction" | "ids" | "names" | "turn_id"
+                    )
+                });
             }
             if kind == "tool_result" && unverified.contains(&n) {
                 set_unverified_outcome(&mut payload);
@@ -901,6 +1168,45 @@ pub(crate) fn journal_replay(
             Some(WireEvent::new(session_id, n, kind, Value::Object(payload)))
         })
         .collect()
+}
+
+/// Only retire a draft once its exact request failed and the same turn
+/// started another attempt. The journal writer can flush late, so stream
+/// position alone cannot identify the attempt. Preserve old untagged text,
+/// previous successful tool steps and partial text while waiting for retry.
+fn superseded_text_requests(events: &[JournalEvent], turn: &str) -> BTreeSet<u64> {
+    let mut retired = BTreeSet::new();
+    let mut active = None;
+    let mut failed = false;
+    for row in events {
+        if row.get("turn_id").and_then(Value::as_str) != Some(turn) {
+            continue;
+        }
+        let request = row
+            .get("request_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        match row.kind() {
+            Some("provider_request") => {
+                if let (Some((prior, n)), Some(next)) = (active, request) {
+                    if failed && prior != next {
+                        retired.insert(n);
+                    }
+                }
+                active = request.zip(row.n());
+                failed = false;
+            }
+            Some("provider_error") if active.is_some_and(|(id, _)| Some(id) == request) => {
+                failed = true;
+            }
+            Some("provider_done" | "assistant") => {
+                active = None;
+                failed = false;
+            }
+            _ => {}
+        }
+    }
+    retired
 }
 
 pub(crate) fn durable_live_tail(
@@ -920,12 +1226,28 @@ pub(crate) fn durable_live_tail(
     {
         return Vec::new();
     }
-    events[last_turn_start + 1..]
-        .iter()
+    let turn = events[last_turn_start]
+        .get("turn_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let open = &events[last_turn_start + 1..];
+    let retired = turn
+        .map(|id| superseded_text_requests(open, id))
+        .unwrap_or_default();
+    open.iter()
         .filter_map(|event| {
             let kind = event.kind()?;
+            if kind == "stream_text"
+                && event.get("turn_id").and_then(Value::as_str) == turn
+                && event
+                    .get("provider_request_n")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|n| retired.contains(&n))
+            {
+                return None;
+            }
             if kind == "stream_thinking" {
-                return public_summary(session_id, event);
+                return public_reasoning(session_id, event);
             }
             let event_name = event.get("event")?.as_str()?;
             if stream_spool_kind(event_name)? != kind {
@@ -933,6 +1255,7 @@ pub(crate) fn durable_live_tail(
             }
             let n = event.n()?;
             let mut payload = event.get("payload")?.clone();
+            payload.as_object_mut()?.remove("event");
             if kind == "stream_result" {
                 project_spooled_outcome(&mut payload, unverified);
             }
@@ -965,6 +1288,14 @@ pub(crate) fn with_composer(mut payload: Value, composer: Option<&ComposerMetada
         payload["composer"] = json!(composer);
     }
     payload
+}
+
+/// A session total replaces any earlier snapshot, including after Play.
+/// Preserve partial coverage even when no token count was reported.
+pub(crate) fn set_session_usage(payload: &mut Value, usage: ObservedUsageTotals) {
+    if usage.attempts > 0 || usage.requests > 0 {
+        payload["session_usage"] = json!(usage);
+    }
 }
 
 pub(crate) fn attach_result(
@@ -1810,6 +2141,10 @@ pub(crate) fn wire_to_deepthink_event(wire: &WireEvent) -> io::Result<Option<Dee
 }
 
 #[cfg(test)]
+#[path = "wire/reasoning_tests.rs"]
+mod reasoning_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1899,6 +2234,54 @@ mod tests {
             assert!(
                 event_to_wire("s", observation(phase), &sequence, None).is_none(),
                 "{phase:?} selects no wire frame"
+            );
+        }
+    }
+
+    #[test]
+    fn open_tail_retracts_only_the_confirmed_superseded_request() {
+        let row = |fields: Value| JournalEvent {
+            fields: fields.as_object().unwrap().clone(),
+        };
+        let mut rows = vec![
+            row(json!({"n":0,"kind":"turn_start","turn_id":"t"})),
+            row(json!({"n":1,"kind":"provider_request","turn_id":"t","request_id":"intro"})),
+            row(
+                json!({"n":2,"kind":"stream_text","turn_id":"t","provider_request_n":1,"event":"text","payload":{"text":"Intro."}}),
+            ),
+            row(json!({"n":3,"kind":"provider_done","turn_id":"t","request_id":"intro"})),
+            row(json!({"n":4,"kind":"provider_request","turn_id":"t","request_id":"a"})),
+            row(
+                json!({"n":5,"kind":"stream_text","turn_id":"t","provider_request_n":4,"event":"text","payload":{"text":"Interrupted."}}),
+            ),
+            row(json!({"n":6,"kind":"provider_error","turn_id":"t","request_id":"a"})),
+            row(json!({"n":7,"kind":"retry","turn_id":"t"})),
+        ];
+        let tail = |events: &[JournalEvent]| {
+            durable_live_tail("s", events, &BTreeSet::new())
+                .into_iter()
+                .map(|wire| wire.payload["text"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(tail(&rows), ["Intro.", "Interrupted."]);
+        rows.extend([
+            row(json!({"n":8,"kind":"provider_request","turn_id":"t","request_id":"b"})),
+            row(json!({"n":9,"kind":"stream_text","turn_id":"t","provider_request_n":4,"event":"text","payload":{"text":"Late."}})),
+            row(json!({"n":10,"kind":"stream_text","turn_id":"t","event":"text","payload":{"text":"Legacy."}})),
+            row(json!({"n":11,"kind":"stream_text","turn_id":"t","provider_request_n":8,"event":"text","payload":{"text":"New."}})),
+        ]);
+        assert_eq!(tail(&rows), ["Intro.", "Legacy.", "New."]);
+        for (i, key, value) in [
+            (6, "request_id", "unknown"),
+            (6, "kind", "provider_done"),
+            (8, "turn_id", "other"),
+            (8, "request_id", "a"),
+        ] {
+            let mut unrelated = rows.clone();
+            unrelated[i].fields.insert(key.into(), json!(value));
+            assert_eq!(
+                tail(&unrelated),
+                ["Intro.", "Interrupted.", "Late.", "Legacy.", "New."]
             );
         }
     }
@@ -1994,7 +2377,7 @@ mod tests {
     }
 
     #[test]
-    fn thinking_wire_projects_only_request_bound_summaries() {
+    fn thinking_wire_projects_only_request_bound_reasoning() {
         let sequence = Mutex::new(BTreeMap::new());
         let raw = EngineEvent::Provider(ProviderEvent::Thinking {
             text: "Unmarked provider reasoning".into(),
@@ -2002,15 +2385,17 @@ mod tests {
             summary: false,
         });
         assert!(event_to_wire("s", raw, &sequence, Some("t1")).is_none());
-        let summary = EngineEvent::ThinkingSummaryDelta {
+        let summary = EngineEvent::ReasoningDelta {
             request_id: "r2".into(),
             text: "Provider summary".into(),
+            summary: true,
+            elapsed_ms: 1200,
         };
         let wire = event_to_wire("s", summary, &sequence, Some("t1")).unwrap();
         assert_eq!(wire.event, "thinking");
         assert_eq!(
             wire.payload,
-            json!({"text":"Provider summary","summary":true,"response_id":"r2","turn_id":"t1"})
+            json!({"text":"Provider summary","summary":true,"response_id":"r2","turn_id":"t1","elapsed_ms":1200})
         );
         assert_eq!(stream_spool_kind(&wire.event), Some("stream_thinking"));
     }
@@ -2131,6 +2516,7 @@ mod tests {
             EngineEvent::Error {
                 message: "projection failed".into(),
                 provider_code: None,
+                http_status: None,
                 stage: ErrorStage::ContextSpine,
                 classification: ErrorClassification::Engine,
                 journal_n: Some(57),
@@ -2160,11 +2546,37 @@ mod tests {
     }
 
     #[test]
+    fn a_reattached_wait_shows_the_attempt_of_its_own_request() {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        for (attempt, shown) in [(None, 3), (Some(1), 1)] {
+            let mut retry = json!({"n":2,"kind":"retry","ts":ts,"turn_id":"t",
+                "class":"transport","retry":3,"delay_ms":60_000});
+            if let Some(attempt) = attempt {
+                retry["attempt"] = json!(attempt);
+            }
+            let rows = [
+                json!({"n":1,"kind":"turn_start","ts":ts,"turn_id":"t"}),
+                retry,
+            ]
+            .map(|row| JournalEvent {
+                fields: row.as_object().unwrap().clone(),
+            });
+            assert_eq!(active_retry(&rows).unwrap()["attempt"], shown);
+        }
+    }
+
+    #[test]
     fn provider_retry_is_live_and_scoped_to_the_turn() {
         let sequence = Mutex::new(BTreeMap::new());
         let wire = event_to_wire(
             "s",
             EngineEvent::ProviderRetry {
+                retry_n: 22,
+                class: "timeout",
+                status: Some(524),
                 attempt: 9,
                 delay_ms: 16000,
             },
@@ -2175,10 +2587,28 @@ mod tests {
         assert_eq!(wire.event, "provider_retry");
         assert_eq!(
             wire.payload,
-            json!({"status":524,"attempt":9,"delay_ms":16000,"turn_id":"turn-7"})
+            json!({"status":524,"class":"timeout","attempt":9,"delay_ms":16000,"turn_id":"turn-7"})
         );
         assert!(wire.journal_n.is_none());
+        assert_eq!(wire.extra["retry_n"], 22);
         assert_eq!(stream_spool_kind("provider_retry"), None);
+        let offline = event_to_wire(
+            "s",
+            EngineEvent::ProviderRetry {
+                retry_n: 23,
+                class: "transport",
+                status: None,
+                attempt: 1,
+                delay_ms: 1000,
+            },
+            &sequence,
+            Some("turn-8"),
+        )
+        .unwrap();
+        assert_eq!(
+            offline.payload,
+            json!({"class":"transport","attempt":1,"delay_ms":1000,"turn_id":"turn-8"})
+        );
     }
 
     #[test]
@@ -2572,6 +3002,42 @@ mod tests {
         assert_eq!(wire.payload["turn_id"], "turn-1");
         assert_eq!(wire.payload["falsifier_id"], "craf-1");
         assert_eq!(stream_spool_kind(&wire.event), None);
+    }
+
+    #[tokio::test]
+    async fn stream_spooler_keeps_coalescing_within_one_request() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let mut journal =
+            Journal::create_session(root.path(), "spool", workspace.path(), None, "m").unwrap();
+        journal.emit("turn_start", json!({"turn_id":"t"})).unwrap();
+        let mut spooler = StreamSpooler::new(root.path(), "spool");
+        for (n, part) in [(1, "Old."), (3, "New.")] {
+            spooler.record(&WireEvent::live(
+                "spool",
+                n,
+                "provider_request",
+                json!({"turn_id":"t","context_n":n,"request_id":format!("r{n}")}),
+            ));
+            let mut text =
+                WireEvent::live("spool", n + 1, "text", json!({"text":part,"turn_id":"t"}));
+            text.turn_id = Some("t".into());
+            spooler.record(&text);
+        }
+        spooler.finish().await;
+        let reopened = Journal::open_existing(root.path(), "spool").unwrap();
+        let chunks = reopened
+            .events()
+            .iter()
+            .filter(|row| row.kind() == Some("stream_text"))
+            .map(|row| {
+                (
+                    row.get("provider_request_n").and_then(Value::as_u64),
+                    row.get("payload").unwrap()["text"].as_str().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(chunks, [(Some(1), "Old."), (Some(3), "New.")]);
     }
 
     #[tokio::test]

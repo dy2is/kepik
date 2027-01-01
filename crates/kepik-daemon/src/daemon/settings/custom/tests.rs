@@ -212,6 +212,12 @@ async fn custom_provider_edits_preserve_same_address_and_never_forward_old_keys_
     });
     let saved = save(&d, &preview(&d, &base, key, "First").await, key).await;
     let id = saved["saved_provider"].as_str().unwrap();
+    rpc(
+        &d,
+        json!({"op":"set_model_override","provider":id,"model":"chat","override":{"vision":true}}),
+    )
+    .await
+    .unwrap();
     let old_rev = &custom_row(&saved, id)["revision"];
     let mut edit = json!({"op":"preview_provider","provider":id,"base_url":base,"label":"Renamed","revision":old_rev,"manual":["manual-id"]});
     let pre = rpc(&d, edit.clone()).await.unwrap();
@@ -222,6 +228,7 @@ async fn custom_provider_edits_preserve_same_address_and_never_forward_old_keys_
     assert_eq!(pre["replace"], false);
     let renamed = save(&d, &pre, "").await;
     assert_eq!(renamed["saved_provider"], id);
+    assert_eq!(renamed["overrides"][id]["chat"]["vision"], true);
     assert_eq!(renamed["profiles"][id], saved["profiles"][id]);
     assert!(rpc(
         &d,
@@ -240,6 +247,11 @@ async fn custom_provider_edits_preserve_same_address_and_never_forward_old_keys_
     let changed = rpc(&d, confirm).await.unwrap();
     let replacement = changed["saved_provider"].as_str().unwrap();
     assert_ne!(id, replacement);
+    assert_eq!(changed["overrides"], json!({}));
+    assert_eq!(
+        changed["notice"],
+        "Provider saved. The old model settings were removed."
+    );
     assert!(changed["profiles"][id].is_null());
     assert_eq!(custom_row(&changed, replacement)["anonymous"], true);
     let meta = json!({"connection":id});
@@ -256,6 +268,46 @@ async fn custom_provider_edits_preserve_same_address_and_never_forward_old_keys_
     assert!(d
         .selected_client("new", meta.as_object().unwrap(), "chat")
         .is_err());
+    service.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_replacement_that_brings_its_own_model_settings_does_not_say_they_were_removed() {
+    let root = tempfile::tempdir().unwrap();
+    let d = paired(root.path());
+    let (base, old) = fixture().await;
+    let (target, new) = fixture().await;
+    let (key, new_key) = ("synthetic-old-key", "synthetic-new-key");
+    let service = tokio::spawn(async move {
+        for (listener, key) in [(&old, key), (&new, new_key)] {
+            list(listener, key, json!([{"id":"chat"}])).await;
+            not_found(listener, "chat", key).await;
+        }
+    });
+    let own = json!({"chat":{"vision":true}});
+    let first = preview(&d, &base, key, "First").await;
+    let mut request = json!({"op":"save_provider","preview_id":first["preview_id"],
+        "key":key,"overrides":own});
+    let saved = rpc(&d, request.clone()).await.unwrap();
+    let id = saved["saved_provider"].as_str().unwrap();
+    let next = rpc(
+        &d,
+        json!({"op":"preview_provider","provider":id,"base_url":target,"label":"Second",
+            "key":new_key,"revision":custom_row(&saved, id)["revision"]}),
+    )
+    .await
+    .unwrap();
+    request["preview_id"] = next["preview_id"].clone();
+    request["key"] = json!(new_key);
+    request["replace"] = json!(true);
+    let changed = rpc(&d, request).await.unwrap();
+    let replacement = changed["saved_provider"].as_str().unwrap();
+    assert_ne!(id, replacement);
+    assert_eq!(changed["overrides"], json!({replacement: own}));
+    assert_eq!(
+        changed["notice"],
+        "Provider saved. Choose a model or add another key."
+    );
     service.await.unwrap();
 }
 
@@ -309,12 +361,15 @@ async fn custom_provider_refresh_retains_remote_models_during_a_manual_fallback_
             .await;
             not_found(&listener, "listed", key).await;
         }
-        for _ in 0..2 {
+        for status in [403, 401, 403].into_iter().chain([503; 8]) {
             let (mut socket, _) = read_request(&listener, "GET /gateway/v4/models", key).await;
             socket
                 .get_mut()
                 .write_all(
-                    b"HTTP/1.1 503 Offline\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    format!(
+                        "HTTP/1.1 {status} Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .as_bytes(),
                 )
                 .await
                 .unwrap();
@@ -335,6 +390,46 @@ async fn custom_provider_refresh_retains_remote_models_during_a_manual_fallback_
     let open = rpc(&d, request.clone()).await.unwrap();
     assert_eq!(open["models"][0]["context_length"], 4096);
     assert_eq!(open["models"][1]["id"], "manual");
+    let id = provider.as_str().unwrap();
+    let original = Instant::now() - MODEL_SELECTION_TTL / 2;
+    d.settings
+        .catalog
+        .lock()
+        .unwrap()
+        .values_mut()
+        .find(|c| c.provider == id)
+        .unwrap()
+        .created = original;
+    for denied_request in [
+        request.clone(),
+        json!({"op":"connect","provider":provider,"refresh":true,"prefer_provider":true}),
+        json!({"op":"connect","provider":provider,"refresh":true,
+               "manual_reload":true,"prefer_provider":true}),
+    ] {
+        let denied = rpc(&d, denied_request).await.unwrap_err();
+        assert_eq!(
+            denied.to_string(),
+            "Access denied. Check the key and server."
+        );
+    }
+    let reopened = rpc(&d, request.clone()).await.unwrap();
+    assert_eq!(reopened["models"], open["models"]);
+    assert_eq!(reopened["stale"], true);
+    assert_eq!(reopened["partial"], true);
+    // The terminal replaces its account state with the whole reply.
+    assert_eq!(custom_row(&reopened, id), custom_row(&open, id));
+    assert_eq!(reopened["profiles"], open["profiles"]);
+    assert_eq!(d.settings.cached_context_window(id, "listed"), Some(4096));
+    assert!(d.has_cached_catalog_model(id, "listed").unwrap());
+    // Typing an ID before the outage cannot erase the remote list.
+    let mut typed = request.clone();
+    typed["model"] = json!("typed-id");
+    rpc(&d, typed).await.unwrap();
+    assert!(!d.has_cached_catalog_model(id, "listed").unwrap());
+    let reopened = rpc(&d, request.clone()).await.unwrap();
+    assert_eq!(reopened["models"], open["models"]);
+    assert_eq!(d.settings.cached_context_window(id, "listed"), Some(4096));
+    assert!(d.has_cached_catalog_model(id, "listed").unwrap());
     request["refresh"] = json!(true);
     for reload in [false, true] {
         request["manual_reload"] = json!(reload);
@@ -350,11 +445,130 @@ async fn custom_provider_refresh_retains_remote_models_during_a_manual_fallback_
             "listed"
         );
     }
+    request["prefer_provider"] = json!(true);
+    for reload in [false, true] {
+        request["manual_reload"] = json!(reload);
+        let stale = rpc(&d, request.clone()).await.unwrap();
+        assert_eq!(stale["stale"], true);
+        assert_eq!(stale["models"], open["models"]);
+    }
+    {
+        let mut catalog = d.settings.catalog.lock().unwrap();
+        let previous = catalog
+            .values_mut()
+            .find(|c| c.provider == provider.as_str().unwrap())
+            .unwrap();
+        assert_eq!(previous.created, original);
+        previous.created = Instant::now() - MODEL_SELECTION_TTL;
+    }
+    let expired = rpc(&d, request.clone()).await.unwrap_err();
+    assert_eq!(expired.to_string(), "Refresh failed. Try again.");
+    assert!(!d
+        .has_cached_catalog_model(provider.as_str().unwrap(), "listed")
+        .unwrap());
+    let fallback = rpc(&d, json!({"op":"connect","provider":provider}))
+        .await
+        .unwrap();
+    assert_ne!(fallback["stale"], true);
+    assert_eq!(fallback["models"], json!([{"id":"manual","manual":true}]));
+    assert!(!d.has_cached_catalog_model(id, "listed").unwrap());
     let after = rpc(&d, request).await.unwrap();
+    assert_ne!(after["stale"], true);
     assert_eq!(
         after["models"],
         json!([{"id":"new-model"},{"id":"manual","manual":true}])
     );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn custom_provider_reload_preserves_only_an_exact_window_during_a_detail_outage() {
+    let root = tempfile::tempdir().unwrap();
+    let d = paired(root.path());
+    let (url, listener) = fixture().await;
+    let key = "synthetic-detail-outage";
+    let server = tokio::spawn(async move {
+        list(
+            &listener,
+            key,
+            json!([{"id":"gpt-4o","context_length":8192,"supports_vision":true}]),
+        )
+        .await;
+        for (rows, window) in [
+            (
+                json!([{"id":"gpt-4o"},{"id":"removed","context_length":2048,"supports_vision":true}]),
+                Some(8192),
+            ),
+            (json!([{"id":"gpt-4o"}]), None),
+            (json!([{"id":"gpt-4o","max_input_tokens":4096}]), None),
+            (json!([{"id":"gpt-4o"}]), Some(3072)),
+        ] {
+            list(&listener, key, rows).await;
+            let (mut socket, _) =
+                read_request(&listener, "GET /gateway/v4/models/gpt-4o", key).await;
+            if let Some(window) = window {
+                write_response(
+                    &mut socket,
+                    "application/json",
+                    &json!({"id":"gpt-4o","context_length":window}).to_string(),
+                )
+                .await;
+            } else {
+                socket
+                    .get_mut()
+                    .write_all(
+                        b"HTTP/1.1 503 Offline\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+    });
+    let saved = save(&d, &preview(&d, &url, key, "Limits").await, key).await;
+    let id = saved["saved_provider"].as_str().unwrap();
+    let meta = json!({"connection":id});
+    let current_window = || {
+        d.turn_route("s_test", meta.as_object().unwrap(), "gpt-4o")
+            .unwrap()
+            .limits
+            .window()
+    };
+    rpc(&d, json!({"op":"connect","provider":id}))
+        .await
+        .unwrap();
+    assert_eq!(current_window(), Some(8192));
+    assert!(d.has_cached_catalog_model(id, "removed").unwrap());
+    // Typing another ID in the picker does not replace the known limit
+    // used by the existing conversation when the next detail request fails.
+    rpc(
+        &d,
+        json!({"op":"connect","provider":id,"model":"other-manual"}),
+    )
+    .await
+    .unwrap();
+    assert!(d.has_cached_catalog_model(id, "other-manual").unwrap());
+    assert_eq!(current_window(), Some(8192));
+    for (partial, expected) in [(true, 8192), (true, 4096), (false, 3072)] {
+        let out = rpc(
+            &d,
+            json!({"op":"connect","provider":id,"refresh":true,
+            "manual_reload":true,"prefer_provider":true}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["partial"], partial);
+        assert_ne!(out["stale"], true);
+        assert_eq!(out["models"].as_array().unwrap().len(), 1);
+        assert!(out["models"][0].get("detail_transient").is_none());
+        assert_eq!(current_window(), Some(expected));
+        assert!(!d.has_cached_catalog_model(id, "other-manual").unwrap());
+        assert_eq!(d.settings.cached_context_window(id, "removed"), None);
+        assert!(!d.has_cached_catalog_model(id, "removed").unwrap());
+        if expected == 8192 {
+            assert_eq!(out["models"][0], json!({"id":"gpt-4o"}));
+            assert_eq!(d.settings.cached_context_window(id, "other/gpt-4o"), None);
+        }
+    }
     server.await.unwrap();
 }
 
@@ -563,8 +777,18 @@ fn custom_provider_native_metadata_reaches_the_picker_without_inventing_limits()
             "capabilities":{"image_input":{"supported":true},"thinking":{"supported":false},"unsupported_custom_field":{"supported":true}}}],
         "has_more":false,
     })).unwrap();
+    let row = native_model(anthropic.entries[0].clone());
     assert_eq!(
-        native_model(anthropic.entries[0].clone()),
+        super::super::model_limits(&row),
+        kepik_core::provider::ModelLimits {
+            context_length: None,
+            max_input_tokens: Some(10_000),
+            max_output_tokens: Some(900),
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        public_models(&[row])[0],
         json!({"id":"opaque","label":"Example","context_length":10000,"max_input_tokens":10000,
         "max_output_tokens":900,"vision":true,"reasoning":false})
     );
@@ -683,4 +907,144 @@ async fn custom_provider_cache_retains_multiple_providers_and_reuses_unsupported
 
     server_a.await.unwrap();
     server_b.await.unwrap();
+}
+
+#[tokio::test]
+async fn model_settings_round_trip_from_preview_to_wire_and_restart() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let d = paired(home.path());
+    let (base, listener) = fixture().await;
+    let key = "fixture-model-facts";
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            list(
+                &listener,
+                key,
+                json!([{
+                "id":"brief","vision":false,"tools":true,"reasoning":true,
+                "supported_reasoning_efforts":["none","low","high","max"],
+                "default_reasoning_effort":"high"
+            },{"id":"other"}]),
+            )
+            .await;
+            not_found(&listener, "brief", key).await;
+        }
+        let mut sent = vec![];
+        for _ in 0..3 {
+            let (mut socket, len) =
+                read_request(&listener, "POST /gateway/v4/chat/completions", key).await;
+            let mut payload = vec![0; len.unwrap()];
+            socket.read_exact(&mut payload).await.unwrap();
+            sent.push(serde_json::from_slice::<Value>(&payload).unwrap());
+            write_response(&mut socket,"text/event-stream","data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Done.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n").await;
+        }
+        sent
+    });
+    let pre = preview(&d, &base, key, "Studio").await;
+    let levels = json!(["none", "low", "high", "max"]);
+    assert_eq!(pre["preview_models"][0]["reasoning_levels"], levels);
+    let mut save_request = json!({"op":"save_provider","preview_id":pre["preview_id"],"key":key,
+        "overrides":{"not-reviewed":{"tools":false}}});
+    assert!(rpc(&d, save_request.clone()).await.is_err());
+    save_request["overrides"] = json!({"brief":{"vision":true,"tools":false}});
+    let saved = rpc(&d, save_request).await.unwrap();
+    let id = saved["saved_provider"].as_str().unwrap();
+    assert_eq!(saved["overrides"][id]["brief"]["vision"], true);
+    let rows = rpc(&d, json!({"op":"connect","provider":id}))
+        .await
+        .unwrap();
+    let row = &rows["models"][0];
+    assert_eq!(row["reported"]["vision"], false);
+    assert_eq!(row["vision"], true);
+    assert_eq!(row["tools"], false);
+    assert!(!d.connection_workspace_tools(id, "brief"));
+    assert!(d.connection_workspace_tools(id, "other"));
+    assert!(rows["models"][1].get("overrides").is_none());
+    let started = rpc(
+        &d,
+        json!({"op":"start","provider":id,"model":"brief","cwd":workspace.path()}),
+    )
+    .await
+    .unwrap();
+    let sid = started["session_id"].as_str().unwrap();
+    let attached = d.attach(&json!({"session_id":sid})).unwrap();
+    assert_eq!(
+        attached["reasoning"]["choices"],
+        json!(["default", "none", "low", "high", "max"])
+    );
+    assert_eq!(attached["reasoning"]["override"], "default");
+    assert_eq!(attached["reasoning"]["origin"], "reported");
+    assert_eq!(
+        attached["composer"]["inputs"]["vision"],
+        json!({"value":true,"source":"person","sendable":true})
+    );
+    for bad in ["medium", "on", "bogus"] {
+        assert!(d
+            .reasoning_request(&json!({"session_id":sid,"effort":bad}))
+            .await
+            .is_err());
+    }
+    for (index, effort) in ["none", "default", "high"].into_iter().enumerate() {
+        let reply = d
+            .reasoning_request(&json!({"session_id":sid,"effort":effort}))
+            .await
+            .unwrap();
+        assert_eq!(reply["override"], effort);
+        let meta = d.open_client_journal(sid).unwrap().meta();
+        let route = d.turn_route(sid, &meta, "brief").unwrap();
+        assert!(ProviderClient::text_only_route(
+            Some(&route.client),
+            "brief"
+        ));
+        let mut engine = kepik_core::engine::Engine::new_with_workspace_and_provider(
+            home.path(),
+            sid,
+            workspace.path(),
+            route.client,
+            "brief",
+        )
+        .unwrap()
+        .with_session_effort(meta["reasoning_effort"].as_str());
+        tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            engine.chat_events(&format!("Request {index}"), |_| {}),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    }
+    let sent = server.await.unwrap();
+    assert_eq!(sent[0]["reasoning_effort"], "none");
+    assert!(sent[1].get("reasoning_effort").is_none());
+    assert_eq!(sent[2]["reasoning_effort"], "high");
+    assert!(sent.iter().all(|body| body.get("tools").is_none()));
+    let edit = json!({"op":"set_model_override","provider":id,"model":"brief","session_id":sid,
+        "override":{"vision":null,"tools":null,"reasoning_levels":["low","minimal"]}});
+    assert!(d.settings_request(&edit).await.is_err());
+    assert!(d.providers_request(&edit).await.is_err());
+    let changed = rpc(&d, edit).await.unwrap();
+    assert_eq!(changed["row"]["vision"], false);
+    assert_eq!(changed["row"]["tools"], true);
+    assert_eq!(changed["reasoning"]["override"], "default");
+    assert_eq!(changed["reasoning"]["origin"], "manual");
+    assert_eq!(changed["composer"]["inputs"]["vision"]["source"], "service");
+    let restarted = paired(home.path());
+    let after = restarted.attach(&json!({"session_id":sid})).unwrap();
+    assert_eq!(
+        after["reasoning"]["choices"],
+        json!(["default", "minimal", "low"])
+    );
+    assert_eq!(after["composer"]["inputs"]["vision"]["value"], false);
+    let clear = rpc(
+        &restarted,
+        json!({"op":"set_model_override","provider":id,"model":"brief","session_id":sid,
+        "override":{"reasoning_levels":null}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(clear["reasoning"]["levels"], levels);
+    assert_eq!(clear["reasoning"]["origin"], "reported");
+    assert_eq!(clear["reasoning"]["override"], "high");
+    assert!(clear["row"].is_null());
 }

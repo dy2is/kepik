@@ -44,7 +44,7 @@ const DEEPTHINK_EVIDENCE_CREDENTIAL_NAMES: &[&str] = &[
     "known_hosts",
 ];
 
-/// Filesystem types that never qualify as a local writable effects workspace.
+/// Linux filesystem types that never qualify as a local writable effects workspace.
 /// The list is a denylist on purpose: unknown types stay allowed, because a
 /// false refusal of a legitimate local filesystem is worse than accepting an
 /// unusual one, and the startup path still proves writability by writing a
@@ -784,7 +784,7 @@ fn ensure_deepthink_evidence_disjoint(
         let resolved =
             resolve_startup_path_named("DeepThink protected location", protected, |_| Ok(()))
                 .map_err(|_| unverified())?;
-        if workspace.starts_with(&resolved) || resolved.starts_with(workspace) {
+        if contains_path(&resolved, workspace) || contains_path(workspace, &resolved) {
             return Err(invalid_startup(
                 "DeepThink evidence workspace overlaps protected state or scratch",
             ));
@@ -890,12 +890,22 @@ fn absolute_path(name: &str, path: PathBuf) -> io::Result<PathBuf> {
     Ok(path)
 }
 
+fn is_legacy_home_path(path: &Path, legacy_home: Option<&Path>) -> bool {
+    legacy_home.is_some_and(|legacy| contains_path(legacy, path))
+        || path.components().any(|component| {
+            let Component::Normal(name) = component else {
+                return false;
+            };
+            if cfg!(windows) {
+                name.eq_ignore_ascii_case(LEGACY_HOME_NAME)
+            } else {
+                name == LEGACY_HOME_NAME
+            }
+        })
+}
+
 fn reject_legacy_home(path: &Path, legacy_home: Option<&Path>) -> io::Result<()> {
-    if legacy_home.is_some_and(|legacy| path.starts_with(legacy))
-        || path.components().any(
-            |component| matches!(component, Component::Normal(name) if name == LEGACY_HOME_NAME),
-        )
-    {
+    if is_legacy_home_path(path, legacy_home) {
         return Err(invalid_startup(
             "KEPIK_HOME must not point to the legacy ~/.kern store or its descendants",
         ));
@@ -999,10 +1009,14 @@ fn verify_project_root(files: &kepik_core::FsTool, kepik_home: &Path) -> io::Res
 /// Compile-time Kepik repository root (`crates/kepik-daemon` -> `crates` ->
 /// repository). A disposable effects workspace must never be placed inside the
 /// repository that contains this binary's sources.
-fn repository_root() -> Option<&'static Path> {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+fn repository_root() -> io::Result<PathBuf> {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(Path::parent)
+        .ok_or_else(|| invalid_startup("cannot determine the Kepik source root"))?;
+    // WSL cross-builds embed a rooted path without a Windows drive letter.
+    // Qualify only the build path. Operator paths must already be absolute.
+    std::path::absolute(source)
 }
 
 /// Resolve, create, and verify the staged effects workspace.
@@ -1017,31 +1031,28 @@ fn resolve_effects_workspace(
     kepik_home: &Path,
     home: Option<&Path>,
 ) -> io::Result<PathBuf> {
-    let repository = repository_root();
+    #[cfg(windows)]
+    require_disk_path(path)?;
+    let repository = repository_root()?;
     let home = home
         .filter(|candidate| candidate.is_absolute())
         .map(|candidate| {
             std::fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf())
         });
     let validate_final = |candidate: &Path| {
-        if let Some(repository) = repository {
-            if candidate.starts_with(repository) {
-                return Err(invalid_startup(
+        if contains_path(&repository, candidate) {
+            return Err(invalid_startup(
                     "KEPIK_EFFECTS_WORKSPACE must not be inside the Kepik repository; choose a dedicated disposable directory such as /var/tmp/kepik-demo",
                 ));
-            }
         }
         if let Some(home) = home.as_deref() {
-            if candidate.starts_with(home) {
+            if contains_path(home, candidate) {
                 return Err(invalid_startup(
                     "KEPIK_EFFECTS_WORKSPACE must not be inside the user's home directory",
                 ));
             }
         }
-        if candidate == kepik_home
-            || candidate.starts_with(kepik_home)
-            || kepik_home.starts_with(candidate)
-        {
+        if contains_path(kepik_home, candidate) || contains_path(candidate, kepik_home) {
             return Err(invalid_startup(
                 "KEPIK_EFFECTS_WORKSPACE must not overlap the daemon state directory (KEPIK_HOME)",
             ));
@@ -1122,6 +1133,8 @@ fn prepare_effects_workspace(resolved: &Path) -> io::Result<PathBuf> {
 }
 
 fn probe_effects_workspace(resolved: &Path) -> io::Result<()> {
+    // The resolved destination can differ from its pre-creation ancestor.
+    ensure_local_filesystem(resolved)?;
     let mut entries = std::fs::read_dir(resolved).map_err(|error| {
         invalid_startup(format!("KEPIK_EFFECTS_WORKSPACE cannot be read: {error}"))
     })?;
@@ -1150,31 +1163,27 @@ pub(crate) fn resolve_scratch_root(
     legacy_home: Option<&Path>,
 ) -> io::Result<PathBuf> {
     let path = absolute_path("KEPIK_DEEPTHINK_SCRATCH_ROOT", path.to_path_buf())?;
-    let repository = repository_root();
+    #[cfg(windows)]
+    require_disk_path(&path)?;
+    let repository = repository_root()?;
     let home = home
         .filter(|candidate| candidate.is_absolute())
         .map(|candidate| {
             std::fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf())
         });
     let validate_target = |candidate: &Path| {
-        if legacy_home.is_some_and(|legacy| candidate.starts_with(legacy))
-            || candidate.components().any(|component| {
-                matches!(component, Component::Normal(name) if name == LEGACY_HOME_NAME)
-            })
-        {
+        if is_legacy_home_path(candidate, legacy_home) {
             return Err(invalid_startup(
                 "KEPIK_DEEPTHINK_SCRATCH_ROOT must not point to ~/.kern or its descendants",
             ));
         }
-        if let Some(repository) = repository {
-            if candidate.starts_with(repository) {
-                return Err(invalid_startup(
-                    "KEPIK_DEEPTHINK_SCRATCH_ROOT must not be inside the Kepik repository",
-                ));
-            }
+        if contains_path(&repository, candidate) {
+            return Err(invalid_startup(
+                "KEPIK_DEEPTHINK_SCRATCH_ROOT must not be inside the Kepik repository",
+            ));
         }
         if let Some(home) = home.as_deref() {
-            if candidate.starts_with(home) {
+            if contains_path(home, candidate) {
                 return Err(invalid_startup(
                     "KEPIK_DEEPTHINK_SCRATCH_ROOT must not be inside the user's home directory",
                 ));
@@ -1192,9 +1201,7 @@ pub(crate) fn resolve_scratch_root(
         Ok(())
     };
     let check = |candidate: &Path| {
-        if candidate.components().any(
-            |component| matches!(component, Component::Normal(name) if name == LEGACY_HOME_NAME),
-        ) {
+        if is_legacy_home_path(candidate, legacy_home) {
             return Err(invalid_startup(
                 "KEPIK_DEEPTHINK_SCRATCH_ROOT must not point to ~/.kern or its descendants",
             ));
@@ -1269,6 +1276,57 @@ fn ensure_local_filesystem(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn require_disk_path(path: &Path) -> io::Result<()> {
+    use std::path::Prefix;
+    if path.is_absolute()
+        && matches!(path.components().next(), Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+        && !path.as_os_str().as_encoded_bytes().contains(&0)
+    {
+        return Ok(());
+    }
+    Err(invalid_startup("a local Windows drive path is required"))
+}
+
+#[cfg(windows)]
+fn windows_drive_kind(kind: u32) -> io::Result<String> {
+    use windows_sys::Win32::System::WindowsProgramming::{
+        DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOTE, DRIVE_REMOVABLE,
+    };
+    match kind {
+        DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_RAMDISK => Ok("local Windows volume".into()),
+        DRIVE_REMOTE => Err(invalid_startup("network drives are not allowed")),
+        _ => Err(invalid_startup(
+            "no writable local volume could be verified",
+        )),
+    }
+}
+
+#[cfg(windows)]
+fn filesystem_type(path: &Path) -> io::Result<String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumePathNameW};
+
+    require_disk_path(path)?;
+    let name: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut volume = vec![0u16; 32_768];
+    // SAFETY: name is a NUL-terminated UTF-16 string. The writable volume
+    // buffer holds the stated number of UTF-16 units, including the terminator.
+    if unsafe { GetVolumePathNameW(name.as_ptr(), volume.as_mut_ptr(), volume.len() as u32) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // A folder may mount a different volume than the initial drive letter.
+    // GetDriveTypeW requires the full mount point with a trailing backslash.
+    let len = volume.iter().position(|&u| u == 0).unwrap_or(volume.len());
+    if len == volume.len() || !volume[..len].ends_with(&[b'\\' as u16]) {
+        return Err(invalid_startup("invalid Windows volume mount point"));
+    }
+    // SAFETY: volume contains a verified, terminated UTF-16 mount point.
+    windows_drive_kind(unsafe { GetDriveTypeW(volume.as_ptr()) })
+}
+
+#[cfg(not(windows))]
 /// Read `/proc/self/mountinfo` and return the filesystem type of the longest
 /// mount point that contains `path`. Fails closed when the mount table cannot
 /// be consulted: an unverifiable workspace is not accepted.
@@ -1305,6 +1363,7 @@ fn filesystem_type(path: &Path) -> io::Result<String> {
     })
 }
 
+#[cfg(any(not(windows), test))]
 fn unescape_mountinfo(value: &str) -> String {
     let mut output = String::with_capacity(value.len());
     let mut chars = value.chars();
@@ -1436,6 +1495,9 @@ pub struct DaemonConfig {
     /// `spawn` advertisement; no child executor is wired in this build, so a
     /// spawn call is refused with a named durable receipt.
     pub subagents: bool,
+    /// Advisory model review of older context. Desktop chooses this
+    /// explicitly, while a raw daemon never adds provider calls by default.
+    pub(crate) model_compaction: bool,
     /// Context/memory spine decision resolved once at startup. Default ON;
     /// `KEPIK_CONTEXT_SPINE=0` opts out. Tests may override it directly to pin
     /// the legacy request bytes without touching the process environment.
@@ -1576,6 +1638,10 @@ impl DaemonConfig {
         // The ONE `KEPIK_SUBAGENTS` read. `var_os` keeps "present but not
         // Unicode" distinct from "unset"; the parser refuses the former.
         config.subagents = parse_subagents_flag(std::env::var_os("KEPIK_SUBAGENTS"))?;
+        config.model_compaction = std::env::var_os("KEPIK_MODEL_COMPACTION")
+            .map(|value| parse_bool_flag("KEPIK_MODEL_COMPACTION", value))
+            .transpose()?
+            .unwrap_or(false);
         // `from_env` is the ONE parser for the flag. `std::env::var(..).ok()`
         // would collapse "not valid UTF-8" into "unset", and unset means ON:
         // a malformed operator value must be a startup error, never a silent
@@ -1711,6 +1777,7 @@ impl DaemonConfig {
             // Programmatic fixtures default the B4(b1) gate OFF; only the
             // production constructor resolves it from `KEPIK_SUBAGENTS`.
             subagents: false,
+            model_compaction: false,
             // Programmatic fixtures keep the legacy request bytes by default;
             // the production constructor resolves the flag from the
             // environment (default ON). Tests that exercise the spine set it
@@ -3016,6 +3083,64 @@ mod effects_config_tests {
         assert!(invalid.to_string().contains("KEPIK_MCP_STDIO"), "{invalid}");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_volume_checks_reject_network_devices_and_ambiguous_types() {
+        use windows_sys::Win32::System::WindowsProgramming::{
+            DRIVE_CDROM, DRIVE_FIXED, DRIVE_NO_ROOT_DIR, DRIVE_RAMDISK, DRIVE_REMOTE,
+            DRIVE_REMOVABLE, DRIVE_UNKNOWN,
+        };
+        for kind in [DRIVE_FIXED, DRIVE_REMOVABLE, DRIVE_RAMDISK] {
+            windows_drive_kind(kind).unwrap();
+        }
+        assert!(windows_drive_kind(DRIVE_REMOTE)
+            .unwrap_err()
+            .to_string()
+            .contains("network drives"));
+        for kind in [DRIVE_UNKNOWN, DRIVE_NO_ROOT_DIR, DRIVE_CDROM, 99] {
+            assert!(windows_drive_kind(kind).is_err());
+        }
+        for path in [r"C:\local", r"\\?\C:\local"] {
+            require_disk_path(Path::new(path)).unwrap();
+        }
+        for path in [
+            r"C:relative",
+            r"\rooted",
+            r"\\host\share",
+            r"\\?\UNC\host\share",
+            r"\\.\C:\device",
+            "C:\\nul\0tail",
+        ] {
+            assert!(require_disk_path(Path::new(path)).is_err(), "{path:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_protected_roots_match_case_and_verbatim_aliases_before_creation() {
+        let root = tempdir().unwrap();
+        let state = root.path().join("FutureState");
+        let alias = root
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("futurestate")
+            .join("new");
+        let err = resolve_effects_workspace(&alias, &state, None).unwrap_err();
+        assert!(err.to_string().contains("KEPIK_HOME"), "{err}");
+        let err = resolve_scratch_root(&alias, Some(&state), None).unwrap_err();
+        assert!(err.to_string().contains("user's home directory"), "{err}");
+        assert!(reject_legacy_home(&alias, Some(&state)).is_err());
+        let err = resolve_scratch_root(&alias, None, Some(&state)).unwrap_err();
+        assert!(err.to_string().contains("~/.kern"), "{err}");
+        let legacy = root.path().join(".KeRn").join("new");
+        assert!(reject_legacy_home(&legacy, None).is_err());
+        let err = resolve_scratch_root(&legacy, None, None).unwrap_err();
+        assert!(err.to_string().contains("~/.kern"), "{err}");
+        assert!(!legacy.exists());
+        assert!(!alias.exists());
+    }
+
     #[test]
     fn staged_workspace_filesystem_type_is_local() {
         let workspace = tempdir().unwrap();
@@ -3265,8 +3390,12 @@ mod effects_config_tests {
             Some(scratch.path()),
             Some(workspace.path()),
             Some("evidence.txt"),
-        )
-        .unwrap();
+        );
+        if !cfg!(target_os = "linux") {
+            assert_evidence_unavailable(opted_in.unwrap_err());
+            return;
+        }
+        let opted_in = opted_in.unwrap();
         assert!(opted_in.deepthink_enabled);
         assert!(opted_in.deepthink_controller);
         let binding = opted_in.deepthink_evidence_workspace.unwrap();
@@ -3357,19 +3486,34 @@ mod effects_config_tests {
             .to_string()
             .contains("requires KEPIK_DEEPTHINK_CONTROLLER=1"));
 
-        // Several files are accepted, deduplicated, and kept in order.
+        // Selection is independent of whether the platform can pin the reader.
+        let names = "evidence.txt, notes.md ,evidence.txt";
+        assert_eq!(
+            parse_deepthink_evidence_files(Some(names.into())).unwrap(),
+            ["evidence.txt", "notes.md"]
+        );
         let selected = startup_dt_controller(
             kepik_home.path(),
             Some("1"),
             Some("1"),
             Some(scratch.path()),
             Some(workspace.path()),
-            Some("evidence.txt, notes.md ,evidence.txt"),
-        )
-        .unwrap();
+            Some(names),
+        );
+        if cfg!(target_os = "linux") {
+            assert_eq!(
+                selected.unwrap().deepthink_evidence_files,
+                ["evidence.txt", "notes.md"]
+            );
+        } else {
+            assert_evidence_unavailable(selected.unwrap_err());
+        }
+    }
+
+    fn assert_evidence_unavailable(error: io::Error) {
         assert_eq!(
-            selected.deepthink_evidence_files,
-            ["evidence.txt", "notes.md"]
+            error.to_string(),
+            "rooted DeepThink evidence reads are not available on this platform"
         );
     }
 
@@ -3392,13 +3536,25 @@ mod effects_config_tests {
                 root.join("nested"),
                 root.parent().unwrap().to_owned(),
             ] {
-                let error =
-                    DeepThinkEvidenceWorkspace::bind(&workspace, &state, Some(&home), &scratch)
-                        .unwrap_err();
+                let error = ensure_deepthink_evidence_disjoint(
+                    &workspace.canonicalize().unwrap(),
+                    &state,
+                    &home,
+                    &scratch,
+                )
+                .unwrap_err();
                 assert_eq!(
                     error.to_string(),
                     "DeepThink evidence workspace overlaps protected state or scratch"
                 );
+                let binding =
+                    DeepThinkEvidenceWorkspace::bind(&workspace, &state, Some(&home), &scratch)
+                        .unwrap_err();
+                if cfg!(target_os = "linux") {
+                    assert_eq!(binding.to_string(), error.to_string());
+                } else {
+                    assert_evidence_unavailable(binding);
+                }
             }
         }
     }
@@ -3551,9 +3707,22 @@ mod effects_config_tests {
             .configure_deepthink_evidence_files(vec!["evidence.txt".to_owned()])
             .expect_err("selection without a bound workspace");
         assert!(error.to_string().contains("configured evidence workspace"));
-        config
-            .configure_deepthink_evidence_workspace(workspace.path(), home.path())
-            .unwrap();
+        let binding = config.configure_deepthink_evidence_workspace(workspace.path(), home.path());
+        if !cfg!(target_os = "linux") {
+            // The Windows capability rechecks paths but has no pinned identity.
+            // A failed bind must never authorize the subsequent selection.
+            assert_evidence_unavailable(binding.unwrap_err());
+            assert!(config.deepthink_evidence_workspace.is_none());
+            let error = config
+                .configure_deepthink_evidence_files(vec!["evidence.txt".to_owned()])
+                .unwrap_err();
+            assert!(error.to_string().contains("configured evidence workspace"));
+            assert!(config.deepthink_evidence_files().is_empty());
+            config.configure_deepthink(false, "D0", None).unwrap();
+            assert!(!config.deepthink_controller_enabled());
+            return;
+        }
+        binding.unwrap();
         config
             .configure_deepthink_evidence_files(vec![
                 "evidence.txt".to_owned(),
