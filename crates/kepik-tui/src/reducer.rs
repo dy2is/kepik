@@ -1,8 +1,9 @@
+use crate::agent_text;
 use crate::capability::GlyphTier;
 use crate::motion::MotionPolicy;
 use crate::state::{
-    bounded_tool_output, ComposerEffectsPosture, ComposerEffort, ComposerMetadata, EntryKind,
-    LedgerEntry, RenderLine,
+    bounded_tool_output, ComposerEffectsPosture, ComposerEffort, ComposerInputs, ComposerMetadata,
+    EntryKind, InputFact, LedgerEntry, RenderLine,
 };
 use crate::state::{
     ContextObservation, ContextRequest, DeepThinkCandidateView, DeepThinkCritiqueView,
@@ -18,7 +19,7 @@ use crate::state::{
     TODO_TEXT_MAX, WORKING_NOTES_MAX, WORKING_NOTE_TEXT_MAX,
 };
 use crate::tool_card::{timed_card_lines, CardContext};
-use crate::tool_grouping::{classify_status, Outcome, ToolTiming};
+use crate::tool_grouping::{classify_status, Outcome, ToolTiming, UNCERTAIN_TIMEOUT};
 use crate::{GenerationState, Theme, ViewState};
 use kepik_types::{
     GateKind, PendingGate, SubagentProgressEvent, SubagentReportEnvelope, SubagentSpawnEvent,
@@ -133,6 +134,22 @@ fn client_receipt(event: &WireEvent) -> Option<&str> {
 /// Identity used only by this in-memory projection. This never becomes a
 /// journal cursor or a server event identifier.
 fn projection_identity(event: &WireEvent) -> String {
+    // Two durable segments can have exactly the same text on either side
+    // of a tool. Their journal positions, not their words, distinguish them.
+    if event.event == "assistant"
+        && event.turn_id.is_some()
+        && event.payload["request_id"].is_null()
+        && event.payload["response_id"].is_null()
+    {
+        if let Some(n) = event.journal_n {
+            return format!("assistant-journal:{}:{n}", event.session_id);
+        }
+    }
+    // A group reuses its last fragment's live ID. It must not be dropped as
+    // that fragment, because it can hold others the socket never delivered.
+    if let Some(n) = event.journal_n.filter(|_| is_thinking_spool(event)) {
+        return format!("thinking-journal:{}:{n}", event.session_id);
+    }
     if event.event == "meta"
         && event.journal_n.is_none()
         && event.payload.get("model").and_then(Value::as_str).is_some()
@@ -186,6 +203,54 @@ fn projection_identity(event: &WireEvent) -> String {
         .unwrap_or_else(|| event.identity_key())
 }
 
+/// Whether a `thinking` payload may be shown, and if so whether it is the
+/// model's own reasoning (`true`) or a summary the provider wrote (`false`).
+/// Anything else stays hidden: old journal rows carry unqualified reasoning.
+pub(crate) fn visible_reasoning(payload: &Value) -> Option<bool> {
+    match payload.get("summary").and_then(Value::as_bool)? {
+        true => Some(false),
+        false => (payload.get("reasoning").and_then(Value::as_str) == Some("raw")).then_some(true),
+    }
+}
+
+/// Reasoning has no end frame of its own. Any of these closes it.
+fn ends_reasoning(event: &WireEvent) -> bool {
+    match event.event.as_str() {
+        "text" | "assistant_delta" | "assistant" | "assistant_committed" => event.payload["text"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty()),
+        "action" | "tool" | "tool_result" | "result" | "approve_request" | "ask_request"
+        | "provider_request" | "provider_done" | "provider_retry" | "provider_error"
+        | "provider_cancelled" | "error" | "turn_start" | "turn_suspend" | "turn_end" => true,
+        _ => false,
+    }
+}
+
+/// A journal copy can group several live reasoning fragments of one response.
+fn is_thinking_spool(event: &WireEvent) -> bool {
+    event.event == "thinking"
+        && event.journal_n.is_some()
+        && event.payload["response_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+}
+
+/// Native live counters can overlap after a daemon restart. Only the
+/// generated fallback ID belongs to that counter. Keep durable user,
+/// request, call, gate and other semantic identities intact.
+fn uses_transport_counter(event: &WireEvent, identity: &str) -> bool {
+    let Some(suffix) = identity
+        .strip_prefix("event:e_")
+        .and_then(|id| id.strip_prefix(event.session_id.as_str()))
+        .and_then(|id| id.strip_prefix('_'))
+    else {
+        return false;
+    };
+    event
+        .event_n
+        .is_some_and(|n| suffix.parse::<u64>() == Ok(n))
+}
+
 /// Durable journal identity for accepted prompts. The live `user` frame names
 /// its journal row in-band with `accepted_event_n`, while a replayed copy of
 /// that same row is keyed `e_journal_{session}_{n}`. Keying both deliveries by
@@ -213,6 +278,31 @@ fn durable_user_identity(event: &WireEvent) -> Option<String> {
         .get("accepted_event_n")
         .and_then(Value::as_u64)
         .map(|n| format!("event:e_journal_{}_{}", event.session_id, n))
+}
+
+/// A process can time out after it starts, or fail before launch. The
+/// structured cause distinguishes these from an operator refusing a call.
+fn tool_result_status(payload: &Value) -> &str {
+    let status = payload["status"].as_str().unwrap_or("unknown outcome");
+    let executed = payload["executed"].as_bool();
+    let tool = payload.get("tool").or_else(|| payload.get("name"));
+    if tool.and_then(Value::as_str) == Some("exec") {
+        match (status, executed, payload["error_kind"].as_str()) {
+            ("rejected", Some(false), Some("cancelled")) => return "cancelled",
+            ("rejected", Some(false), Some("environment")) => return "not executed",
+            ("aborted", Some(true), Some("timeout")) => return "timeout",
+            ("uncertain", Some(true), Some("timeout")) => return UNCERTAIN_TIMEOUT,
+            _ => {}
+        }
+    }
+    if executed == Some(false)
+        && classify_status(Some(status)) != Outcome::Refused
+        && !matches!(status, "slate" | "cached")
+    {
+        "not executed"
+    } else {
+        status
+    }
 }
 
 /// Delivery overlap fingerprint for compact receipts deliberately ignores all
@@ -601,7 +691,7 @@ fn parse_gate_scope(value: &Value) -> Option<ApprovalScope> {
 
 /// Auxiliary metadata never changes the authoritative model or rejects its
 /// enclosing frame. Only exact discrete effort names are renderable.
-fn parse_composer_metadata(payload: &Value, model: &str) -> Option<ComposerMetadata> {
+pub(crate) fn parse_composer_metadata(payload: &Value, model: &str) -> Option<ComposerMetadata> {
     let composer = payload.get("composer")?.as_object()?;
     if composer.get("model")?.as_str()? != model
         || model.trim().is_empty()
@@ -612,16 +702,34 @@ fn parse_composer_metadata(payload: &Value, model: &str) -> Option<ComposerMetad
     }
     let model_revision = composer.get("model_revision")?.as_u64()?;
     let effects_posture = parse_effects_posture(composer.get("effects_posture")?.as_str()?)?;
-    let planned_effort = match composer.get("planned_effort").and_then(Value::as_str) {
-        Some("low") => Some(ComposerEffort::Low),
-        Some("medium") => Some(ComposerEffort::Medium),
-        Some("high") => Some(ComposerEffort::High),
-        _ => None,
-    };
+    let planned_effort = composer
+        .get("planned_effort")
+        .and_then(Value::as_str)
+        .and_then(ComposerEffort::from_wire);
     Some(ComposerMetadata {
         model_revision,
         effects_posture,
         planned_effort,
+        inputs: composer.get("inputs").and_then(parse_composer_inputs),
+    })
+}
+
+pub(crate) fn parse_composer_inputs(inputs: &Value) -> Option<ComposerInputs> {
+    let inputs = inputs.as_object()?;
+    let fact = |key: &str| {
+        let fact = inputs.get(key);
+        let field = |name: &str| fact.and_then(|fact| fact.get(name));
+        InputFact {
+            accepted: field("value").and_then(Value::as_bool),
+            by_person: field("source").and_then(Value::as_str) == Some("person"),
+            sendable: field("sendable").and_then(Value::as_bool) == Some(true),
+        }
+    };
+    Some(ComposerInputs {
+        images: fact("vision"),
+        video: fact("video"),
+        audio: fact("audio"),
+        files: fact("file"),
     })
 }
 
@@ -1106,6 +1214,7 @@ fn hydrated_subagent_payload(event: &WireEvent) -> Value {
 #[derive(Debug, Clone, PartialEq)]
 struct ChildSpawnRow {
     handle: String,
+    name: Option<String>,
     child_session_id: Option<String>,
     task: String,
     objective: Option<String>,
@@ -1186,6 +1295,7 @@ fn parse_child_spawn_row(payload: &Value, raw: &Value) -> io::Result<ChildSpawnR
     };
     Ok(ChildSpawnRow {
         handle,
+        name: text("name"),
         child_session_id: raw
             .get("session_id")
             .and_then(Value::as_str)
@@ -1470,6 +1580,7 @@ fn ensure_swarm_agent<'a>(
     }
     swarm.agents.push(SwarmAgentView {
         handle: sanitized_handle,
+        name: None,
         parent_handle: None,
         depth: 1,
         task: String::new(),
@@ -1542,6 +1653,10 @@ fn apply_subagent_frame(frame: ParsedSubagentFrame, view: &mut ViewState) {
             if let Some(agent) = ensure_swarm_agent(&mut view.swarm, &handle) {
                 // A live frame and the replayed durable row describe the same
                 // child, so every field here is a replace, never an append.
+                agent.name = spawn
+                    .name
+                    .as_deref()
+                    .map(|value| sanitize_swarm_text(value, SWARM_HANDLE_MAX));
                 agent.task = sanitize_swarm_text(&spawn.task, SWARM_TEXT_MAX);
                 agent.objective = spawn
                     .objective
@@ -2777,16 +2892,41 @@ pub struct InDoubtCall {
     pub tool: String,
 }
 
+/// Reasoning of one response, with the prefix the journal has confirmed.
+#[derive(Debug, Default)]
+struct ThinkingStream {
+    text: String,
+    confirmed: usize,
+    /// Last socket frame covered by a journal group.
+    through: Option<u64>,
+}
+
 #[derive(Debug, Default)]
 pub struct ProjectionReducer {
     seen: HashSet<String>,
     assistant_text: String,
     assistant_open: bool,
+    /// Last socket delta incorporated into the open response. A spooled
+    /// group carries its final socket position as well as a journal cursor.
+    assistant_delta_n: Option<u64>,
     /// Whether this turn has materialized an assistant response.  This is
     /// separate from `assistant_open`: a committed/complete stream is still
     /// the response that an authoritative `turn_end.reply` must reconcile.
     assistant_seen_in_turn: bool,
     assistant_entry_id: Option<String>,
+    /// Bounds the cumulative live commit to the current turn's speech.
+    turn_entry_start: usize,
+    /// Prose of this turn removed by `/clear`. The live commit repeats it.
+    cleared_prose: String,
+    thinking_streams: HashMap<String, ThinkingStream>,
+    /// Live notes of this turn whose journal copy has not been seen yet.
+    live_notes: Vec<String>,
+    /// Older streams may lack provider request IDs. Each tool boundary
+    /// still separates the next answer from its earlier announcement.
+    after_tool: Option<String>,
+    /// Full live tails can repeat even when the next replay suffix is empty.
+    /// Older text is either durable or belongs to a superseded request.
+    text_spool_floor: Option<u64>,
     turn_terminal: bool,
     /// A terminal error seals the stream before the daemon sends turn_end.
     /// Only turn_end carries the stop reason for the one-shot notification.
@@ -2799,9 +2939,14 @@ pub struct ProjectionReducer {
     /// journal positions belong to a separate sequence domain and never seed it.
     turn_start_event_n: Option<u64>,
     current_user_text: Option<String>,
+    /// Original journal row, latest steering position and ledger index.
+    /// Only the first provider dispatch after acceptance can annotate it.
+    pending_image_input: Option<(u64, u64, usize)>,
     /// F6a4 — the provider attempt whose observation would be current. It is
     /// cleared at a turn/model boundary so its old fact cannot bleed forward.
     context_request: Option<ContextRequest>,
+    /// A matching completion seals the attempt even without token counters.
+    context_done: bool,
     /// Durable ordering fence for provider attempts. Unlike `context_request`,
     /// this survives clearing the visible fact. `context_boundary_watermark`
     /// records turn/model/attach boundaries and rejects requests started before
@@ -2810,7 +2955,8 @@ pub struct ProjectionReducer {
     /// transport event number.
     context_watermark: Option<u64>,
     context_boundary_watermark: Option<u64>,
-    tool_calls: HashSet<String>,
+    /// The speech sealed by the first call of each batch, when present.
+    tool_calls: HashMap<String, Option<String>>,
     /// Presentation observations for this session's ledger, not wire facts.
     tool_timings: HashMap<String, ToolTiming>,
     /// Refusal memory for this turn (spec 6.2): once a call resolved to a
@@ -2818,12 +2964,17 @@ pub struct ProjectionReducer {
     /// turn passes the stored word, so a neutral receipt can never clobber
     /// the denial. Cleared with the call set at the next turn boundary.
     refused_words: HashMap<String, String>,
+    /// Running children by handle, with the call that launched each one.
+    launched: HashMap<String, String>,
     /// Revisions are keyed separately from event identity so a daemon can send
     /// an in-place correction without creating a second visible row.
     seen_revisions: HashMap<String, u64>,
     /// Old daemons used different synthetic IDs for replay and live copies.
     /// Keep their sequence position as a conservative overlap fallback.
     delivery_positions: HashMap<String, (String, u64)>,
+    /// Live notifications without a turn (e.g. permissions, queue state)
+    /// are valid only until the next successful attach snapshot.
+    connection_deliveries: HashMap<String, String>,
     pub queue_revision: Option<u64>,
     pub connection_label: String,
     pub session_id: Option<String>,
@@ -3059,6 +3210,8 @@ impl ProjectionReducer {
             }
         };
         let mut events = Vec::new();
+        let mut replay_len = 0;
+        let mut floor = self.text_spool_floor;
         for (field, array) in ["replay", "live_tail"].into_iter().zip(history) {
             let Some(array) = array else {
                 continue;
@@ -3071,10 +3224,27 @@ impl ProjectionReducer {
             };
             events.reserve(values.len());
             for value in values {
-                events.push(
-                    WireEvent::try_from(value)
-                        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
-                );
+                let event = WireEvent::try_from(value)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                if field == "replay"
+                    && (matches!(event.event.as_str(), "assistant" | "action")
+                        || (event.event == "provider_request"
+                            && parse_context_request(&event).is_ok()))
+                {
+                    floor = floor.max(event.journal_n);
+                }
+                // The open turn's spool starts before the replay cursor.
+                // A new request also supersedes any failed stream's text.
+                if field == "live_tail"
+                    && event.event == "text"
+                    && event.journal_n.zip(floor).is_some_and(|(n, end)| n <= end)
+                {
+                    continue;
+                }
+                events.push(event);
+            }
+            if field == "replay" {
+                replay_len = events.len();
             }
         }
         let raw_gates = parse_array("pending_gates")?;
@@ -3096,6 +3266,20 @@ impl ProjectionReducer {
         let running = parse_bool("running")?;
         let queue_revision = queue_revision(result)?;
         let cursor = events.iter().filter_map(|event| event.journal_n).max();
+        // A full replay may overlap several completed live turns. Older
+        // anonymous assistant/action rows must not reopen those turns on
+        // top of the current one. A reconnect suffix has no such prefix.
+        let start = events[..replay_len]
+            .iter()
+            .position(|event| {
+                event.event == "turn_start"
+                    && event.journal_n.is_some()
+                    && event.turn_id.is_some()
+                    && event.turn_id == self.current_turn_id
+                    && self.session_id.as_ref() == Some(&event.session_id)
+            })
+            .unwrap_or(0);
+        self.reconcile_open_tail(&mut events[replay_len..], floor);
         if metadata.owner_present {
             self.owner = metadata.owner.clone();
             view.owner = metadata.owner.as_ref().and_then(owner_display);
@@ -3110,14 +3294,21 @@ impl ProjectionReducer {
         // The new connection's live transport counter starts a fresh epoch.
         // Journal positions replayed below are a different sequence domain, so
         // the live turn-boundary fence must start empty after an (re)attach.
-        // Identity dedup above already suppresses re-delivered journal rows.
+        // Retire only connection-local notifications. Durable identities and
+        // open-turn stream IDs still suppress overlapping replay/live rows.
+        for (identity, position) in self.connection_deliveries.drain() {
+            self.seen.remove(&identity);
+            self.seen_revisions.remove(&identity);
+            self.delivery_positions.remove(&position);
+        }
         self.turn_start_event_n = None;
         self.composer_model_revision = None;
         self.composer_aware = false;
         self.composer_attach_prefix = None;
         view.composer = None;
         // Release source bodies as they are reduced, before layout builds the rows.
-        self.reduce_replay_items(events, view, theme);
+        self.reduce_replay_items(events.into_iter().skip(start), view, theme);
+        self.text_spool_floor = floor;
         // The complete plan at attach time supersedes older replay rows.
         // Absent sections preserve replay for older daemons.
         if let Some(todo) = todo {
@@ -3179,6 +3370,7 @@ impl ProjectionReducer {
                             .max(request.context_n),
                     );
                     self.context_request = Some(request);
+                    self.context_done = observation.is_some();
                     view.context_observation = observation;
                 }
             }
@@ -3217,9 +3409,24 @@ impl ProjectionReducer {
         if let Some(running) = running {
             if !running {
                 self.assistant_open = false;
+                view.finish_thinking(theme);
                 view.set_generation(GenerationState::Idle);
             } else if view.generation != GenerationState::Generating {
                 view.set_generation(GenerationState::Waiting);
+            }
+            // A wait is live state. Replaying a journal retry cannot restore it.
+            let retry = &result["active_retry"];
+            let turn = retry["turn_id"].as_str().filter(|turn| {
+                running
+                    && !self.turn_terminal
+                    && !turn.is_empty()
+                    && Some(*turn) == self.current_turn_id.as_deref()
+            });
+            view.provider_retry =
+                turn.and_then(|_| crate::service::ProviderRetry::from_wire(retry));
+            if let (Some(turn), Some(_)) = (turn, view.provider_retry) {
+                view.latest_error = None;
+                Self::offer_to_stop_retries(turn, view, theme);
             }
         }
         // An authoritative attach result replays the journal gap, so any
@@ -3391,6 +3598,7 @@ impl ProjectionReducer {
             );
         }
         self.context_request = None;
+        self.context_done = false;
         view.provider_retry = None;
         view.context_observation = None;
     }
@@ -3475,6 +3683,64 @@ impl ProjectionReducer {
 
     pub fn reduce_replay(&mut self, events: &[WireEvent], view: &mut ViewState, theme: &Theme) {
         self.reduce_replay_items(events, view, theme);
+    }
+
+    /// The native spool contains the whole open turn. A disconnect can fall
+    /// inside a coalesced group, whose final socket ID is then unseen. Only
+    /// reconcile a strict extension at the corresponding response offset.
+    /// Equal deltas and ordinary socket traffic remain separate deliveries.
+    fn reconcile_open_tail(&self, tail: &mut [WireEvent], floor: Option<u64>) {
+        let (Some(last), Some(request)) = (self.assistant_delta_n, &self.context_request) else {
+            return;
+        };
+        if !self.assistant_open
+            || request.turn_id.is_none()
+            || request.turn_id != self.current_turn_id
+            || floor.is_some_and(|n| n > request.context_n)
+        {
+            return;
+        }
+        let mut remaining = self.assistant_text.as_str();
+        let mut anchored = false;
+        for event in tail {
+            if event.turn_id != request.turn_id
+                || self.session_id.as_ref() != Some(&event.session_id)
+                || event.journal_n.is_none_or(|n| n <= request.context_n)
+            {
+                continue;
+            }
+            // A suffix-only peer may send a new delta that happens to
+            // begin with the same words. Require an actual spool anchor.
+            anchored |= event.journal_n == request.context_n.checked_add(1);
+            if event.event != "text" {
+                continue;
+            }
+            if !uses_transport_counter(event, &projection_identity(event))
+                || self.assistant_entry_id.as_deref()
+                    != Some(self.response_entry_id(event).as_str())
+            {
+                return;
+            }
+            let Some(text) = event.payload["text"].as_str() else {
+                return;
+            };
+            if event.event_n <= Some(last) {
+                let Some(rest) = remaining.strip_prefix(text) else {
+                    return;
+                };
+                remaining = rest;
+                anchored = true;
+            } else {
+                if anchored
+                    && !remaining.is_empty()
+                    && text.len() > remaining.len()
+                    && text.starts_with(remaining)
+                {
+                    event.payload["text"] = Value::String(text[remaining.len()..].to_owned());
+                }
+                return;
+            }
+        }
     }
 
     fn reduce_replay_items<E: std::borrow::Borrow<WireEvent>>(
@@ -3577,6 +3843,9 @@ impl ProjectionReducer {
             "provider_request"
                 | "provider_done"
                 | "provider_retry"
+                | "assistant_committed"
+                | "assistant_delta"
+                | "text"
                 | "turn_start"
                 | "meta"
                 | "todo"
@@ -3815,7 +4084,40 @@ impl ProjectionReducer {
         } else {
             None
         };
-        let identity = projection_identity(event);
+        // Let provably late frames reach the deduplicated boundary diagnostic
+        // below. An unmatched turn alone is not proof of an old delivery and
+        // must not consume the identity a later replay could need.
+        let before_turn_start = !self.in_replay_mode
+            && event
+                .event_n
+                .zip(self.turn_start_event_n)
+                .is_some_and(|(position, boundary)| position < boundary);
+        if !before_turn_start
+            && matches!(
+                event.event.as_str(),
+                "assistant_committed" | "text" | "assistant_delta"
+            )
+            && event.journal_n.is_none()
+            && event
+                .turn_id
+                .as_ref()
+                .zip(self.current_turn_id.as_ref())
+                .is_some_and(|(turn, current)| turn != current)
+        {
+            return;
+        }
+        let mut identity = projection_identity(event);
+        let transport = uses_transport_counter(event, &identity);
+        let turn = event
+            .turn_id
+            .as_deref()
+            .or_else(|| event.payload["turn_id"].as_str())
+            .filter(|id| !id.is_empty());
+        if let (true, Some(turn)) = (transport, turn) {
+            // The open tail reuses the live ID and turn, even when it also
+            // carries a journal position. It must still match its live copy.
+            identity = format!("{identity}:{}:{turn}", event.event);
+        }
         let revision = event.wire_revision.unwrap_or(0);
         if let Some(previous) = self.seen_revisions.get(&identity) {
             if revision <= *previous {
@@ -3828,11 +4130,28 @@ impl ProjectionReducer {
         // number while the live copy carries only event_n and a different
         // synthetic ID.  Their sequence position is a safe overlap key; a
         // higher revision remains eligible as an in-place correction.
-        if let Some(position) = event
-            .journal_n
-            .or(event.event_n)
-            .map(|n| format!("{}:{}:{}", event.session_id, n, event.event))
-        {
+        // Native text spool rows retain the socket position. Their journal
+        // cursor may equal the socket ID of an earlier, identical delta.
+        let delivery_n = if transport && event.event == "text" {
+            event.event_n
+        } else if is_thinking_spool(event) {
+            None
+        } else {
+            event.journal_n.or(event.event_n)
+        };
+        if let Some(position) = delivery_n.map(|n| {
+            format!(
+                "{}:{}:{}:{}",
+                event.session_id,
+                n,
+                event.event,
+                turn.unwrap_or_default()
+            )
+        }) {
+            if transport && turn.is_none() && event.journal_n.is_none() {
+                self.connection_deliveries
+                    .insert(identity.clone(), position.clone());
+            }
             let fingerprint = delivery_fingerprint(event);
             if let Some((previous_fingerprint, previous_revision)) =
                 self.delivery_positions.get(&position)
@@ -3855,7 +4174,7 @@ impl ProjectionReducer {
         // the daemon store their transport counter in `event_n`; older frames
         // that carry only `journal_n` keep their identity-only ordering rather
         // than comparing across domains.
-        if !self.in_replay_mode
+        if before_turn_start
             && matches!(
                 event.event.as_str(),
                 "turn_start"
@@ -3873,10 +4192,6 @@ impl ProjectionReducer {
                     | "tool_result"
                     | "result"
             )
-            && event
-                .event_n
-                .zip(self.turn_start_event_n)
-                .is_some_and(|(position, boundary)| position < boundary)
         {
             self.diagnostics
                 .push("turn frame older than the current turn boundary ignored".into());
@@ -3884,6 +4199,9 @@ impl ProjectionReducer {
         }
         self.seen_revisions.insert(identity.clone(), revision);
         self.session_id = Some(event.session_id.clone());
+        if ends_reasoning(event) {
+            view.finish_thinking(theme);
+        }
         self.seed_legacy_anchor(event);
         match event.event.as_str() {
             "meta" => {
@@ -3937,6 +4255,7 @@ impl ProjectionReducer {
                 // A progress hint cannot reopen a terminal turn, resume a
                 // suspended turn, or conceal a daemon error.
                 if !self.turn_terminal
+                    && view.provider_retry.is_none()
                     && !matches!(
                         view.generation,
                         GenerationState::Error | GenerationState::Suspended
@@ -3948,6 +4267,7 @@ impl ProjectionReducer {
                 }
             }
             "user" | "user_accepted" => {
+                let previous = self.pending_image_input.take();
                 if let Some(text) = event.payload.get("text").and_then(Value::as_str) {
                     // Distinct accepted events are distinct prompts even when
                     // their text is identical. Replay/live overlap is handled
@@ -3959,12 +4279,37 @@ impl ProjectionReducer {
                         theme,
                     );
                     self.current_user_text = Some(text.to_owned());
+                    let accepted = event
+                        .journal_n
+                        .or_else(|| event.payload["accepted_event_n"].as_u64())
+                        .filter(|_| {
+                            event.turn_id.is_some() && event.turn_id == self.current_turn_id
+                        });
+                    if let Some(n) = accepted {
+                        if event.payload["attachments"]
+                            .as_array()
+                            .is_some_and(|items| items.iter().any(|item| item["is_image"] == true))
+                        {
+                            self.pending_image_input = Some((n, n, view.entries.len() - 1));
+                        } else if event.payload["steer"] == true
+                            && event.payload["steer_qid"]
+                                .as_str()
+                                .is_some_and(|id| !id.trim().is_empty())
+                            && !text.trim().is_empty()
+                            && event.payload["has_media"] != true
+                            && event.payload.get("attachments").is_none()
+                        {
+                            self.pending_image_input = previous
+                                .filter(|(_, latest, _)| n > *latest)
+                                .map(|(input, _, row)| (input, n, row));
+                        }
+                    }
                 }
             }
             "thinking" | "thinking_delta" => {
                 // Older daemons also sent untyped provider reasoning here.
-                // Only a qualified summary tied to a response can be shown.
-                if event.payload.get("summary").and_then(Value::as_bool) != Some(true) {
+                // Only a qualified frame tied to a response can be shown.
+                if visible_reasoning(&event.payload).is_none() {
                     return;
                 }
                 if self.turn_terminal {
@@ -3981,13 +4326,7 @@ impl ProjectionReducer {
                     return;
                 }
                 if let Some(text) = event.payload.get("text").and_then(Value::as_str) {
-                    self.select_assistant_response(event);
-                    self.assistant_text = text.to_owned();
-                    self.ensure_assistant(view, theme, event);
-                    if let Some(id) = self.assistant_entry_id.as_deref() {
-                        view.replace_speech_by_id(id, self.assistant_text.clone(), theme);
-                    }
-                    self.assistant_open = false;
+                    self.commit_assistant(event, text, view, theme);
                 }
             }
             "assistant_delta" | "text" => {
@@ -3998,6 +4337,14 @@ impl ProjectionReducer {
                 }
                 if let Some(text) = event.payload.get("text").and_then(Value::as_str) {
                     self.select_assistant_response(event);
+                    if event.turn_id.is_some()
+                        && self.assistant_seen_in_turn
+                        && !self.assistant_open
+                    {
+                        // Late deltas cannot reopen a sealed journal answer.
+                        return;
+                    }
+                    self.assistant_delta_n = event.event_n.filter(|_| transport);
                     self.assistant_text.push_str(text);
                     self.ensure_assistant(view, theme, event);
                     if let Some(id) = self.assistant_entry_id.as_deref() {
@@ -4042,6 +4389,7 @@ impl ProjectionReducer {
                     && !self.turn_terminal;
                 if !preserve_legacy_response {
                     self.local_response_anchor = receipt.map(str::to_owned);
+                    self.pending_image_input = None;
                     self.current_turn_id = event.turn_id.clone().or_else(|| {
                         event
                             .payload
@@ -4055,7 +4403,13 @@ impl ProjectionReducer {
                     self.assistant_open = false;
                     self.assistant_seen_in_turn = false;
                     self.assistant_entry_id = None;
+                    self.turn_entry_start = view.entries.len();
+                    self.cleared_prose.clear();
+                    self.thinking_streams.clear();
+                    self.live_notes.clear();
+                    self.after_tool = None;
                     self.tool_calls.clear();
+                    self.launched.clear();
                     self.tool_timings
                         .retain(|_, timing| matches!(timing, ToolTiming::Settled(_)));
                     self.refused_words.clear();
@@ -4088,6 +4442,7 @@ impl ProjectionReducer {
                 let first_end = !self.turn_end_seen;
                 let terminal_error = first_end && self.turn_terminal;
                 self.turn_end_seen = true;
+                self.settle_retry_note(view, theme);
                 if let Some(usage) = turn_end_usage {
                     usage.apply(view);
                 }
@@ -4136,7 +4491,7 @@ impl ProjectionReducer {
                 // (any terminal outcome) are untouched.
                 let still_running: Vec<String> = self
                     .tool_calls
-                    .iter()
+                    .keys()
                     .filter(|call_id| {
                         view.entries.iter().any(|entry| {
                             entry.id == format!("activity:{call_id}")
@@ -4196,11 +4551,27 @@ impl ProjectionReducer {
                 let actual_error = ["text", "message", "error"]
                     .into_iter()
                     .find_map(|key| event.payload.get(key)?.as_str().filter(|s| !s.is_empty()));
+                let service_error = crate::service::error_words(&event.payload, actual_error);
+                let refusal = service_error
+                    .as_ref()
+                    .filter(|(headline, _)| *headline == crate::service::DENIED.0)
+                    .map(|(_, text)| text.as_str());
+                // Never retain a credential echo, including a late diagnostic.
+                let actual_error = refusal.or(actual_error);
                 let terminal = event.payload.get("terminal").and_then(Value::as_bool);
+                // A late stream diagnostic cannot cancel an announced retry.
+                if terminal == Some(false) && view.provider_retry.is_some() {
+                    if let Some(message) = actual_error {
+                        self.diagnostics.push(message.to_owned());
+                    }
+                    return;
+                }
                 // Live errors and replayed journal rows share a checked code.
                 // Unknown wire values must never become terminal text.
                 let usage_code = event.payload["provider_code"].as_str().filter(|code| {
-                    terminal != Some(false) && kepik_types::is_provider_usage_limit(code)
+                    refusal.is_none()
+                        && terminal != Some(false)
+                        && kepik_types::is_provider_usage_limit(code)
                 });
                 let display_error = match usage_code {
                     Some(code @ kepik_types::CHATGPT_USAGE_LIMIT) => Some(format!(
@@ -4210,23 +4581,21 @@ impl ProjectionReducer {
                     Some(code) => Some(format!(
                         "Usage limit reached. Check the active account's usage before continuing. ({code})"
                     )),
-                    _ => actual_error.map(sanitize_latest_error),
+                    None => match &service_error {
+                        Some((headline, _)) => Some((*headline).to_owned()),
+                        None => actual_error.map(sanitize_latest_error),
+                    },
                 };
                 // Retain daemon-provided failure context before adding the
                 // diagnostic. A later successful event must not clear it.
                 if let Some(error) = &display_error {
                     view.latest_error = Some(error.clone());
                 }
-                // Keep the existing diagnostic verbatim; only the persistent
-                // focus projection is sanitized and bounded.
                 self.diagnostics.push(
                     actual_error
                         .unwrap_or("daemon reported an error")
                         .to_owned(),
                 );
-                if terminal == Some(true) {
-                    self.turn_terminal = true;
-                }
                 // A failed turn must leave a transcript row, not only a header
                 // band: without one, the ledger shows the user prompt and
                 // nothing after it, and scrolling can never recover the cause.
@@ -4234,6 +4603,7 @@ impl ProjectionReducer {
                 // flag, whose error ends the turn) create the row; a
                 // terminal:false provider-stream error must not.
                 if terminal != Some(false) {
+                    self.turn_terminal = true;
                     let turn_id = event
                         .turn_id
                         .clone()
@@ -4246,20 +4616,16 @@ impl ProjectionReducer {
                         })
                         .or_else(|| self.current_turn_id.clone())
                         .unwrap_or_else(|| "legacy".into());
-                    let text = display_error.unwrap_or_else(|| "daemon reported an error".into());
+                    // The band has room for one sentence; the row has the rest.
+                    let text = service_error
+                        .map(|(_, text)| text)
+                        .or(display_error)
+                        .unwrap_or_else(|| "daemon reported an error".into());
                     view.push_activity(format!("turn-error:{turn_id}"), '!', text, "failed", theme);
                 }
                 view.set_generation(GenerationState::Error);
             }
             "action" | "tool" => {
-                // Seal any streaming assistant prose emitted before this tool
-                // call so post-tool prose opens a new bubble below the tool
-                // cards in chronological order instead of appending above them.
-                if self.assistant_open {
-                    self.assistant_open = false;
-                    self.assistant_entry_id = None;
-                    self.assistant_text.clear();
-                }
                 let call_id = event
                     .payload
                     .get("call_id")
@@ -4271,19 +4637,20 @@ impl ProjectionReducer {
                     .or_else(|| event.payload.get("name"))
                     .and_then(Value::as_str)
                     .unwrap_or("unknown tool");
-                let target = event
-                    .payload
-                    .pointer("/arguments/path")
-                    .and_then(Value::as_str)
-                    .map(|path| format!(" {path}"))
-                    .unwrap_or_default();
+                let target = agent_text::target(&view.swarm, tool, &event.payload["arguments"]);
                 let marker = match tool {
                     "exec" | "proc" => '$',
                     "edit" | "write" => '<',
                     _ => '>',
                 };
-                let first_action = self.tool_calls.insert(call_id.to_owned());
-                if first_action {
+                if let std::collections::hash_map::Entry::Vacant(slot) =
+                    self.tool_calls.entry(call_id.to_owned())
+                {
+                    slot.insert(self.assistant_entry_id.take());
+                    self.assistant_open = false;
+                    self.assistant_seen_in_turn = false;
+                    self.assistant_text.clear();
+                    self.after_tool = Some(call_id.to_owned());
                     // Reused IDs must not inherit an earlier turn's timing.
                     self.tool_timings.remove(call_id);
                     if !self.in_replay_mode
@@ -4301,7 +4668,7 @@ impl ProjectionReducer {
                 view.push_activity(
                     format!("activity:{}", call_id),
                     marker,
-                    format!("{}{}", tool, target),
+                    format!("{tool} {target}").trim_end().to_owned(),
                     "running",
                     theme,
                 );
@@ -4312,34 +4679,27 @@ impl ProjectionReducer {
                     .get("call_id")
                     .and_then(Value::as_str)
                     .unwrap_or("unknown-call");
-                let source_status = event
-                    .payload
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown outcome");
-                let executed = event.payload.get("executed").and_then(Value::as_bool);
-                // Spec 6.2: a refused call keeps the daemon's own word even
-                // when executed:false; every other status keeps the explicit
-                // "not executed" projection (the daemon reported no effect).
-                // And once a call resolved to a refusal in this turn, every
-                // later frame for the same call passes the stored refused
-                // word: a denied result can never be clobbered by a neutral
-                // frame.
+                // A launch receipt says that the child started. Its card
+                // follows the child from here.
+                let child = event.payload["meta"]["subagent_handle"]
+                    .as_str()
+                    .filter(|_| event.payload["meta"]["launched"] == true);
+                // A later neutral frame must never erase a refusal.
                 let status = if let Some(refused) = self.refused_words.get(call_id) {
                     refused.clone()
+                } else if let Some(handle) = child {
+                    view.name_launch(call_id, handle);
+                    let agent = view.swarm.agents.iter().find(|a| a.handle == handle);
+                    match agent.filter(|agent| agent.terminal) {
+                        Some(agent) => agent.status.clone(),
+                        None => {
+                            self.launched.insert(handle.to_owned(), call_id.to_owned());
+                            "running".to_owned()
+                        }
+                    }
                 } else {
-                    let candidate = if executed == Some(false)
-                        && crate::tool_grouping::classify_status(Some(source_status))
-                            != crate::tool_grouping::Outcome::Refused
-                        && !matches!(source_status, "slate" | "cached")
-                    {
-                        "not executed".to_owned()
-                    } else {
-                        source_status.to_owned()
-                    };
-                    if crate::tool_grouping::classify_status(Some(&candidate))
-                        == crate::tool_grouping::Outcome::Refused
-                    {
+                    let candidate = tool_result_status(&event.payload).to_owned();
+                    if classify_status(Some(&candidate)) == Outcome::Refused {
                         self.refused_words
                             .insert(call_id.to_owned(), candidate.clone());
                     }
@@ -4349,9 +4709,18 @@ impl ProjectionReducer {
                     .payload
                     .get("text")
                     .and_then(Value::as_str)
+                    .filter(|_| child.is_none())
                     .unwrap_or_default();
+                let tool = event
+                    .payload
+                    .get("tool")
+                    .or_else(|| event.payload.get("name"));
+                let reports = tool
+                    .filter(|tool| *tool == "wait_agent")
+                    .and_then(|_| agent_text::waited(&view.swarm, source_text));
+                let source_text = reports.as_deref().unwrap_or(source_text);
                 let (text, output_omitted_chars) = bounded_tool_output(source_text);
-                if !self.tool_calls.contains(call_id) {
+                if !self.tool_calls.contains_key(call_id) {
                     let prefix = format!(
                         "unpaired result for {}: ",
                         call_id.chars().take(128).collect::<String>()
@@ -4408,17 +4777,7 @@ impl ProjectionReducer {
                         theme,
                     );
                     if updated && terminal {
-                        if let Some(ToolTiming::Live(started)) = self.tool_timings.get(call_id) {
-                            if let Some(elapsed) = now
-                                .checked_duration_since(*started)
-                                .filter(|_| !self.in_replay_mode && !self.resync_required)
-                            {
-                                self.tool_timings
-                                    .insert(call_id.to_owned(), ToolTiming::Settled(elapsed));
-                            } else {
-                                self.tool_timings.remove(call_id);
-                            }
-                        }
+                        self.settle_timing(call_id, now);
                     }
                 }
             }
@@ -4525,18 +4884,20 @@ impl ProjectionReducer {
                     && turn == self.current_turn_id.as_deref()
                     && matches!(
                         view.generation,
-                        GenerationState::Waiting | GenerationState::Generating
+                        GenerationState::Waiting
+                            | GenerationState::Generating
+                            | GenerationState::Error
                     )
-                    && event.payload["status"].as_u64() == Some(524)
                 {
-                    if let (Some(attempt), Some(delay)) = (
-                        event.payload["attempt"]
-                            .as_u64()
-                            .and_then(|n| u32::try_from(n).ok())
-                            .filter(|n| *n > 0),
-                        event.payload["delay_ms"].as_u64(),
-                    ) {
-                        view.provider_retry = Some((attempt, delay));
+                    if let Some(retry) = crate::service::ProviderRetry::from_wire(&event.payload) {
+                        // A stream error can arrive just before the retry.
+                        // Only the explicit retry supersedes its error band.
+                        if view.generation == GenerationState::Error {
+                            view.latest_error = None;
+                            view.set_generation(GenerationState::Waiting);
+                        }
+                        view.provider_retry = Some(retry);
+                        Self::offer_to_stop_retries(turn.unwrap_or_default(), view, theme);
                     }
                 }
             }
@@ -4562,10 +4923,47 @@ impl ProjectionReducer {
                         .as_ref()
                         .is_none_or(|current| request.context_n > current.context_n)
                 {
+                    if request.turn_id == self.current_turn_id && !self.turn_terminal {
+                        // Short retries start another request without a countdown.
+                        if view.generation == GenerationState::Error {
+                            view.latest_error = None;
+                            view.set_generation(GenerationState::Waiting);
+                        }
+                        // A retry starts a new request without a provider_done.
+                        // Only the open delta of that exact attempt can be
+                        // withdrawn. A replayed answer may already have sealed it.
+                        if let (Some(previous), Some(turn), Some(active)) = (
+                            &self.context_request,
+                            &request.turn_id,
+                            &self.assistant_entry_id,
+                        ) {
+                            if previous.turn_id == request.turn_id
+                                && previous.request_id != request.request_id
+                                && *active == format!("assistant:{turn}:{}", previous.request_id)
+                            {
+                                self.close_response(view, theme, !self.context_done);
+                            }
+                        }
+                        self.after_tool = None;
+                        if let Some((n, _, row)) = self
+                            .pending_image_input
+                            .filter(|(_, latest, _)| *latest < request.context_n)
+                        {
+                            self.pending_image_input = None;
+                            if event.payload["omitted_input_media_n"].as_u64() == Some(n) {
+                                let detail = kepik_types::InputImageOmission::parse(
+                                    &event.payload["input_image_omission"],
+                                );
+                                view.mark_omitted_images(row, detail, theme);
+                            }
+                        }
+                    }
                     self.context_watermark = Some(request.context_n);
                     view.provider_retry = None;
+                    self.settle_retry_note(view, theme);
                     view.context_observation = None;
                     self.context_request = Some(request);
+                    self.context_done = false;
                 }
             }
             "provider_done" => {
@@ -4587,8 +4985,9 @@ impl ProjectionReducer {
                 {
                     return;
                 }
-                view.provider_retry = None;
+                // Only a new request ends a retry wait. This may be a late completion.
                 view.context_observation = observation;
+                self.context_done = true;
             }
             "usage" => {
                 if let Some(usage) = usage_event {
@@ -4600,25 +4999,68 @@ impl ProjectionReducer {
             // adapter metadata also stay out of the transcript.
             "artifact" | "finish_metadata" | "provider_error" | "provider_cancelled" | "retry"
             | "effect_started" | "budget" => {}
+            // Journal bookkeeping that attach replays. The queue, the user row,
+            // the gate or the turn outcome already shows what each one records.
+            "steer"
+            | "queue_claimed"
+            | "quality_check"
+            | "quality_completion_honesty"
+            | "review_cancelled"
+            | "context_review"
+            | "context_handoff"
+            | "recovery_acknowledged"
+            | "clarification"
+            | "assumption" => {}
             // P4: an engine-emitted announcement (a capability transition, a
             // telemetry persistence failure). It is not transcript content and
             // carries no receipt, so it is a quiet activity line — never a
             // warning about a kind the client should have understood.
             "note" => {
                 if let Some(text) = note_text {
-                    let text: String = text
-                        .chars()
-                        .map(|character| {
-                            if character.is_control() {
-                                ' '
+                    // The journal and live copies can arrive in either order.
+                    // Keep a single reminder per turn, separate from the timer.
+                    match text.as_str() {
+                        "The provider timed out (HTTP 524). Kepik will retry automatically. You can stop at any time."
+                        | "The service is slow to answer. Kepik will retry automatically. You can stop at any time." => {
+                            let turn = self.current_turn_id.as_deref().unwrap_or(&identity);
+                            let id = format!("note:slow-service:{turn}");
+                            let words = if event.journal_n.is_some() {
+                                if view.entries.iter().any(|entry| entry.id == id) {
+                                    return;
+                                }
+                                Self::RETRY_HISTORY
                             } else {
-                                character
-                            }
-                        })
-                        .take(NOTE_TEXT_MAX)
-                        .collect();
-                    view.push_activity(format!("note:{identity}"), '·', text, "note", theme);
+                                Self::RETRY_ACTION
+                            };
+                            view.push_activity(id, '·', words.to_owned(), "note", theme);
+                        }
+                        text => self.push_note(event, &identity, text, view, theme),
+                    }
                 }
+            }
+            "subagent_message" => {
+                if let Some(text) = agent_text::collected(&view.swarm, &event.payload) {
+                    self.push_note(event, &identity, &text, view, theme);
+                    return;
+                }
+                let field = |key: &str| {
+                    event.payload[key]
+                        .as_str()
+                        .filter(|text| !text.trim().is_empty())
+                };
+                let Some(text) = field("text") else {
+                    self.diagnostics
+                        .push("subagent_message ignored: text must be a non-empty string".into());
+                    return;
+                };
+                let from = field("from_name")
+                    .or_else(|| field("from_handle"))
+                    .unwrap_or("subagent");
+                let to = field("to_name")
+                    .or_else(|| field("to_handle"))
+                    .unwrap_or("parent");
+                let text = format!("{from} → {to}: {text}");
+                self.push_note(event, &identity, &text, view, theme);
             }
             "review" => {
                 // Parsing happened before identity bookkeeping; malformed
@@ -4687,7 +5129,19 @@ impl ProjectionReducer {
             | EVENT_SUBAGENT_FINISH
             | EVENT_SUBAGENT_TERMINAL => {
                 if let Some(frame) = subagent_frame {
+                    let finish = match &frame {
+                        ParsedSubagentFrame::ChildFinish(finish) => Some(finish.clone()),
+                        _ => None,
+                    };
                     apply_subagent_frame(frame, view);
+                    let call = finish
+                        .as_ref()
+                        .and_then(|finish| self.launched.remove(&finish.handle));
+                    if let (Some(finish), Some(call)) = (finish, call) {
+                        let error = finish.error.as_deref().unwrap_or_default();
+                        view.update_activity_result(&call, error, finish.status, theme);
+                        self.settle_timing(&call, now);
+                    }
                 }
             }
             EVENT_DT_ROUTE | EVENT_DT_PHASE | EVENT_DT_CANDIDATE | EVENT_DT_PROBE
@@ -4709,6 +5163,10 @@ impl ProjectionReducer {
                         composer.effects_posture = posture;
                     }
                 }
+            }
+            // Another client changed the level, or the service facts arrived.
+            "reasoning" => {
+                crate::settings::Settings::live_reasoning(view, &event.payload, &event.session_id);
             }
             "resync_required" => {
                 // Session-scoped daemon marker: this client lagged the live
@@ -4876,7 +5334,100 @@ impl ProjectionReducer {
         }
     }
 
-    fn upsert_thinking(&self, view: &mut ViewState, theme: &Theme, event: &WireEvent) {
+    fn settle_timing(&mut self, call_id: &str, now: Instant) {
+        if let Some(ToolTiming::Live(started)) = self.tool_timings.get(call_id) {
+            if let Some(elapsed) = now
+                .checked_duration_since(*started)
+                .filter(|_| !self.in_replay_mode && !self.resync_required)
+            {
+                self.tool_timings
+                    .insert(call_id.to_owned(), ToolTiming::Settled(elapsed));
+            } else {
+                self.tool_timings.remove(call_id);
+            }
+        }
+    }
+
+    const RETRY_ACTION: &str = "You can stop automatic retries at any time.";
+    const RETRY_HISTORY: &str = "The service was slow to answer. Kepik scheduled another attempt.";
+
+    /// The engine sends this note once per turn. Each later wait reuses it.
+    fn offer_to_stop_retries(turn: &str, view: &mut ViewState, theme: &Theme) {
+        let id = format!("note:slow-service:{turn}");
+        if view.entries.iter().any(|entry| entry.id == id) {
+            view.push_activity(id, '·', Self::RETRY_ACTION.into(), "note", theme);
+        }
+    }
+
+    /// The advice to stop only makes sense while a wait is running.
+    fn settle_retry_note(&self, view: &mut ViewState, theme: &Theme) {
+        let Some(turn) = &self.current_turn_id else {
+            return;
+        };
+        let id = format!("note:slow-service:{turn}");
+        if view
+            .entries
+            .iter()
+            .skip(self.turn_entry_start)
+            .any(|entry| entry.id == id && entry.raw_text == Self::RETRY_ACTION)
+        {
+            view.push_activity(id, '·', Self::RETRY_HISTORY.into(), "note", theme);
+        }
+    }
+
+    /// The daemon journals a note before sending a live copy that does not name
+    /// its row. Within a turn, each journal row claims one identical live note.
+    fn push_note(
+        &mut self,
+        event: &WireEvent,
+        identity: &str,
+        text: &str,
+        view: &mut ViewState,
+        theme: &Theme,
+    ) {
+        let text: String = text
+            .chars()
+            .map(|character| {
+                if character.is_control() {
+                    ' '
+                } else {
+                    character
+                }
+            })
+            .take(NOTE_TEXT_MAX)
+            .collect();
+        if event.journal_n.is_none() {
+            self.live_notes.push(text.clone());
+        } else if let Some(index) = self.live_notes.iter().position(|note| *note == text) {
+            self.live_notes.swap_remove(index);
+            return;
+        }
+        view.push_activity(format!("note:{identity}"), '·', text, "note", theme);
+    }
+
+    /// Forget the rendered rows, but remember which prose the cumulative
+    /// commit will repeat. The answer still being written stays on screen.
+    pub fn clear_visible_transcript(&mut self, view: &mut ViewState, theme: &Theme) {
+        let open = self
+            .assistant_entry_id
+            .clone()
+            .filter(|_| self.assistant_open);
+        for entry in view.entries.iter().skip(self.turn_entry_start) {
+            if matches!(entry.kind, EntryKind::Speech { is_user: false })
+                && open.as_deref() != Some(entry.id.as_str())
+            {
+                self.cleared_prose.push_str(&entry.raw_text);
+            }
+        }
+        view.clear_visible_transcript();
+        self.turn_entry_start = 0;
+        self.pending_image_input = None;
+        if let Some(id) = open {
+            view.push_turn_with_id(id, self.assistant_text.clone(), false, theme);
+        }
+    }
+
+    fn upsert_thinking(&mut self, view: &mut ViewState, theme: &Theme, event: &WireEvent) {
         let Some(response_id) = event
             .payload
             .get("response_id")
@@ -4902,7 +5453,140 @@ impl ProjectionReducer {
                 .or(self.current_turn_id.as_deref()))
             .unwrap_or("legacy");
         let id = format!("thinking:{}:{turn_id}:{response_id}", event.session_id);
-        view.append_thinking_summary(id, text, theme);
+        let stream = self.thinking_streams.entry(id.clone()).or_default();
+        let delta = |text| crate::reasoning::ReasoningDelta {
+            id: id.clone(),
+            response_id,
+            text,
+            raw: visible_reasoning(&event.payload) == Some(true),
+            elapsed_ms: event.payload.get("elapsed_ms").and_then(Value::as_u64),
+        };
+        if !is_thinking_spool(event) {
+            if event.event_n.is_some() && event.event_n <= stream.through {
+                return;
+            }
+            stream.text.push_str(text);
+            view.apply_reasoning(delta(text), false, theme);
+            return;
+        }
+        // Groups arrive in order and are complete. Compare each one with the
+        // live text after the last confirmed group, at the same offset.
+        let start = stream.confirmed;
+        stream.confirmed += text.len();
+        stream.through = stream.through.max(event.event_n);
+        if stream.text[start..].starts_with(text) {
+            return;
+        }
+        if let Some(rest) = text.strip_prefix(&stream.text[start..]) {
+            stream.text.push_str(rest);
+            view.apply_reasoning(delta(rest), false, theme);
+        } else {
+            stream.text.truncate(start);
+            stream.text.push_str(text);
+            view.apply_reasoning(delta(&stream.text), true, theme);
+        }
+    }
+
+    fn close_response(&mut self, view: &mut ViewState, theme: &Theme, discard_open: bool) {
+        if discard_open && self.assistant_open {
+            if let Some((index, row)) = view
+                .entries
+                .iter()
+                .enumerate()
+                .skip(self.turn_entry_start)
+                .rev()
+                .find(|(_, entry)| matches!(entry.kind, EntryKind::Speech { is_user: false }))
+            {
+                if Some(row.id.as_str()) == self.assistant_entry_id.as_deref() {
+                    view.correct_assistant_suffix(index, "", theme);
+                }
+            }
+        }
+        self.assistant_open = false;
+        self.assistant_seen_in_turn = false;
+        self.assistant_entry_id = None;
+        self.assistant_delta_n = None;
+        self.assistant_text.clear();
+    }
+
+    fn commit_assistant(
+        &mut self,
+        event: &WireEvent,
+        text: &str,
+        view: &mut ViewState,
+        theme: &Theme,
+    ) {
+        if event.journal_n.is_some() {
+            if text.is_empty() && event.turn_id.is_some() && event.turn_id == self.current_turn_id {
+                if self.assistant_entry_id.as_deref()
+                    == Some(self.response_entry_id(event).as_str())
+                {
+                    self.close_response(view, theme, true);
+                }
+                return;
+            }
+            if text.is_empty() && event.payload["tool_calls"].is_array() {
+                return;
+            }
+            if let Some(Some(id)) = event
+                .payload
+                .pointer("/tool_calls/0/id")
+                .and_then(Value::as_str)
+                .and_then(|call| self.tool_calls.get(call))
+            {
+                // A replayed pre-tool answer can arrive after a later
+                // response started. It never becomes the active stream.
+                view.replace_speech_by_id(id, text.to_owned(), theme);
+                return;
+            }
+        }
+        let mut remaining = text;
+        if event.event == "assistant_committed"
+            && event.journal_n.is_none()
+            && event.turn_id.is_some()
+            && event.turn_id == self.current_turn_id
+            && event.payload["response_id"].is_null()
+            && event.payload["request_id"].is_null()
+        {
+            // Only the live commit contains all of the turn's prose.
+            // Consume each sealed segment once, even if consecutive
+            // segments are identical. A correction replaces the suffix.
+            if text.is_empty() {
+                self.close_response(view, theme, true);
+                return;
+            }
+            remaining = text
+                .strip_prefix(self.cleared_prose.as_str())
+                .unwrap_or(text);
+            for (index, entry) in view.entries.iter().enumerate().skip(self.turn_entry_start) {
+                if !matches!(entry.kind, EntryKind::Speech { is_user: false }) {
+                    continue;
+                }
+                if self.assistant_entry_id.as_deref() == Some(entry.id.as_str()) {
+                    break;
+                }
+                let Some(rest) = remaining.strip_prefix(entry.raw_text.as_str()) else {
+                    self.assistant_entry_id = (!remaining.is_empty()).then(|| entry.id.clone());
+                    self.assistant_text = remaining.to_owned();
+                    self.assistant_open = false;
+                    self.assistant_seen_in_turn = self.assistant_entry_id.is_some();
+                    view.correct_assistant_suffix(index, remaining, theme);
+                    return;
+                };
+                remaining = rest;
+            }
+            if remaining.is_empty() {
+                self.close_response(view, theme, true);
+                return;
+            }
+        }
+        self.select_assistant_response(event);
+        self.assistant_text = remaining.to_owned();
+        self.ensure_assistant(view, theme, event);
+        if let Some(id) = self.assistant_entry_id.as_deref() {
+            view.replace_speech_by_id(id, self.assistant_text.clone(), theme);
+        }
+        self.assistant_open = false;
     }
 
     fn select_assistant_response(&mut self, event: &WireEvent) {
@@ -4929,9 +5613,18 @@ impl ProjectionReducer {
             .get("response_id")
             .or_else(|| event.payload.get("request_id"))
             .and_then(Value::as_str);
-        match response_id {
-            Some(response_id) => format!("assistant:{turn_id}:{response_id}"),
-            None => format!("assistant:{turn_id}"),
+        if let Some(id) = response_id {
+            format!("assistant:{turn_id}:{id}")
+        } else if let Some(call) = &self.after_tool {
+            format!("assistant:{turn_id}:after:{call}")
+        } else if let Some(request) = self
+            .context_request
+            .as_ref()
+            .filter(|r| r.turn_id.as_deref() == Some(turn_id))
+        {
+            format!("assistant:{turn_id}:{}", request.request_id)
+        } else {
+            format!("assistant:{turn_id}")
         }
     }
 
@@ -4941,7 +5634,14 @@ impl ProjectionReducer {
         }
         if !self.assistant_open {
             let id = self.assistant_entry_id.clone().unwrap_or_default();
-            view.push_turn_with_id(id, String::new(), false, theme);
+            if !view
+                .entries
+                .iter()
+                .skip(self.turn_entry_start)
+                .any(|entry| entry.id == id)
+            {
+                view.push_turn_with_id(id, String::new(), false, theme);
+            }
             self.assistant_open = true;
         }
         self.assistant_seen_in_turn = true;
@@ -5116,7 +5816,10 @@ mod tests {
                        "planned_effort":"max"});
         reducer.reduce(&live(1, "b", 5, b.clone()), &mut view, &theme);
         assert_eq!(view.model.as_deref(), Some("b"));
-        assert_eq!(view.composer_metadata().unwrap().planned_effort, None);
+        assert_eq!(
+            view.composer_metadata().unwrap().planned_effort,
+            Some(ComposerEffort::Max)
+        );
         let a = json!({"model":"a", "model_revision":7, "effects_posture":"staged",
                        "planned_effort":"low"});
         reducer.reduce(&live(2, "a", 7, a), &mut view, &theme);
@@ -5548,7 +6251,10 @@ mod tests {
                 &theme,
             );
             assert_eq!(view.generation, GenerationState::Error);
-            assert_eq!(view.latest_error.as_deref(), Some("provider failed"));
+            assert_eq!(
+                view.latest_error.as_deref(),
+                Some("The service returned an error.")
+            );
         }
         reducer.reduce(&event(8, "turn_suspend", json!({})), &mut view, &theme);
         reducer.reduce(
@@ -5571,7 +6277,10 @@ mod tests {
         // resurrect Idle or hide the retained cause.
         assert_eq!(view.generation, GenerationState::Error);
         assert_eq!(view.stop_reason.as_deref(), Some("error"));
-        assert_eq!(view.latest_error.as_deref(), Some("provider failed"));
+        assert_eq!(
+            view.latest_error.as_deref(),
+            Some("The service returned an error.")
+        );
         assert_eq!(reducer.queue, vec![json!({"qid":"q1"})]);
         assert_eq!(reducer.queue_revision, Some(3));
         assert_eq!(view.queue_depth, 1);
@@ -5596,7 +6305,10 @@ mod tests {
             view.entries[1].raw_text,
             "unrecognized daemon event: future-status"
         );
-        assert_eq!(view.latest_error.as_deref(), Some("provider failed"));
+        assert_eq!(
+            view.latest_error.as_deref(),
+            Some("The service returned an error.")
+        );
     }
 
     /// A failed turn must stay failure-shaped after its terminal frame, and
@@ -5634,7 +6346,10 @@ mod tests {
         );
         assert_eq!(view.generation, GenerationState::Error);
         assert_eq!(view.stop_reason.as_deref(), Some("error"));
-        assert_eq!(view.latest_error.as_deref(), Some("provider failed"));
+        assert_eq!(
+            view.latest_error.as_deref(),
+            Some("The service returned an error.")
+        );
 
         reducer.reduce(
             &event(4, "turn_start", json!({"turn_id":"turn-2"})),
@@ -5713,6 +6428,257 @@ mod tests {
     }
 
     #[test]
+    fn access_refusals_never_copy_echoed_text_into_the_ledger_or_diagnostics() {
+        let theme = Theme::load();
+        for (mut payload, expected) in [
+            (
+                json!({"message":"provider stream failed: provider HTTP 401: ECHO"}),
+                "HTTP 401",
+            ),
+            (
+                json!({"http_status":403,"provider_code":"insufficient_quota","message":"ECHO"}),
+                "HTTP 403",
+            ),
+            (
+                json!({"provider_code":"invalid_api_key","message":"ECHO"}),
+                "invalid_api_key",
+            ),
+            (
+                json!({"message":r#"[{"code":500},{"error":{"status":"403","type":"permission_error","message":"ECHO"}}]"#}),
+                "HTTP 403 · permission_error",
+            ),
+            (
+                json!({"http_status":500,"error":{"code":"authentication_error"},"text":"ECHO"}),
+                "HTTP 500 · authentication_error",
+            ),
+        ] {
+            let mut view = ViewState::new(80, 24);
+            let mut reducer = ProjectionReducer::default();
+            payload["terminal"] = json!(true);
+            reducer.reduce_replay_items([event(1, "error", payload)], &mut view, &theme);
+            assert_eq!(view.latest_error.as_deref(), Some(crate::service::DENIED.0));
+            let row = &view.entries[0].raw_text;
+            assert!(row.contains(expected) && !row.contains("ECHO"), "{row}");
+            assert!(reducer
+                .diagnostics
+                .iter()
+                .all(|text| !text.contains("ECHO")));
+        }
+    }
+
+    #[test]
+    fn a_stream_error_does_not_hide_the_retry_or_show_json_in_the_band() {
+        let theme = Theme::load();
+        let mut view = ViewState::new(80, 24);
+        let mut reducer = ProjectionReducer::default();
+        let live = |n, kind, mut payload: Value| {
+            payload["turn_id"] = json!("t");
+            WireEvent::live("session", n, kind, payload)
+        };
+        let raw = r#"{"error":{"message":"busy"}}"#;
+        let failed = |n| live(n, "error", json!({"message":raw,"terminal":false}));
+        let retry = |n| {
+            live(
+                n,
+                "provider_retry",
+                json!({"class":"transport","attempt":1,"delay_ms":1000}),
+            )
+        };
+        reducer.reduce(&live(1, "turn_start", json!({})), &mut view, &theme);
+        reducer.reduce(&failed(2), &mut view, &theme);
+        assert_eq!(
+            view.latest_error.as_deref(),
+            Some("The service returned an error.")
+        );
+        assert_eq!(reducer.diagnostics.last().unwrap(), raw);
+        for frame in [
+            retry(3),
+            failed(4),
+            live(5, "phase", json!({"phase":"starting"})),
+        ] {
+            reducer.reduce(&frame, &mut view, &theme);
+            assert_eq!(
+                view.provider_retry.unwrap().label(),
+                "No connection, trying again in 1 s"
+            );
+            assert_eq!(view.generation, GenerationState::Waiting);
+            assert_eq!(view.latest_error, None);
+            assert!(view.entries.is_empty());
+        }
+        reducer.reduce(
+            &live(6, "error", json!({"message":raw,"terminal":true})),
+            &mut view,
+            &theme,
+        );
+        reducer.reduce(&retry(7), &mut view, &theme);
+        assert_eq!(view.provider_retry, None);
+        assert_eq!(view.generation, GenerationState::Error);
+        assert_eq!(view.entries.len(), 1);
+    }
+
+    #[test]
+    fn active_retry_restores_only_the_open_turn_and_deduplicates_a_late_live_note() {
+        let theme = Theme::load();
+        let mut view = ViewState::new(80, 24);
+        let mut reducer = ProjectionReducer::default();
+        let note = json!({"text":"The service is slow to answer. Kepik will retry automatically. You can stop at any time."});
+        let retry = json!({"turn_id":"t","class":"timeout","attempt":3,"delay_ms":2400});
+        let initial = json!({"running":true,"active_retry":retry,"replay":[
+            event(1,"turn_start",json!({"turn_id":"t"})),
+            event(2,"note",note.clone()),
+            event(3,"retry",json!({"attempt":1,"delay_ms":9000})),
+        ]});
+        reducer
+            .apply_attach_result(&initial, &mut view, &theme)
+            .unwrap();
+        assert_eq!(
+            view.provider_retry.unwrap().label(),
+            "The service is slow to answer, trying again in 3 s (attempt 3)"
+        );
+        assert_eq!(
+            view.entries[0].raw_text,
+            "You can stop automatic retries at any time."
+        );
+        reducer.reduce(
+            &WireEvent::live("session", 1, "note", note),
+            &mut view,
+            &theme,
+        );
+        assert_eq!(view.entries.len(), 1);
+        assert_eq!(
+            view.entries[0].raw_text,
+            "You can stop automatic retries at any time."
+        );
+        for snapshot in [
+            json!({"running":true}),
+            json!({"running":true,"active_retry":{"turn_id":"old","attempt":1,"delay_ms":4000}}),
+            json!({"running":false,"active_retry":retry}),
+            json!({"running":true,"active_retry":retry,"replay":[
+                event(4,"turn_end",json!({"turn_id":"t","stop_reason":"done"}))
+            ]}),
+        ] {
+            reducer
+                .apply_attach_result(&snapshot, &mut view, &theme)
+                .unwrap();
+            assert!(view.provider_retry.is_none());
+        }
+    }
+
+    #[test]
+    fn retry_notes_explain_the_wait_once_live_and_on_replay() {
+        let theme = Theme::load();
+        for text in [
+            "The provider timed out (HTTP 524). Kepik will retry automatically. You can stop at any time.",
+            "The service is slow to answer. Kepik will retry automatically. You can stop at any time.",
+        ] {
+            let mut view = ViewState::new(80, 24);
+            let mut reducer = ProjectionReducer::default();
+            let note = json!({"text": text});
+            let durable = event(4, "note", note.clone());
+            for frame in [
+                event(1, "turn_start", json!({"turn_id":"t"})),
+                WireEvent::live("session", 2, "note", note),
+                WireEvent::live(
+                    "session",
+                    3,
+                    "provider_retry",
+                    json!({"turn_id":"t","status":524,"attempt":1,"delay_ms":1000}),
+                ),
+            ] {
+                reducer.reduce(&frame, &mut view, &theme);
+            }
+            assert_eq!(
+                view.provider_retry.unwrap().class,
+                crate::service::RetryClass::Timeout
+            );
+            reducer.reduce_replay_items([&durable], &mut view, &theme);
+            assert_eq!(view.entries.len(), 1);
+            assert_eq!(
+                view.entries[0].raw_text,
+                "You can stop automatic retries at any time."
+            );
+
+            let mut replay = ViewState::new(80, 24);
+            ProjectionReducer::default().reduce_replay_items([durable], &mut replay, &theme);
+            assert_eq!(
+                replay.entries[0].raw_text,
+                "The service was slow to answer. Kepik scheduled another attempt."
+            );
+            reducer.reduce(
+                &event(5, "provider_request", json!({"turn_id":"t","request_id":"r2","context_n":5})),
+                &mut view,
+                &theme,
+            );
+            assert_eq!(view.entries[0].raw_text, replay.entries[0].raw_text);
+            reducer.reduce(
+                &WireEvent::live(
+                    "session",
+                    6,
+                    "provider_retry",
+                    json!({"turn_id":"t","status":524,"attempt":2,"delay_ms":2000}),
+                ),
+                &mut view,
+                &theme,
+            );
+            assert_eq!(
+                view.entries[0].raw_text,
+                "You can stop automatic retries at any time."
+            );
+            reducer.reduce(&event(7, "turn_end", json!({"turn_id":"t","reason":"done"})), &mut view, &theme);
+            assert_eq!(view.entries.len(), 1);
+            assert_eq!(view.entries[0].raw_text, replay.entries[0].raw_text);
+        }
+    }
+
+    #[test]
+    fn a_new_request_without_a_countdown_clears_only_a_transient_error() {
+        let theme = Theme::load();
+        for terminal in [false, true] {
+            let mut view = ViewState::new(80, 24);
+            let mut reducer = ProjectionReducer::default();
+            for frame in [
+                event(1, "turn_start", json!({"turn_id":"t"})),
+                event(
+                    2,
+                    "provider_request",
+                    json!({"turn_id":"t","request_id":"a","context_n":2}),
+                ),
+                event(
+                    3,
+                    "error",
+                    json!({"turn_id":"t","terminal":terminal,"message":"blocked"}),
+                ),
+                event(
+                    4,
+                    "provider_request",
+                    json!({"turn_id":"t","request_id":"b","context_n":4}),
+                ),
+            ] {
+                reducer.reduce(&frame, &mut view, &theme);
+            }
+            if terminal {
+                assert!(view.latest_error.is_some());
+                assert_eq!(view.generation, GenerationState::Error);
+                continue;
+            }
+            assert_eq!(view.generation, GenerationState::Waiting);
+            reducer.reduce(
+                &event(5, "text", json!({"turn_id":"t","text":"Done"})),
+                &mut view,
+                &theme,
+            );
+            reducer.reduce(
+                &event(6, "turn_end", json!({"turn_id":"t","reason":"done"})),
+                &mut view,
+                &theme,
+            );
+            assert_eq!(view.generation, GenerationState::Idle);
+            assert!(view.latest_error.is_none());
+            assert!(painted(&view).contains("Done"));
+        }
+    }
+
+    #[test]
     fn provider_retry_is_transient_and_scoped_to_the_active_turn() {
         let theme = Theme::load();
         let mut view = ViewState::new(80, 24);
@@ -5733,7 +6699,10 @@ mod tests {
         reducer.reduce(&retry(2, "old"), &mut view, &theme);
         assert_eq!(view.provider_retry, None);
         reducer.reduce(&retry(3, "t"), &mut view, &theme);
-        assert_eq!(view.provider_retry, Some((3, 4000)));
+        assert_eq!(
+            view.provider_retry.unwrap().label(),
+            "The service is slow to answer, trying again in 4 s (attempt 3)"
+        );
         assert!(view.entries.is_empty());
         reducer.reduce(
             &event(
@@ -5748,12 +6717,23 @@ mod tests {
         reducer.reduce(&retry(5, "t"), &mut view, &theme);
         assert!(view.provider_retry.is_some());
         reducer.reduce(
-            &event(6, "turn_end", json!({"turn_id":"t","reason":"interrupted"})),
+            &event(
+                6,
+                "provider_done",
+                json!({"turn_id":"t","request_id":"r","context_n":4}),
+            ),
+            &mut view,
+            &theme,
+        );
+        assert!(reducer.context_done);
+        assert!(view.provider_retry.is_some());
+        reducer.reduce(
+            &event(7, "turn_end", json!({"turn_id":"t","reason":"interrupted"})),
             &mut view,
             &theme,
         );
         assert_eq!(view.provider_retry, None);
-        reducer.reduce(&retry(7, "t"), &mut view, &theme);
+        reducer.reduce(&retry(8, "t"), &mut view, &theme);
         assert_eq!(view.provider_retry, None);
     }
 
@@ -5896,9 +6876,18 @@ mod tests {
         assert_eq!(view.generation, GenerationState::Waiting);
         assert_eq!(view.latest_error, None);
         assert!(view.entries.is_empty());
-        for (n, code) in ["rate_limit_exceeded", "insufficient_quota\nprivate"]
-            .into_iter()
-            .enumerate()
+        for (n, (code, words)) in [
+            (
+                "rate_limit_exceeded",
+                "Too many requests. Wait a little before continuing here. (rate_limit_exceeded)",
+            ),
+            (
+                "insufficient_quota\nprivate",
+                "The service returned an error.",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
         {
             reducer.reduce(
                 &WireEvent::live(
@@ -5913,11 +6902,12 @@ mod tests {
                 &mut view,
                 &theme,
             );
+            let headline = view.latest_error.as_deref().unwrap();
+            assert!(words.starts_with(headline), "{headline}");
             assert_eq!(
-                view.latest_error.as_deref(),
-                Some("provider\u{fffd}failure")
+                view.entries[0].raw_text,
+                format!("{words}\nDetails: provider failure")
             );
-            assert_eq!(view.entries[0].raw_text, "provider\u{fffd}failure");
         }
     }
 
@@ -6215,6 +7205,264 @@ mod tests {
     }
 
     #[test]
+    fn shared_image_omission_annotates_one_user_row_on_live_and_replay() {
+        use unicode_width::UnicodeWidthStr;
+
+        let theme = Theme::load();
+        let replay = [
+            event(1, "turn_start", json!({"turn_id":"t"})),
+            event(
+                2,
+                "user",
+                json!({"turn_id":"t","text":"Compare",
+                "attachments":[{"is_image":true,"name":"private.png"}]}),
+            ),
+            event(
+                3,
+                "provider_request",
+                json!({"turn_id":"t","request_id":"r",
+                "omitted_input_media_n":2}),
+            ),
+        ];
+        for live in [true, false] {
+            let mut view = ViewState::new(80, 24);
+            let mut reducer = ProjectionReducer::default();
+            if live {
+                reducer.reduce(&replay[0], &mut view, &theme);
+                let mut user = replay[1].payload.clone();
+                user["accepted_event_n"] = json!(2);
+                reducer.reduce(
+                    &WireEvent::live("session", 12, "user", user),
+                    &mut view,
+                    &theme,
+                );
+                let mut request = replay[2].payload.clone();
+                request["context_n"] = json!(3);
+                reducer.reduce(
+                    &WireEvent::live("session", 13, "provider_request", request),
+                    &mut view,
+                    &theme,
+                );
+                assert!(rendered_text(&view).contains("Some images did not fit"));
+            }
+            reducer.reduce_replay(&replay, &mut view, &theme);
+            reducer.reduce_replay(&replay, &mut view, &theme);
+            assert_eq!(view.entries.len(), 1);
+            assert_eq!(view.entries[0].raw_text, "Compare");
+            assert_eq!(view.turns[0].text, "Compare");
+            for width in [20, 80] {
+                view.resize(width, 24, &theme);
+                let rendered = rendered_text(&view);
+                let text = rendered.split_whitespace().collect::<Vec<_>>().join(" ");
+                assert_eq!(text, "Compare Some images did not fit. Send fewer at once.");
+                let available = usize::from(width) - 2 * crate::state::LEDGER_GUTTER;
+                assert!(rendered.lines().all(|line| line.width() <= available));
+            }
+        }
+    }
+
+    #[test]
+    fn shared_image_omission_describes_only_verified_first_dispatch_counts() {
+        use unicode_width::UnicodeWidthStr;
+
+        let theme = Theme::load();
+        let generic = "Some images did not fit. Send fewer at once.";
+        for (total, detail, expected) in [
+            (
+                4,
+                json!({"omitted":2,"total":4}),
+                "The first 2 of 4 images were not sent. Send them separately.",
+            ),
+            (
+                1,
+                json!({"omitted":1,"total":1}),
+                "This image did not fit. Try a model with a larger context window.",
+            ),
+            (
+                4,
+                json!({"omitted":1,"total":4}),
+                "The first of 4 images was not sent. Send it separately.",
+            ),
+            (
+                4,
+                json!({"omitted":4,"total":4}),
+                "None of the 4 images were sent. Send them separately.",
+            ),
+            (4, json!({"omitted":"2","total":4}), generic),
+            (4, json!({"omitted":5,"total":4}), generic),
+        ] {
+            let images = (0..total)
+                .map(|i| json!({"name":format!("{i}.png"),"is_image":true}))
+                .collect::<Vec<_>>();
+            let rows = [
+                event(1, "turn_start", json!({"turn_id":"t"})),
+                event(
+                    2,
+                    "user",
+                    json!({"turn_id":"t","text":"Compare","attachments":images}),
+                ),
+                event(
+                    3,
+                    "provider_request",
+                    json!({"turn_id":"t","request_id":"r","omitted_input_media_n":2,
+                           "input_image_omission":detail}),
+                ),
+                event(
+                    4,
+                    "provider_request",
+                    json!({"turn_id":"t","request_id":"retry","omitted_input_media_n":2,
+                           "input_image_omission":{"omitted":3,"total":4}}),
+                ),
+            ];
+            let mut view = ViewState::new(20, 24);
+            let mut reducer = ProjectionReducer::default();
+            reducer.reduce_replay(&rows, &mut view, &theme);
+            reducer.reduce_replay(&rows, &mut view, &theme);
+            assert_eq!(view.entries.len(), 1);
+            assert_eq!(view.entries[0].raw_text, "Compare");
+            assert_eq!(view.turns[0].text, "Compare");
+            assert_eq!(view.entries[0].status.as_deref(), Some(expected));
+            let rendered = rendered_text(&view);
+            let available = 20 - 2 * crate::state::LEDGER_GUTTER;
+            assert!(rendered.lines().all(|line| line.width() <= available));
+            assert_eq!(
+                rendered.split_whitespace().collect::<Vec<_>>().join(" "),
+                format!("Compare {expected}")
+            );
+        }
+    }
+
+    #[test]
+    fn shared_image_omission_tracks_the_original_input_across_queued_steering() {
+        let theme = Theme::load();
+        let replay = [
+            event(1, "turn_start", json!({"turn_id":"t"})),
+            event(
+                2,
+                "user",
+                json!({"turn_id":"t","text":"Compare",
+                   "attachments":[{"is_image":true,"name":"private.png"}]}),
+            ),
+            event(
+                3,
+                "user",
+                json!({"turn_id":"t","text":"Read the sign.",
+                   "steer":true,"steer_qid":"q"}),
+            ),
+            event(
+                4,
+                "provider_request",
+                json!({"turn_id":"t","request_id":"r",
+                   "omitted_input_media_n":2,"input_image_omission":{"omitted":1,"total":1}}),
+            ),
+            event(
+                5,
+                "provider_request",
+                json!({"turn_id":"t","request_id":"retry",
+                   "omitted_input_media_n":2}),
+            ),
+        ];
+        for live in [true, false] {
+            let mut view = ViewState::new(80, 24);
+            let mut reducer = ProjectionReducer::default();
+            if live {
+                reducer.reduce(&replay[0], &mut view, &theme);
+                for row in &replay[1..] {
+                    let mut payload = row.payload.clone();
+                    let n = row.journal_n.unwrap();
+                    let key = if row.event == "user" {
+                        "accepted_event_n"
+                    } else {
+                        "context_n"
+                    };
+                    payload[key] = json!(n);
+                    reducer.reduce(
+                        &WireEvent::live("session", 10 + n, &row.event, payload),
+                        &mut view,
+                        &theme,
+                    );
+                }
+                assert_eq!(
+                    view.entries[0].status.as_deref(),
+                    Some("This image did not fit. Try a model with a larger context window.")
+                );
+            }
+            reducer.reduce_replay(&replay, &mut view, &theme);
+            assert_eq!(view.entries.len(), 2);
+            assert_eq!(view.entries[0].raw_text, "Compare");
+            assert!(view.entries[0].status.is_some());
+            assert_eq!(view.entries[1].raw_text, "Read the sign.");
+            assert!(view.entries[1].status.is_none());
+        }
+        for (row, key, value) in [
+            (2, "steer", json!(false)),
+            (2, "steer_qid", Value::Null),
+            (2, "has_media", json!(true)),
+            (3, "omitted_input_media_n", Value::Null),
+            (3, "omitted_input_media_n", json!(3)),
+        ] {
+            let mut events = replay.clone();
+            events[row].payload[key] = value;
+            let mut view = ViewState::new(80, 24);
+            ProjectionReducer::default().reduce_replay(&events, &mut view, &theme);
+            assert!(
+                view.entries.iter().all(|entry| entry.status.is_none()),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_image_omission_requires_the_current_image_and_first_attempt() {
+        let theme = Theme::load();
+        for (is_image, turn, marker) in [
+            (false, "t", json!(2)),
+            (true, "previous", json!(2)),
+            (true, "t", json!(1)),
+            (true, "t", json!("2")),
+            (true, "t", Value::Null),
+        ] {
+            let mut view = ViewState::new(40, 24);
+            let mut reducer = ProjectionReducer::default();
+            reducer.reduce_replay(
+                &[
+                    event(1, "turn_start", json!({"turn_id":"t"})),
+                    event(
+                        2,
+                        "user",
+                        json!({"turn_id":"t","text":"Compare",
+                        "attachments":[{"is_image":is_image}]}),
+                    ),
+                    event(
+                        3,
+                        "provider_request",
+                        json!({"turn_id":turn,"request_id":"r",
+                        "omitted_input_media_n":marker,
+                        "input_image_omission":{"omitted":1,"total":1}}),
+                    ),
+                    event(
+                        4,
+                        "provider_request",
+                        json!({"turn_id":turn,"request_id":"retry",
+                        "omitted_input_media_n":2}),
+                    ),
+                    event(5, "user", json!({"turn_id":"t","text":"Next","steer":true})),
+                    event(
+                        6,
+                        "provider_request",
+                        json!({"turn_id":"t","request_id":"next",
+                        "omitted_input_media_n":2}),
+                    ),
+                ],
+                &mut view,
+                &theme,
+            );
+            assert_eq!(view.entries.len(), 2);
+            assert!(view.entries.iter().all(|entry| entry.status.is_none()));
+        }
+    }
+
+    #[test]
     fn replayed_user_row_dedupes_into_the_live_projection() {
         let theme = Theme::load();
         let mut view = ViewState::new(80, 24);
@@ -6423,6 +7671,532 @@ mod tests {
             [("thinking:session:turn-1:response-1", "Planning")]
         );
         assert_eq!(view.total_lines, 1);
+    }
+
+    #[test]
+    fn thinking_groups_after_any_disconnect_keep_each_fragment_once() {
+        let theme = Theme::load();
+        let live = |n, id: &str, text: &str| {
+            WireEvent::live(
+                "session",
+                n,
+                "thinking",
+                json!({"turn_id":"t","response_id":id,"summary":true,"text":text}),
+            )
+        };
+        let frames = [
+            live(5, "r1", "One "),
+            live(6, "r1", "two "),
+            live(7, "r1", "two "),
+            live(8, "r1", "three"),
+            live(10, "r2", "Four"),
+        ];
+        // The spool names each group after its last fragment.
+        let group = |row, n, id: &str, text: &str| {
+            let mut wire = live(n, id, text);
+            wire.journal_n = Some(row);
+            wire
+        };
+        let snapshot = json!({"running":true,"replay":[
+            group(20, 7, "r1", "One two two "),
+            group(21, 8, "r1", "three"),
+            group(23, 10, "r2", "Four"),
+        ],"live_tail":[
+            group(20, 7, "r1", "One two two "),
+            group(21, 8, "r1", "three"),
+            group(23, 10, "r2", "Four"),
+        ]});
+        for cut in 0..=frames.len() {
+            // A fragment lost before the disconnect is repaired by its group.
+            for lost in [None, Some(1)] {
+                let mut view = ViewState::new(80, 24);
+                let mut reducer = ProjectionReducer::default();
+                reducer.reduce(
+                    &WireEvent::live("session", 4, "turn_start", json!({"turn_id":"t"})),
+                    &mut view,
+                    &theme,
+                );
+                for (index, frame) in frames[..cut].iter().enumerate() {
+                    if Some(index) != lost {
+                        reducer.reduce(frame, &mut view, &theme);
+                    }
+                }
+                for _ in 0..2 {
+                    reducer
+                        .apply_attach_result(&snapshot, &mut view, &theme)
+                        .unwrap();
+                }
+                // A delayed broadcast is already covered by its group.
+                reducer.reduce(&frames[3], &mut view, &theme);
+                reducer.reduce(&live(11, "r2", " five"), &mut view, &theme);
+                assert_eq!(
+                    view.entries
+                        .iter()
+                        .map(|entry| entry.raw_text.as_str())
+                        .collect::<Vec<_>>(),
+                    ["One two two three", "Four five"],
+                    "cut {cut}, lost {lost:?}"
+                );
+            }
+        }
+    }
+
+    /// A session with a running turn and the frames that follow it.
+    fn live_turn(frames: &[(&str, Value)]) -> (ProjectionReducer, ViewState) {
+        let (mut view, mut reducer) = (ViewState::new(100, 40), ProjectionReducer::default());
+        send_all(&mut reducer, &mut view, 0, &[("turn_start", json!({}))]);
+        send_all(&mut reducer, &mut view, 1, frames);
+        (reducer, view)
+    }
+
+    fn send_all(
+        reducer: &mut ProjectionReducer,
+        view: &mut ViewState,
+        after: u64,
+        frames: &[(&str, Value)],
+    ) {
+        for (n, (kind, payload)) in (after + 1..).zip(frames) {
+            let mut payload = payload.clone();
+            payload["turn_id"] = json!("t");
+            let mut frame = WireEvent::live("session", n, *kind, payload);
+            frame.turn_id = Some("t".into());
+            reducer.reduce(&frame, view, &Theme::load());
+        }
+    }
+
+    fn child_spawn(handle: &str, name: &str) -> (&'static str, Value) {
+        let row = json!({"handle":handle,"name":name,"task":"Check the docs","max_steps":9,
+            "source":"engine"});
+        ("subagent_spawn", row)
+    }
+
+    fn painted(view: &ViewState) -> String {
+        let row = |line: &RenderLine| -> String {
+            line.spans.iter().map(|span| span.text.as_str()).collect()
+        };
+        let rows: Vec<_> = view.wrapped_lines.iter().map(row).collect();
+        rows.join("\n")
+    }
+
+    fn call(view: &ViewState, id: &str) -> (String, String, String) {
+        let id = format!("activity:{id}");
+        let entry = view.entries.iter().find(|entry| entry.id == id).unwrap();
+        let text = |text: &Option<String>| text.clone().unwrap_or_default();
+        (
+            text(&entry.label),
+            text(&entry.status),
+            entry.raw_text.clone(),
+        )
+    }
+
+    #[test]
+    fn tool_cards_say_what_the_call_acts_on_in_plain_words() {
+        let tool = |id: &str, name: &str, args: Value| {
+            ("tool", json!({"call_id":id,"tool":name,"arguments":args}))
+        };
+        let (_, view) = live_turn(&[
+            child_spawn("sub_1", "Joy"),
+            child_spawn("sub_2", "Clara"),
+            tool("a", "wait_agent", json!({"ids":["sub_1","sub_2","sub_9"]})),
+            tool("b", "wait_agent", json!({})),
+            tool("c", "send_message", json!({"to":"sub_2","text":"hidden"})),
+            tool(
+                "d",
+                "mcp_call",
+                json!({"server":"docs","tool":"find_page","arguments":{}}),
+            ),
+            tool("e", "mcp_search", json!({"query":"weather"})),
+            tool(
+                "f",
+                "spawn",
+                json!({"task":"long","objective":"Read the plan\nthen more"}),
+            ),
+            tool("g", "exec", json!({"cmd":"cargo test\necho done"})),
+            tool("h", "load_skill", json!({})),
+        ]);
+        let shown = painted(&view);
+        for line in [
+            "Wait for reports · Joy, Clara, sub_9",
+            "Wait for reports · all agents",
+            "Message between agents · Clara",
+            "External tool · docs/find_page",
+            "Search external tools · weather",
+            "Sub-agent · Read the plan...",
+            "Command · cargo test...",
+            "Load skill",
+        ] {
+            assert!(shown.contains(line), "{line}\n{shown}");
+        }
+        for raw in [
+            "wait_agent",
+            "send_message",
+            "mcp_",
+            "spawn",
+            "load_skill",
+            "exec",
+            "hidden",
+        ] {
+            assert!(!shown.contains(raw), "{raw}\n{shown}");
+        }
+    }
+
+    #[test]
+    fn a_launched_agent_keeps_its_card_running_until_it_finishes() {
+        let launch = |id: &str, handle: &str| {
+            let call = json!({"call_id":id,"tool":"spawn","arguments":{"objective":"Read"}});
+            let result = json!({"call_id":id,"tool":"spawn","status":"succeeded","executed":true,
+                "text":"Agent started","meta":{"launched":true,"subagent_handle":handle}});
+            [("tool", call), ("tool_result", result)]
+        };
+        let finish = |handle: &str, status: &str, error: Value| {
+            let row = json!({"handle":handle,"status":status,"error":error,"source":"engine"});
+            ("subagent_finish", row)
+        };
+        let [first, first_result] = launch("a", "sub_1");
+        let [second, second_result] = launch("b", "sub_2");
+        let (mut reducer, mut view) = live_turn(&[
+            first,
+            second,
+            child_spawn("sub_1", "Joy"),
+            child_spawn("sub_2", "Clara"),
+            first_result,
+            // This one ends before its launch receipt arrives.
+            finish("sub_2", "completed", Value::Null),
+            second_result,
+        ]);
+        let (label, status, text) = call(&view, "a");
+        assert_eq!(
+            (label.as_str(), status.as_str()),
+            ("spawn Joy: Read", "running")
+        );
+        assert!(!text.contains("Agent started"), "{text}");
+        assert_eq!(call(&view, "b").1, "completed");
+        assert!(painted(&view).contains("Sub-agent · Joy: Read"));
+
+        send_all(
+            &mut reducer,
+            &mut view,
+            20,
+            &[finish("sub_1", "failed", json!("No model answered"))],
+        );
+        let (_, status, text) = call(&view, "a");
+        assert_eq!(status, "failed");
+        assert!(text.contains("No model answered"), "{text}");
+    }
+
+    #[test]
+    fn collected_and_awaited_reports_never_show_the_json_of_the_model() {
+        let result = json!({"state":"timeout","reports":[
+            {"id":"sub_1","name":"Joy","status":"completed","text":"All good"}],
+            "more":["sub_2"],"pending":["sub_3"]});
+        let (mut reducer, mut view) = live_turn(&[
+            child_spawn("sub_1", "Joy"),
+            child_spawn("sub_2", "Clara"),
+            (
+                "tool",
+                json!({"call_id":"a","tool":"wait_agent","arguments":{}}),
+            ),
+            (
+                "tool_result",
+                json!({"call_id":"a","tool":"wait_agent","status":"succeeded","executed":true,
+                "text":result.to_string()}),
+            ),
+        ]);
+        assert_eq!(
+            call(&view, "a").2,
+            "The time limit of this wait was reached.\n\nJoy (completed)\nAll good\n\n\
+             Also finished: Clara\n\nStill running: sub_3"
+        );
+        let cut = &result.to_string()[..40];
+        assert!(!agent_text::waited(&view.swarm, cut).unwrap().contains('{'));
+        assert_eq!(
+            agent_text::waited(&view.swarm, "No agent is running."),
+            None
+        );
+
+        let before = view.entries.len();
+        let live = json!({"source":"collected","direction":"received","ids":["sub_1","sub_2"],
+            "names":["Joy","Clara"]});
+        send_all(&mut reducer, &mut view, 20, &[("subagent_message", live)]);
+        assert_eq!(
+            view.entries[before].raw_text,
+            "Reports received: Joy, Clara"
+        );
+        // The same row again from the journal, and a row of an older session.
+        let mut row = json!({"source":"collected","ids":["sub_1","sub_2"],
+            "names":["Joy","Clara"],"from_name":"wait_agent","text":result.to_string()});
+        let old = json!({"from_name":"wait_agent","to_name":"main","text":result.to_string()});
+        row["turn_id"] = json!("t");
+        let snapshot = json!({"running":true,"live_tail":[],"replay":[
+            event(12, "subagent_message", row)]});
+        reducer
+            .apply_attach_result(&snapshot, &mut view, &Theme::load())
+            .unwrap();
+        let notes = |view: &ViewState| {
+            let is_note = |entry: &&LedgerEntry| entry.raw_text.starts_with("Reports received");
+            view.entries.iter().filter(is_note).count()
+        };
+        assert_eq!(notes(&view), 1);
+        assert_eq!(
+            agent_text::collected(&view.swarm, &old).as_deref(),
+            Some("Reports received: Joy")
+        );
+        assert!(!painted(&view).contains('{'), "{}", painted(&view));
+    }
+
+    #[test]
+    fn journaled_notes_and_peer_messages_claim_their_live_copy_once() {
+        let theme = Theme::load();
+        let peer = json!({"from_name":"Ada","to_name":"Bo","text":"Use v2"});
+        let with_turn = |mut payload: Value| {
+            payload["turn_id"] = json!("t");
+            payload
+        };
+        let mut view = ViewState::new(80, 24);
+        let mut reducer = ProjectionReducer::default();
+        for frame in [
+            WireEvent::live("session", 4, "turn_start", json!({"turn_id":"t"})),
+            WireEvent::live("session", 5, "note", with_turn(json!({"text":"Retrying"}))),
+            WireEvent::live("session", 6, "subagent_message", with_turn(peer.clone())),
+        ] {
+            reducer.reduce(&frame, &mut view, &theme);
+        }
+        // The second "Retrying" row was written while the client was away.
+        let snapshot = json!({"running":true,"live_tail":[],"replay":[
+            event(12, "note", json!({"text":"Retrying"})),
+            event(13, "subagent_message", peer),
+            event(14, "note", json!({"text":"Retrying"})),
+        ]});
+        for _ in 0..2 {
+            reducer
+                .apply_attach_result(&snapshot, &mut view, &theme)
+                .unwrap();
+        }
+        let notes = |view: &ViewState| {
+            view.entries
+                .iter()
+                .map(|entry| entry.raw_text.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(notes(&view), ["Retrying", "Ada → Bo: Use v2", "Retrying"]);
+        // An unclaimed live note cannot hide the same note of a later turn.
+        for frame in [
+            WireEvent::live("session", 20, "note", with_turn(json!({"text":"Again"}))),
+            event(30, "turn_start", json!({"turn_id":"next"})),
+            event(31, "note", json!({"text":"Again"})),
+        ] {
+            reducer.reduce(&frame, &mut view, &theme);
+        }
+        assert_eq!(notes(&view)[3..], ["Again", "Again"]);
+    }
+
+    #[test]
+    fn replayed_bookkeeping_is_quiet_but_future_kinds_are_not() {
+        let theme = Theme::load();
+        let mut view = ViewState::new(80, 24);
+        let mut reducer = ProjectionReducer::default();
+        let kinds = [
+            "steer",
+            "queue_claimed",
+            "quality_check",
+            "quality_completion_honesty",
+            "review_cancelled",
+            "context_review",
+            "context_handoff",
+            "recovery_acknowledged",
+            "clarification",
+            "assumption",
+        ];
+        let rows = kinds
+            .iter()
+            .zip(1..)
+            .map(|(kind, n)| event(n, kind, json!({"turn_id":"t"})))
+            .collect::<Vec<_>>();
+        reducer.reduce_replay(&rows, &mut view, &theme);
+        assert!(view.entries.is_empty(), "{:?}", view.entries);
+        assert!(reducer.diagnostics.is_empty());
+        reducer.reduce_replay(&[event(99, "future", json!({}))], &mut view, &theme);
+        assert_eq!(
+            view.entries[0].raw_text,
+            "unrecognized daemon event: future"
+        );
+    }
+
+    #[test]
+    fn clearing_mid_turn_keeps_the_open_answer_without_restoring_earlier_prose() {
+        let theme = Theme::load();
+        let live = |n, kind: &str, mut payload: Value| {
+            payload["turn_id"] = json!("t");
+            WireEvent::live("session", n, kind, payload)
+        };
+        let frames = [
+            live(1, "turn_start", json!({})),
+            live(
+                2,
+                "provider_request",
+                json!({"request_id":"r1","context_n":2}),
+            ),
+            live(3, "text", json!({"text":"Checking. "})),
+            live(4, "provider_done", json!({"request_id":"r1","context_n":2})),
+            live(5, "tool", json!({"tool":"read","call_id":"c"})),
+            live(6, "result", json!({"call_id":"c","status":"succeeded"})),
+            live(
+                7,
+                "provider_request",
+                json!({"request_id":"r2","context_n":7}),
+            ),
+            live(8, "text", json!({"text":"Do"})),
+            live(9, "text", json!({"text":"ne."})),
+            live(10, "assistant_committed", json!({"text":"Checking. Done."})),
+        ];
+        // Clear after the first text, after the tool and during the answer.
+        for clears in [vec![6], vec![7], vec![8], vec![4, 8], vec![6, 9]] {
+            let mut view = ViewState::new(80, 24);
+            let mut reducer = ProjectionReducer::default();
+            for (index, frame) in frames.iter().enumerate() {
+                reducer.reduce(frame, &mut view, &theme);
+                if clears.contains(&(index + 1)) {
+                    reducer.clear_visible_transcript(&mut view, &theme);
+                }
+            }
+            let prose = view
+                .turns
+                .iter()
+                .map(|turn| turn.text.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(prose, ["Done."], "clears {clears:?}");
+        }
+    }
+
+    fn first_row(view: &ViewState) -> String {
+        view.wrapped_lines[0]
+            .spans
+            .iter()
+            .map(|span| span.text.as_str())
+            .collect()
+    }
+
+    fn raw_thinking(n: u64, text: &str, elapsed_ms: u64) -> WireEvent {
+        WireEvent::live(
+            "session",
+            n,
+            "thinking",
+            json!({"turn_id":"t","response_id":"r1","summary":false,"reasoning":"raw",
+                   "text":text,"elapsed_ms":elapsed_ms}),
+        )
+    }
+
+    #[test]
+    fn raw_reasoning_gets_a_card_that_closes_with_whatever_comes_next() {
+        let theme = Theme::load();
+        for (kind, payload) in [
+            ("text", json!({"text":"Answer"})),
+            ("assistant_committed", json!({"text":"Answer"})),
+            ("tool", json!({"tool":"read","call_id":"c"})),
+            ("provider_done", json!({"request_id":"r1","context_n":2})),
+            ("provider_error", json!({"stage":"stream"})),
+            ("error", json!({"message":"stopped"})),
+            ("turn_end", json!({})),
+        ] {
+            let mut view = ViewState::new(80, 24);
+            view.set_reasoning_view(crate::prefs::ReasoningView::Auto, &theme);
+            let mut reducer = ProjectionReducer::default();
+            for frame in [
+                WireEvent::live("session", 1, "turn_start", json!({"turn_id":"t"})),
+                WireEvent::live(
+                    "session",
+                    2,
+                    "provider_request",
+                    json!({"turn_id":"t","request_id":"r1","context_n":2}),
+                ),
+                raw_thinking(3, "First", 300),
+                raw_thinking(4, " then", 3200),
+                WireEvent::live("session", 5, "text", json!({"turn_id":"t","text":""})),
+            ] {
+                reducer.reduce(&frame, &mut view, &theme);
+            }
+            assert_eq!(first_row(&view), "Reasoning", "{kind}");
+            assert_eq!(view.line_markers[0], Some('▾'), "{kind}");
+            let mut payload = payload;
+            payload["turn_id"] = json!("t");
+            reducer.reduce(
+                &WireEvent::live("session", 6, kind, payload),
+                &mut view,
+                &theme,
+            );
+            assert_eq!(first_row(&view), "Reasoned for 3 s", "{kind}");
+            assert_eq!(view.line_markers[0], Some('▸'), "{kind}");
+        }
+    }
+
+    #[test]
+    fn reopened_reasoning_keeps_its_time_and_is_over_when_nothing_runs() {
+        let theme = Theme::load();
+        for (running, title) in [(true, "Reasoning"), (false, "Reasoned for 7 s")] {
+            let mut view = ViewState::new(80, 24);
+            let mut reducer = ProjectionReducer::default();
+            let mut row = raw_thinking(3, "First then", 7400);
+            row.journal_n = Some(9);
+            reducer
+                .apply_attach_result(
+                    &json!({"running":running,"replay":[row],"live_tail":[]}),
+                    &mut view,
+                    &theme,
+                )
+                .unwrap();
+            assert_eq!(first_row(&view), title);
+        }
+    }
+
+    #[test]
+    fn composer_reads_every_level_and_the_input_facts_and_nothing_else() {
+        let read = |composer: Value| {
+            let mut payload =
+                json!({"composer":{"model":"m","model_revision":1,"effects_posture":"off"}});
+            for (key, value) in composer.as_object().unwrap() {
+                payload["composer"][key] = value.clone();
+            }
+            parse_composer_metadata(&payload, "m").unwrap()
+        };
+        for (name, label) in [
+            ("none", "no reasoning"),
+            ("minimal", "minimal"),
+            ("low", "low"),
+            ("medium", "medium"),
+            ("high", "high"),
+            ("xhigh", "very high"),
+            ("max", "maximum"),
+            ("on", "reasoning on"),
+        ] {
+            let effort = read(json!({"planned_effort":name})).planned_effort;
+            assert_eq!(effort.map(ComposerEffort::label), Some(label));
+        }
+        for unknown in [
+            json!("ultra"),
+            json!("High"),
+            json!(""),
+            json!(3),
+            Value::Null,
+        ] {
+            assert_eq!(read(json!({"planned_effort":unknown})).planned_effort, None);
+        }
+        assert_eq!(read(json!({})).inputs, None);
+        let inputs = read(json!({"inputs":{
+            "vision":{"value":false,"source":"person","sendable":true},
+            "video":{"value":true,"source":"service","sendable":false},
+            "audio":{"value":null,"source":null,"sendable":true},
+        }}))
+        .inputs
+        .unwrap();
+        let fact = |accepted, by_person, sendable| InputFact {
+            accepted,
+            by_person,
+            sendable,
+        };
+        assert_eq!(inputs.images, fact(Some(false), true, true));
+        assert_eq!(inputs.video, fact(Some(true), false, false));
+        assert_eq!(inputs.audio, fact(None, false, true));
+        assert_eq!(inputs.files, InputFact::default());
     }
 
     #[test]
@@ -7079,6 +8853,955 @@ mod tests {
     }
 
     #[test]
+    fn native_partial_reconnect_reconciles_groups_across_repeated_full_and_incremental_attach() {
+        let theme = Theme::load();
+        let live = |n, kind, mut payload: Value| {
+            payload["turn_id"] = json!("current");
+            WireEvent::live("session", n, kind, payload)
+        };
+        let mut prefix = live(14, "text", json!({"text":"First "}));
+        prefix.journal_n = Some(8);
+        let mut group = live(17, "text", json!({"text":"Été 🦔 again"}));
+        group.journal_n = Some(9);
+        let full = json!({"running":true,"replay":[
+            event(1,"turn_start",json!({"turn_id":"old"})),
+            event(3,"assistant",json!({"turn_id":"old","text":"Earlier."})),
+            event(4,"turn_end",json!({"turn_id":"old","reason":"done"})),
+            event(5,"turn_start",json!({"turn_id":"current"})),
+            event(6,"user",json!({"turn_id":"current","text":"Question"})),
+            event(7,"provider_request",json!({"turn_id":"current","request_id":"r"}))
+        ],"live_tail":[prefix,group]});
+        for from_start in [true, false] {
+            let mut view = ViewState::new(80, 24);
+            let mut reducer = ProjectionReducer::default();
+            for frame in [
+                WireEvent::live(
+                    "session",
+                    1,
+                    "turn_start",
+                    json!({"turn_id":"old","context_boundary_n":1}),
+                ),
+                WireEvent::live(
+                    "session",
+                    2,
+                    "text",
+                    json!({"turn_id":"old","text":"Earlier."}),
+                ),
+                WireEvent::live(
+                    "session",
+                    3,
+                    "assistant_committed",
+                    json!({"turn_id":"old","text":"Earlier."}),
+                ),
+                WireEvent::live(
+                    "session",
+                    4,
+                    "turn_end",
+                    json!({"turn_id":"old","reason":"done"}),
+                ),
+                live(10, "turn_start", json!({"context_boundary_n":5})),
+                live(11, "user", json!({"accepted_event_n":6,"text":"Question"})),
+                live(
+                    12,
+                    "provider_request",
+                    json!({"request_id":"r","context_n":7}),
+                ),
+                live(14, "text", json!({"text":"First "})),
+                live(15, "text", json!({"text":"Été "})),
+                live(16, "text", json!({"text":"🦔 "})),
+            ] {
+                reducer.reduce(&frame, &mut view, &theme);
+            }
+            let mut snapshot = full.clone();
+            if !from_start {
+                // On reconnect the controller normally asks for rows
+                // after the accepted user cursor. The spool stays whole.
+                snapshot["replay"] = json!([full["replay"][5]]);
+            }
+            let mut stored = None;
+            for attempt in 0..3 {
+                if attempt == 2 {
+                    snapshot["replay"] = json!([]);
+                }
+                let cursor = reducer
+                    .apply_attach_result(&snapshot, &mut view, &theme)
+                    .unwrap();
+                assert_eq!(cursor, Some(9));
+                assert_eq!(
+                    view.turns
+                        .iter()
+                        .map(|t| t.text.as_str())
+                        .collect::<Vec<_>>(),
+                    ["Earlier.", "Question", "First Été 🦔 again"]
+                );
+                let lengths = (reducer.seen.len(), reducer.delivery_positions.len());
+                assert_eq!(*stored.get_or_insert(lengths), lengths);
+            }
+            for frame in [
+                live(17, "text", json!({"text":"again"})),
+                live(18, "text", json!({"text":"!"})),
+            ] {
+                reducer.reduce(&frame, &mut view, &theme);
+            }
+            assert_eq!(view.turns.len(), 3);
+            assert_eq!(view.turns[2].text, "First Été 🦔 again!");
+        }
+    }
+
+    #[test]
+    fn native_partial_reconnect_preserves_equal_and_prefix_sharing_deltas() {
+        let theme = Theme::load();
+        for (prior, next, expected) in [
+            (true, "ha", "haha"),
+            (true, "ha!", "haha!"),
+            (false, "ha!", "haha!"),
+        ] {
+            let mut reducer = ProjectionReducer::default();
+            let mut view = ViewState::new(80, 24);
+            let mut first =
+                WireEvent::live("session", 10, "text", json!({"turn_id":"t","text":"ha"}));
+            for frame in [
+                WireEvent::live(
+                    "session",
+                    6,
+                    "turn_start",
+                    json!({"turn_id":"t","context_boundary_n":6}),
+                ),
+                WireEvent::live(
+                    "session",
+                    8,
+                    "provider_request",
+                    json!({"turn_id":"t","request_id":"r","context_n":8}),
+                ),
+                first.clone(),
+            ] {
+                reducer.reduce(&frame, &mut view, &theme);
+            }
+            first.journal_n = Some(9);
+            let mut second =
+                WireEvent::live("session", 11, "text", json!({"turn_id":"t","text":next}));
+            // Same journal number as the first delta's live counter.
+            second.journal_n = Some(10);
+            let tail = if prior {
+                vec![first, second]
+            } else {
+                vec![second]
+            };
+            let snapshot = json!({"running":true,"replay":[],"live_tail":tail});
+            reducer
+                .apply_owned_attach_result(snapshot, &mut view, &theme)
+                .unwrap();
+            assert_eq!(view.turns.len(), 1);
+            assert_eq!(view.turns[0].text, expected);
+        }
+    }
+
+    #[test]
+    fn late_stream_frames_warn_once_without_consuming_a_future_turn() {
+        let theme = Theme::load();
+        let mut view = ViewState::new(80, 24);
+        let mut reducer = ProjectionReducer::default();
+        let live = |n, kind, turn, text| {
+            WireEvent::live("session", n, kind, json!({"turn_id":turn,"text":text}))
+        };
+        reducer.reduce(&live(20, "turn_start", "current", ""), &mut view, &theme);
+        reducer.reduce(&live(21, "text", "current", "active"), &mut view, &theme);
+        for frame in [
+            live(12, "text", "older", "old"),
+            live(13, "assistant_delta", "older", "old"),
+            live(14, "assistant_committed", "older", ""),
+        ] {
+            reducer.reduce(&frame, &mut view, &theme);
+            reducer.reduce(&frame, &mut view, &theme);
+        }
+        let next = live(24, "assistant_committed", "next", "answer");
+        reducer.reduce(&next, &mut view, &theme);
+        assert_eq!(view.turns.len(), 1);
+        assert_eq!(view.turns[0].text, "active");
+        assert_eq!(
+            reducer.diagnostics,
+            ["turn frame older than the current turn boundary ignored"; 3]
+        );
+        reducer.reduce(&live(22, "turn_end", "current", ""), &mut view, &theme);
+        reducer.reduce(&live(23, "turn_start", "next", ""), &mut view, &theme);
+        reducer.reduce(&next, &mut view, &theme);
+        assert_eq!(view.turns.len(), 2);
+        assert_eq!(view.turns[1].text, "answer");
+    }
+
+    #[test]
+    fn native_retry_empty_commit_only_clears_the_current_open_response() {
+        let theme = Theme::load();
+        let live = |n, kind, mut payload: Value| {
+            payload["turn_id"] = json!("t");
+            WireEvent::live("session", n, kind, payload)
+        };
+        for with_requests in [true, false] {
+            let mut view = ViewState::new(80, 24);
+            let mut reducer = ProjectionReducer::default();
+            reducer.reduce(&live(1, "turn_start", json!({})), &mut view, &theme);
+            if with_requests {
+                reducer.reduce(
+                    &live(
+                        2,
+                        "provider_request",
+                        json!({"request_id":"r1","context_n":2}),
+                    ),
+                    &mut view,
+                    &theme,
+                );
+            }
+            for frame in [
+                live(3, "text", json!({"text":"old"})),
+                live(
+                    4,
+                    "error",
+                    json!({"message":"stream fault","terminal":false}),
+                ),
+                WireEvent::live(
+                    "session",
+                    5,
+                    "assistant_committed",
+                    json!({"turn_id":"stale","text":""}),
+                ),
+                WireEvent::live(
+                    "another",
+                    6,
+                    "assistant_committed",
+                    json!({"turn_id":"t","text":""}),
+                ),
+                live(7, "assistant_committed", json!({})),
+            ] {
+                reducer.reduce(&frame, &mut view, &theme);
+            }
+            assert_eq!(view.turns[0].text, "old");
+            if with_requests {
+                reducer.reduce(
+                    &live(
+                        8,
+                        "provider_request",
+                        json!({"request_id":"r2","context_n":6}),
+                    ),
+                    &mut view,
+                    &theme,
+                );
+                reducer.reduce(
+                    &live(9, "provider_done", json!({"request_id":"r2","context_n":6})),
+                    &mut view,
+                    &theme,
+                );
+            }
+            reducer.reduce(
+                &live(10, "assistant_committed", json!({"text":""})),
+                &mut view,
+                &theme,
+            );
+            assert!(view.turns.is_empty());
+            assert!(view.entries.is_empty());
+            reducer.reduce_replay(
+                &[
+                    event(
+                        11,
+                        "assistant",
+                        json!({"turn_id":"t","text":"","usage":null}),
+                    ),
+                    event(12, "turn_end", json!({"turn_id":"t","reason":"done"})),
+                ],
+                &mut view,
+                &theme,
+            );
+            assert!(view.turns.is_empty());
+            assert!(view.entries.is_empty());
+        }
+    }
+
+    #[test]
+    fn native_retry_does_not_discard_a_completed_or_replayed_steer_boundary() {
+        let theme = Theme::load();
+        let live = |n, kind, mut payload: Value| {
+            payload["turn_id"] = json!("t");
+            WireEvent::live("session", n, kind, payload)
+        };
+        for replayed in [true, false] {
+            let mut view = ViewState::new(80, 24);
+            let mut reducer = ProjectionReducer::default();
+            for frame in [
+                live(1, "turn_start", json!({})),
+                live(
+                    2,
+                    "provider_request",
+                    json!({"request_id":"r1","context_n":2}),
+                ),
+                live(3, "text", json!({"text":"Saved."})),
+            ] {
+                reducer.reduce(&frame, &mut view, &theme);
+            }
+            if replayed {
+                // A reconnect may already have the durable text but no live done.
+                reducer.reduce_replay(
+                    &[event(
+                        5,
+                        "assistant",
+                        json!({"turn_id":"t","text":"Saved."}),
+                    )],
+                    &mut view,
+                    &theme,
+                );
+                reducer.reduce(&live(4, "text", json!({"text":"late"})), &mut view, &theme);
+            } else {
+                reducer.reduce(
+                    &live(4, "provider_done", json!({"request_id":"r1","context_n":2})),
+                    &mut view,
+                    &theme,
+                );
+            }
+            for frame in [
+                live(
+                    5,
+                    "user",
+                    json!({"text":"More","accepted_event_n":6,"steer":true}),
+                ),
+                live(
+                    6,
+                    "provider_request",
+                    json!({"request_id":"r2","context_n":7}),
+                ),
+                live(7, "text", json!({"text":"draft"})),
+                live(
+                    8,
+                    "provider_request",
+                    json!({"request_id":"r3","context_n":10}),
+                ),
+                live(9, "assistant_committed", json!({"text":"Saved."})),
+            ] {
+                reducer.reduce(&frame, &mut view, &theme);
+            }
+            assert_eq!(
+                view.turns
+                    .iter()
+                    .map(|t| t.text.as_str())
+                    .collect::<Vec<_>>(),
+                ["Saved.", "More"]
+            );
+        }
+    }
+
+    #[test]
+    fn native_retry_open_tail_excludes_spooled_text_from_a_superseded_request() {
+        let theme = Theme::load();
+        let mut view = ViewState::new(80, 24);
+        let mut reducer = ProjectionReducer::default();
+        let mut old = WireEvent::live("session", 5, "text", json!({"turn_id":"t","text":"old"}));
+        old.journal_n = Some(4);
+        let mut fresh = WireEvent::live("session", 8, "text", json!({"turn_id":"t","text":"new"}));
+        fresh.journal_n = Some(7);
+        let replay = json!([
+            event(1, "turn_start", json!({"turn_id":"t"})),
+            event(
+                3,
+                "provider_request",
+                json!({"turn_id":"t","request_id":"r1"})
+            ),
+            event(5, "retry", json!({})),
+            event(
+                6,
+                "provider_request",
+                json!({"turn_id":"t","request_id":"r2"})
+            )
+        ]);
+        for prefix in [replay, json!([])] {
+            let snapshot = json!({"running":true,"replay":prefix,"live_tail":[old, fresh]});
+            reducer
+                .apply_attach_result(&snapshot, &mut view, &theme)
+                .unwrap();
+            assert_eq!(view.turns.len(), 1);
+            assert_eq!(view.turns[0].text, "new");
+        }
+    }
+
+    #[test]
+    fn native_retry_replaces_open_deltas_around_tools_at_each_disconnect() {
+        let theme = Theme::load();
+        let live = |n, kind, mut payload: Value| {
+            payload["turn_id"] = json!("t");
+            WireEvent::live("session", n, kind, payload)
+        };
+        for (before, answer) in [
+            ("Checking… ", "Done."),
+            ("Check", "Check"),
+            ("", "Done."),
+            ("Check", ""),
+        ] {
+            let mut rows = vec![
+                live(1, "turn_start", json!({"context_boundary_n":1})),
+                live(2, "user", json!({"text":"test","accepted_event_n":2})),
+                live(
+                    3,
+                    "provider_request",
+                    json!({"request_id":"r1","context_n":3}),
+                ),
+                live(4, "text", json!({"text":"Check"})),
+                // A truncated HTTP body need not emit a live error or retry.
+                live(
+                    5,
+                    "provider_request",
+                    json!({"request_id":"r2","context_n":6}),
+                ),
+            ];
+            if !before.is_empty() {
+                rows.push(live(6, "text", json!({"text":before})));
+            }
+            rows.extend([
+                live(7, "provider_done", json!({"request_id":"r2","context_n":6})),
+                live(8, "tool", json!({"tool":"read","call_id":"c"})),
+                live(
+                    9,
+                    "result",
+                    json!({"call_id":"c","status":"succeeded","text":"read ok"}),
+                ),
+                live(
+                    10,
+                    "provider_request",
+                    json!({"request_id":"r3","context_n":14}),
+                ),
+                live(11, "text", json!({"text":"obsolete"})),
+                live(
+                    12,
+                    "provider_request",
+                    json!({"request_id":"r4","context_n":17}),
+                ),
+            ]);
+            if !answer.is_empty() {
+                rows.push(live(13, "text", json!({"text":answer})));
+            }
+            rows.extend([
+                live(
+                    14,
+                    "provider_done",
+                    json!({"request_id":"r4","context_n":17}),
+                ),
+                live(
+                    15,
+                    "assistant_committed",
+                    json!({"text":format!("{before}{answer}")}),
+                ),
+                live(16, "turn_end", json!({"reason":"done"})),
+            ]);
+            let snapshot = json!({"running":false,"live_tail":[],"replay":[
+                event(1,"turn_start",json!({"turn_id":"t"})),
+                event(2,"user",json!({"turn_id":"t","text":"test"})),
+                event(3,"provider_request",json!({"turn_id":"t","request_id":"r1"})),
+                event(5,"retry",json!({})),
+                event(6,"provider_request",json!({"turn_id":"t","request_id":"r2"})),
+                event(8,"provider_done",json!({"turn_id":"t","request_id":"r2","context_n":6})),
+                event(9,"assistant",json!({"turn_id":"t","request_id":"r2","text":before,"tool_calls":[{"id":"c"}]})),
+                event(10,"action",json!({"tool":"read","call_id":"c"})),
+                event(12,"tool_result",json!({"call_id":"c","status":"succeeded","text":"read ok"})),
+                event(14,"provider_request",json!({"turn_id":"t","request_id":"r3"})),
+                event(16,"retry",json!({})),
+                event(17,"provider_request",json!({"turn_id":"t","request_id":"r4"})),
+                event(19,"provider_done",json!({"turn_id":"t","request_id":"r4","context_n":17})),
+                event(20,"assistant",json!({"turn_id":"t","text":answer,"usage":null})),
+                event(21,"turn_end",json!({"turn_id":"t","reason":"done"}))
+            ]});
+            let expected = ["test", before, "read ok", answer]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>();
+            for end in 0..=rows.len() {
+                let mut view = ViewState::new(80, 24);
+                let mut reducer = ProjectionReducer::default();
+                for row in &rows[..end] {
+                    reducer.reduce(row, &mut view, &theme);
+                }
+                let check = |view: &ViewState| {
+                    let output = view
+                        .entries
+                        .iter()
+                        .map(|e| e.raw_text.as_str())
+                        .collect::<Vec<_>>();
+                    assert_eq!(
+                        output, expected,
+                        "disconnect after {end}, before={before:?}, answer={answer:?}"
+                    );
+                    assert_eq!(view.turns.len(), expected.len() - 1);
+                };
+                if end == rows.len() {
+                    check(&view);
+                }
+                for _ in 0..2 {
+                    reducer
+                        .apply_attach_result(&snapshot, &mut view, &theme)
+                        .unwrap();
+                    check(&view);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_tool_segments_survive_live_commit_and_replay_at_each_disconnect() {
+        let theme = Theme::load();
+        for before in ["Checking. ", "Done.", "", "Été 🦔 "] {
+            let live = |n, kind, mut payload: Value| {
+                payload["turn_id"] = json!("t");
+                WireEvent::live("session", n, kind, payload)
+            };
+            let mut rows = vec![
+                live(1, "turn_start", json!({"context_boundary_n":1})),
+                live(2, "user", json!({"text":"test","accepted_event_n":2})),
+                live(
+                    3,
+                    "provider_request",
+                    json!({"request_id":"r1","context_n":3}),
+                ),
+            ];
+            if !before.is_empty() {
+                rows.push(live(4, "text", json!({"text":before})));
+            }
+            rows.extend([
+                live(5, "tool", json!({"tool":"read","call_id":"c"})),
+                live(
+                    6,
+                    "result",
+                    json!({"tool":"read","call_id":"c","status":"succeeded","text":"read ok"}),
+                ),
+                live(
+                    7,
+                    "provider_request",
+                    json!({"request_id":"r2","context_n":10}),
+                ),
+                live(8, "text", json!({"text":"Do"})),
+                live(9, "text", json!({"text":"ne."})),
+                live(
+                    10,
+                    "assistant_committed",
+                    json!({"text":format!("{before}Done.")}),
+                ),
+                live(11, "turn_end", json!({"reason":"done"})),
+            ]);
+            // Durable actions/results do not carry the live turn ID. Only
+            // the batch assistant names its request; the final row omits it.
+            let snapshot = json!({"running":false,"live_tail":[],"replay":[
+                event(3, "provider_request", json!({"turn_id":"t","request_id":"r1"})),
+                event(5, "assistant", json!({"turn_id":"t","request_id":"r1","text":before,
+                    "tool_calls":[{"id":"c"}]})),
+                event(6, "action", json!({"tool":"read","call_id":"c"})),
+                event(8, "tool_result", json!({"tool":"read","call_id":"c","status":"succeeded","text":"read ok"})),
+                event(10, "provider_request", json!({"turn_id":"t","request_id":"r2"})),
+                event(12, "assistant", json!({"turn_id":"t","text":"Done.","usage":null})),
+                event(13, "turn_end", json!({"turn_id":"t","reason":"done"}))
+            ]});
+            let expected = if before.is_empty() {
+                vec!["test", "read ok", "Done."]
+            } else {
+                vec!["test", before, "read ok", "Done."]
+            };
+            for end in 2..=rows.len() {
+                let mut view = ViewState::new(80, 24);
+                let mut reducer = ProjectionReducer::default();
+                for frame in &rows[..end] {
+                    reducer.reduce(frame, &mut view, &theme);
+                }
+                let check = |view: &ViewState| {
+                    let output = view
+                        .entries
+                        .iter()
+                        .map(|row| row.raw_text.as_str())
+                        .collect::<Vec<_>>();
+                    assert_eq!(
+                        output, expected,
+                        "disconnect after {end}, before={before:?}"
+                    );
+                    let ids = view
+                        .entries
+                        .iter()
+                        .map(|row| &row.id)
+                        .collect::<HashSet<_>>();
+                    assert_eq!(ids.len(), view.entries.len());
+                    assert_eq!(view.turns.last().unwrap().text, "Done.");
+                };
+                if end == rows.len() {
+                    check(&view);
+                }
+                reducer
+                    .apply_attach_result(&snapshot, &mut view, &theme)
+                    .unwrap();
+                check(&view);
+            }
+        }
+    }
+
+    #[test]
+    fn native_tool_segments_keep_equal_parts_across_mixed_attach_and_commit() {
+        let theme = Theme::load();
+        let mut reducer = ProjectionReducer::default();
+        let mut view = ViewState::new(80, 24);
+        let mut first = WireEvent::live("session", 6, "text", json!({"turn_id":"t","text":"Same"}));
+        first.journal_n = Some(4);
+        let mut second =
+            WireEvent::live("session", 14, "text", json!({"turn_id":"t","text":"Same"}));
+        second.journal_n = Some(10);
+        let snapshot = json!({"running":true,"replay":[
+            event(1,"turn_start",json!({"turn_id":"t"})),
+            event(3,"provider_request",json!({"turn_id":"t","request_id":"r1"})),
+            event(5,"assistant",json!({"turn_id":"t","request_id":"r1","text":"Same","tool_calls":[{"id":"c1"}]})),
+            event(7,"action",json!({"tool":"read","call_id":"c1"})),
+            event(8,"tool_result",json!({"tool":"read","call_id":"c1","status":"succeeded","text":"one"})),
+            event(9,"provider_request",json!({"turn_id":"t","request_id":"r2"}))
+        ],"live_tail":[first, second]});
+        let next = json!({"running":true,"replay":[],"live_tail":snapshot["live_tail"]});
+        reducer
+            .apply_owned_attach_result(snapshot, &mut view, &theme)
+            .unwrap();
+        reducer
+            .apply_owned_attach_result(next, &mut view, &theme)
+            .unwrap();
+        assert_eq!(view.turns.len(), 2);
+        assert_eq!(view.turns[1].text, "Same");
+        for frame in [
+            WireEvent::live(
+                "session",
+                15,
+                "tool",
+                json!({"turn_id":"t","tool":"read","call_id":"c2"}),
+            ),
+            WireEvent::live(
+                "session",
+                16,
+                "result",
+                json!({"turn_id":"t","tool":"read","call_id":"c2","status":"succeeded","text":"two"}),
+            ),
+            WireEvent::live(
+                "session",
+                17,
+                "provider_request",
+                json!({"turn_id":"t","request_id":"r3","context_n":14}),
+            ),
+            WireEvent::live("session", 18, "text", json!({"turn_id":"t","text":"Sa"})),
+            WireEvent::live(
+                "session",
+                19,
+                "assistant_committed",
+                json!({"turn_id":"t","text":"SameSameSame"}),
+            ),
+        ] {
+            reducer.reduce(&frame, &mut view, &theme);
+        }
+        assert_eq!(
+            view.entries
+                .iter()
+                .map(|e| e.raw_text.as_str())
+                .collect::<Vec<_>>(),
+            ["Same", "one", "Same", "two", "Same"]
+        );
+    }
+
+    #[test]
+    fn native_tool_segments_without_request_ids_preserve_receipts_during_corrections() {
+        let theme = Theme::load();
+        let mut reducer = ProjectionReducer::default();
+        let mut view = ViewState::new(80, 24);
+        let live = |n, kind, mut payload: Value| {
+            payload["turn_id"] = json!("t");
+            WireEvent::live("session", n, kind, payload)
+        };
+        for frame in [
+            live(1, "turn_start", json!({})),
+            live(2, "text", json!({"text":"First"})),
+            live(3, "tool", json!({"call_id":"c","tool":"read"})),
+            live(
+                4,
+                "result",
+                json!({"call_id":"c","tool":"read","status":"succeeded","text":"read ok"}),
+            ),
+            live(5, "text", json!({"text":"Again"})),
+        ] {
+            reducer.reduce(&frame, &mut view, &theme);
+        }
+        let batch = event(
+            6,
+            "assistant",
+            json!({"turn_id":"t","text":"First!","tool_calls":[{"id":"c"}]}),
+        );
+        reducer.reduce_replay(&[batch], &mut view, &theme);
+        assert_eq!(view.turns[0].text, "First!");
+        assert_eq!(view.turns[1].text, "Again");
+        for frame in [
+            live(6, "tool", json!({"call_id":"d","tool":"exec"})),
+            live(
+                7,
+                "result",
+                json!({"call_id":"d","tool":"exec","status":"failed","text":"command failed"}),
+            ),
+            live(
+                8,
+                "user",
+                json!({"text":"Steer","accepted_event_n":9,"steer":true}),
+            ),
+            live(9, "text", json!({"text":"draft"})),
+            WireEvent::live(
+                "session",
+                10,
+                "assistant_committed",
+                json!({"turn_id":"stale","text":"stale"}),
+            ),
+        ] {
+            reducer.reduce(&frame, &mut view, &theme);
+        }
+        assert_eq!(view.turns.last().unwrap().text, "draft");
+        reducer.reduce(
+            &live(
+                11,
+                "assistant_committed",
+                json!({"text":"First!AgainFinal"}),
+            ),
+            &mut view,
+            &theme,
+        );
+        assert_eq!(
+            view.turns
+                .iter()
+                .map(|t| t.text.as_str())
+                .collect::<Vec<_>>(),
+            ["First!", "Again", "Steer", "Final"]
+        );
+        reducer.reduce(
+            &live(12, "assistant_committed", json!({"text":"Correction"})),
+            &mut view,
+            &theme,
+        );
+        assert_eq!(
+            view.entries
+                .iter()
+                .map(|e| e.raw_text.as_str())
+                .collect::<Vec<_>>(),
+            ["Correction", "read ok", "command failed", "Steer"]
+        );
+        assert_eq!(view.entries[2].status.as_deref(), Some("failed"));
+        assert_eq!(view.turns.len(), 2);
+        assert_eq!(view.turns[0].text, "Correction");
+        assert!(view.turns[1].is_user);
+    }
+
+    #[test]
+    fn native_tool_segments_repeat_identical_journal_rows_without_request_ids() {
+        let theme = Theme::load();
+        let mut reducer = ProjectionReducer::default();
+        let mut view = ViewState::new(80, 24);
+        let frames = [
+            event(1, "turn_start", json!({"turn_id":"t"})),
+            event(2, "assistant", json!({"turn_id":"t","text":"Same"})),
+            event(3, "action", json!({"call_id":"c","name":"read"})),
+            event(
+                4,
+                "tool_result",
+                json!({"call_id":"c","status":"succeeded","text":"ok"}),
+            ),
+            event(5, "assistant", json!({"turn_id":"t","text":"Same"})),
+            event(6, "turn_end", json!({"turn_id":"t","reason":"done"})),
+        ];
+        reducer.reduce_replay(&frames, &mut view, &theme);
+        reducer.reduce_replay(&frames, &mut view, &theme);
+        assert_eq!(
+            view.entries
+                .iter()
+                .map(|e| e.raw_text.as_str())
+                .collect::<Vec<_>>(),
+            ["Same", "ok", "Same"]
+        );
+        assert_ne!(view.entries[0].id, view.entries[2].id);
+    }
+
+    #[test]
+    fn reconnect_after_live_commit_reconciles_journal_metadata_without_an_empty_bubble() {
+        let theme = Theme::load();
+        let mut view = ViewState::new(80, 24);
+        let mut reducer = ProjectionReducer::default();
+        for (start, turn) in [(1, "first"), (11, "second")] {
+            for frame in [
+                WireEvent::live("session", start, "turn_start", json!({"turn_id":turn})),
+                WireEvent::live(
+                    "session",
+                    start + 1,
+                    "text",
+                    json!({"turn_id":turn,"text":"Hi"}),
+                ),
+                WireEvent::live(
+                    "session",
+                    start + 2,
+                    "assistant_committed",
+                    json!({"turn_id":turn,"text":"Hi"}),
+                ),
+            ] {
+                reducer.reduce(&frame, &mut view, &theme);
+            }
+            // The socket closed before the live terminal. The journal
+            // includes finish metadata missing from the committed frame.
+            let snapshot = json!({"running":false,"live_tail":[],"replay":[
+                event(start + 3, "assistant", json!({"turn_id":turn,"text":"Hi",
+                    "usage":null,"finish_metadata":null})),
+                event(start + 4, "turn_end", json!({"turn_id":turn,"reason":"done"}))
+            ]});
+            reducer
+                .apply_attach_result(&snapshot, &mut view, &theme)
+                .unwrap();
+            reducer
+                .apply_attach_result(&snapshot, &mut view, &theme)
+                .unwrap();
+        }
+        assert_eq!(
+            view.turns
+                .iter()
+                .map(|t| t.text.as_str())
+                .collect::<Vec<_>>(),
+            ["Hi", "Hi"]
+        );
+        assert_eq!(view.entries.len(), 2);
+        assert_ne!(view.entries[0].id, view.entries[1].id);
+    }
+
+    #[test]
+    fn reconnect_after_live_commit_preserves_distinct_response_parts_in_one_turn() {
+        let theme = Theme::load();
+        let mut view = ViewState::new(80, 24);
+        let mut reducer = ProjectionReducer::default();
+        reducer.reduce(
+            &WireEvent::live("session", 1, "turn_start", json!({"turn_id":"t"})),
+            &mut view,
+            &theme,
+        );
+        reducer.reduce(
+            &WireEvent::live(
+                "session",
+                2,
+                "assistant_committed",
+                json!({"turn_id":"t","request_id":"r1","text":"old"}),
+            ),
+            &mut view,
+            &theme,
+        );
+        reducer.apply_owned_attach_result(
+            json!({"running":false,"replay":[
+                event(4, "assistant", json!({"turn_id":"t","request_id":"r1","text":"updated"})),
+                event(6, "assistant", json!({"turn_id":"t","request_id":"r2","text":"updated"})),
+                event(7, "turn_end", json!({"turn_id":"t","reason":"done"}))
+            ]}),
+            &mut view,
+            &theme,
+        ).unwrap();
+        assert_eq!(
+            view.turns
+                .iter()
+                .map(|t| t.text.as_str())
+                .collect::<Vec<_>>(),
+            ["updated", "updated"]
+        );
+        assert_ne!(view.entries[0].id, view.entries[1].id);
+    }
+
+    #[test]
+    fn reconnect_reused_transport_numbers_preserve_new_text_and_open_tail_identity() {
+        let theme = Theme::load();
+        let mut view = ViewState::new(80, 24);
+        let mut reducer = ProjectionReducer::default();
+        let live = |n, kind, payload| WireEvent::live("session", n, kind, payload);
+        for event in [
+            live(12, "turn_start", json!({"turn_id":"old"})),
+            live(19, "phase", json!({"turn_id":"old","phase":"streaming"})),
+            live(22, "phase", json!({"turn_id":"old","phase":"finalizing"})),
+            live(23, "turn_end", json!({"turn_id":"old","status":"done"})),
+        ] {
+            reducer.reduce(&event, &mut view, &theme);
+        }
+        // The restarted daemon seeds from the journal/spool high water,
+        // which need not cover every live notification before disconnect.
+        reducer
+            .apply_owned_attach_result(
+                json!({"attach_revision":18,"running":false,"live_tail":[],
+                    "replay":[event(17, "turn_end", json!({"turn_id":"old","status":"done"}))]}),
+                &mut view,
+                &theme,
+            )
+            .unwrap();
+        reducer.reduce(
+            &live(18, "turn_start", json!({"turn_id":"new"})),
+            &mut view,
+            &theme,
+        );
+        reducer.reduce(
+            &live(19, "phase", json!({"turn_id":"new","phase":"streaming"})),
+            &mut view,
+            &theme,
+        );
+        assert_eq!(view.generation, GenerationState::Generating);
+        let text = live(22, "text", json!({"turn_id":"new","text":"Part"}));
+        reducer.reduce(&text, &mut view, &theme);
+        assert_eq!(reducer.assistant_text, "Part");
+        let mut tail = text.clone();
+        tail.journal_n = Some(21);
+        reducer
+            .apply_owned_attach_result(
+                json!({"attach_revision":22,"running":true,"replay":[],"live_tail":[tail]}),
+                &mut view,
+                &theme,
+            )
+            .unwrap();
+        reducer.reduce(&text, &mut view, &theme);
+        reducer.reduce(
+            &live(23, "text", json!({"turn_id":"new","text":" two"})),
+            &mut view,
+            &theme,
+        );
+        assert_eq!(view.turns.len(), 1);
+        assert_eq!(view.turns[0].text, "Part two");
+    }
+
+    #[test]
+    fn reconnect_reused_transport_numbers_reset_only_after_a_valid_snapshot() {
+        let theme = Theme::load();
+        let mut view = ViewState::new(80, 24);
+        let mut reducer = ProjectionReducer::default();
+        let snapshot = json!({
+            "model":"m","attach_revision":20,"queue":[],
+            "composer":{"model":"m","model_revision":1,"effects_posture":"machine"},
+            "replay":[event(2, "user", json!({"text":"durable"}))],"live_tail":[]
+        });
+        for _ in 0..3 {
+            reducer
+                .apply_attach_result(&snapshot, &mut view, &theme)
+                .unwrap();
+            assert_eq!(view.turns.len(), 1);
+            assert_eq!(view.queue_depth, 0);
+            assert_eq!(
+                view.composer_metadata().unwrap().effects_posture,
+                ComposerEffectsPosture::Machine
+            );
+            let permission =
+                WireEvent::live("session", 20, "permissions", json!({"posture":"staged"}));
+            let queue =
+                WireEvent::live("session", 21, "queue_state", json!({"queue":[{"qid":"q"}]}));
+            reducer.reduce(&permission, &mut view, &theme);
+            reducer.reduce(&queue, &mut view, &theme);
+            assert_eq!(
+                view.composer_metadata().unwrap().effects_posture,
+                ComposerEffectsPosture::Staged
+            );
+            assert_eq!(view.queue_depth, 1);
+            assert!(reducer
+                .apply_attach_result(&json!({"replay":null}), &mut view, &theme)
+                .is_err());
+            let mut conflicting = queue;
+            conflicting.payload["queue"] = json!([]);
+            reducer.reduce(&conflicting, &mut view, &theme);
+            assert_eq!(view.queue_depth, 1, "same live identity must deduplicate");
+            assert_eq!(reducer.connection_deliveries.len(), 2);
+            assert_eq!(reducer.seen_revisions.len(), 3);
+            assert_eq!(reducer.delivery_positions.len(), 3);
+        }
+    }
+
+    #[test]
     fn reconnect_replay_and_live_tail_overlap_is_exactly_once_with_gate_snapshot() {
         let theme = Theme::load();
         let mut view = ViewState::new(80, 24);
@@ -7388,6 +10111,62 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn typed_exec_receipts_distinguish_timeouts_preflight_and_denials() {
+        use unicode_width::UnicodeWidthStr;
+
+        let theme = Theme::load();
+        for (tool, status, executed, cause, expected) in [
+            ("exec", "aborted", true, "timeout", "timeout"),
+            ("exec", "uncertain", true, "timeout", "timeout (uncertain)"),
+            ("exec", "uncertain", true, "uncertain", "uncertain"),
+            ("exec", "rejected", false, "cancelled", "cancelled"),
+            ("exec", "rejected", false, "environment", "not executed"),
+            ("exec", "rejected", false, "constraint", "rejected"),
+            ("exec", "denied", false, "timeout", "denied"),
+            ("exec", "failed", true, "environment", "failed"),
+            ("read", "rejected", false, "environment", "rejected"),
+        ] {
+            let action = json!({"call_id":"c","tool":tool,"arguments":{"cmd":"sample"}});
+            let result = json!({"call_id":"c","tool":tool,"status":status,"executed":executed,
+                "error_kind":cause,"text":"typed receipt"});
+            for live in [true, false] {
+                let mut view = ViewState::new(20, 24);
+                let mut reducer = ProjectionReducer::default();
+                if live {
+                    for frame in [
+                        WireEvent::live("session", 1, "tool", action.clone()),
+                        WireEvent::live("session", 2, "result", result.clone()),
+                    ] {
+                        reducer.reduce(&frame, &mut view, &theme);
+                    }
+                } else {
+                    reducer.reduce_replay(
+                        &[
+                            event(1, "action", action.clone()),
+                            event(2, "tool_result", result.clone()),
+                        ],
+                        &mut view,
+                        &theme,
+                    );
+                }
+                assert_eq!(view.entries.len(), 1);
+                let row = &view.entries[0];
+                assert_eq!(row.status.as_deref(), Some(expected));
+                assert_eq!(row.raw_text, "typed receipt");
+                if cause == "timeout" && executed {
+                    assert_eq!(classify_status(row.status.as_deref()), Outcome::Timeout);
+                    let rendered = rendered_text(&view);
+                    let available = 20 - 2 * crate::state::LEDGER_GUTTER;
+                    assert!(rendered.lines().all(|line| line.width() <= available));
+                    let text = rendered.split_whitespace().collect::<Vec<_>>().join(" ");
+                    assert!(text.contains("verify the effect before retrying"), "{text}");
+                    assert_eq!(text.contains("outcome unknown"), status == "uncertain");
+                }
+            }
+        }
     }
 
     #[test]
@@ -10221,6 +13000,7 @@ mod tests {
                 model_revision: 4,
                 effects_posture: ComposerEffectsPosture::Machine,
                 planned_effort: Some(ComposerEffort::High),
+                inputs: None,
             })
         );
 
@@ -10245,6 +13025,7 @@ mod tests {
                 model_revision: 4,
                 effects_posture: ComposerEffectsPosture::Staged,
                 planned_effort: Some(ComposerEffort::High),
+                inputs: None,
             })
         );
         assert!(

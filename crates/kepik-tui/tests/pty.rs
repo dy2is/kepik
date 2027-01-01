@@ -35,6 +35,7 @@ enum FixtureMode {
     SlashQueue,
     SlashContext,
     SlashModel,
+    SlashEffort,
     SlashReview,
     SlashDebug,
     SlashHelp,
@@ -82,6 +83,7 @@ impl FixtureMode {
             FixtureMode::SlashQueue => "slash-queue",
             FixtureMode::SlashContext => "slash-context",
             FixtureMode::SlashModel => "slash-model",
+            FixtureMode::SlashEffort => "slash-effort",
             FixtureMode::SlashReview => "slash-review",
             FixtureMode::SlashDebug => "slash-debug",
             FixtureMode::SlashHelp => "slash-help",
@@ -459,6 +461,10 @@ fn fixture(mode: FixtureMode) -> Fixture {
             ) {
                 methods.push("detach");
             }
+            if mode == FixtureMode::SlashEffort {
+                methods.extend(["reasoning", "reasoning", "detach"]);
+            }
+            let mut effort_loaded = false;
             for expected in methods {
                 let message = match timeout(EXIT_TIMEOUT, socket.next()).await {
                     Ok(Some(Ok(message))) => message,
@@ -568,6 +574,19 @@ fn fixture(mode: FixtureMode) -> Fixture {
                 }
                 let request_id = request.get("req_id").cloned().unwrap_or(Value::Null);
                 let mut result = match expected {
+                    "reasoning" => {
+                        let expect = effort_loaded.then(|| json!("none"));
+                        if request["session_id"] != SESSION || request.get("effort") != expect.as_ref()
+                            || request.get("control").is_some() || request_id.is_null()
+                        {
+                            return Err(format!("invalid effort request: {request}"));
+                        }
+                        let level = if effort_loaded { "none" } else { "default" };
+                        effort_loaded = true;
+                        json!({"session_id":SESSION, "model":"effort-demo","supported":true,
+                            "effort":level, "override":level, "choices":["default","none","high"],
+                            "origin":"reported"})
+                    }
                     "version" => json!({"features": ["steer.v1"]}),
                     "sessions" => json!({"sessions": []}),
                     "new" => json!({"attached": "pty-acceptance"}),
@@ -664,6 +683,11 @@ fn fixture(mode: FixtureMode) -> Fixture {
                         "replay": bell_replay_events(),
                         "live_tail":[], "attach_revision":5
                     });
+                }
+                if expected == "attach" && mode == FixtureMode::SlashEffort {
+                    result["model"] = json!("effort-demo");
+                    result["composer"] = json!({"model":"effort-demo","model_revision":1,
+                        "effects_posture":"project","planned_effort":"high"});
                 }
                 if expected == "attach" && mode == FixtureMode::SlashTasks {
                     result["todo"] = json!([{
@@ -1634,7 +1658,7 @@ struct PtyConfig {
     /// bell test sets it false so the real BEL byte and motion can be observed
     /// (it asserts no byte captures, only the audible side-effect).
     deterministic: bool,
-    /// Exercise the Thinking disclosure after the wait-class fixture settles.
+    /// Exercise the reasoning disclosure after the wait-class fixture settles.
     exercise_thinking_disclosure: bool,
 }
 
@@ -2341,6 +2365,7 @@ fn run_tui_with_wait(
                 | FixtureMode::SlashQueue
                 | FixtureMode::SlashContext
                 | FixtureMode::SlashModel
+                | FixtureMode::SlashEffort
                 | FixtureMode::SlashReview
                 | FixtureMode::SlashDebug
                 | FixtureMode::SlashHelp
@@ -3074,7 +3099,7 @@ fn run_tui_with_wait(
                         if has_body == (thinking_clicks == 1) {
                             if let Some(row) = screen
                                 .lines()
-                                .position(|line| line.trim_end().ends_with(" Thinking"))
+                                .position(|line| line.trim_end().ends_with(" Reasoning summary"))
                             {
                                 let row = row + 1; // Mouse reports are one-based.
                                 let click = format!("\x1b[<0;5;{row}M\x1b[<0;5;{row}m");
@@ -3149,6 +3174,7 @@ fn run_tui_with_wait(
                 Some(FixtureMode::SlashQueue) => b"/queue\r",
                 Some(FixtureMode::SlashContext) => b"/context\r",
                 Some(FixtureMode::SlashModel) => b"/mo",
+                Some(FixtureMode::SlashEffort) => b"/effort\r",
                 Some(FixtureMode::SlashReview) => b"/review\r",
                 Some(FixtureMode::SlashDebug) => b"/info\r",
                 Some(FixtureMode::SlashHelp) => b"/help\r",
@@ -3165,7 +3191,10 @@ fn run_tui_with_wait(
                 queue_stage = 1;
             } else if mode == Some(FixtureMode::SlashContext) {
                 context_stage = 1;
-            } else if mode == Some(FixtureMode::SlashModel) {
+            } else if matches!(
+                mode,
+                Some(FixtureMode::SlashModel | FixtureMode::SlashEffort)
+            ) {
                 model_stage = 1;
             } else if mode == Some(FixtureMode::SlashReview) {
                 review_stage = 1;
@@ -3182,6 +3211,30 @@ fn run_tui_with_wait(
                 write_all(master.as_raw_fd(), b"\x04").map_err(|error| error.to_string())?;
                 sent_final_detach = true;
             }
+        } else if mode == Some(FixtureMode::SlashEffort)
+            && model_stage == 1
+            && screen.contains("Choose the level for this")
+            && screen
+                .lines()
+                .any(|row| row.contains("Auto") && row.contains("Selected"))
+        {
+            write_all(master.as_raw_fd(), b"\x1b[B\r").map_err(|error| error.to_string())?;
+            model_stage = 2;
+        } else if mode == Some(FixtureMode::SlashEffort)
+            && model_stage == 2
+            && screen
+                .lines()
+                .any(|row| row.contains("No reasoning") && row.contains("Selected"))
+        {
+            write_all(master.as_raw_fd(), b"\x1b").map_err(|error| error.to_string())?;
+            model_stage = 3;
+        } else if mode == Some(FixtureMode::SlashEffort)
+            && model_stage == 3
+            && !screen.contains("Choose the level for this")
+        {
+            write_all(master.as_raw_fd(), b"\x04").map_err(|error| error.to_string())?;
+            sent_final_detach = true;
+            model_stage = 4;
         } else if mode == Some(FixtureMode::SlashModel)
             && model_stage == 1
             && screen.contains("/model")
@@ -3409,6 +3462,9 @@ fn run_tui_with_wait(
     }
     if mode == Some(FixtureMode::SlashContext) && context_stage != 2 {
         return Err("TUI exited without rendering the context notice and detaching".to_owned());
+    }
+    if mode == Some(FixtureMode::SlashEffort) && model_stage != 4 {
+        return Err("TUI exited without selecting and confirming an effort".to_owned());
     }
     if mode == Some(FixtureMode::SlashModel) && model_stage != 3 {
         return Err("TUI exited without showing and closing the model picker".to_owned());
@@ -4417,6 +4473,29 @@ fn tui_pty_context_alias_sends_bounded_context_then_one_detach() {
 }
 
 #[test]
+fn tui_pty_effort_requests_the_levels_then_applies_one_exact_choice() {
+    let fixture = fixture(FixtureMode::SlashEffort);
+    let home = TestHome::new();
+    let result = run_tui(
+        &format!("ws://{}", fixture.address),
+        &home.0,
+        PtyConfig::STANDARD,
+        Some(FixtureMode::SlashEffort),
+        None,
+        None,
+        None,
+    );
+    let fixture_result = fixture.thread.join().expect("fixture thread panicked");
+    let output = result.unwrap_or_else(|error| {
+        panic!("PTY TUI failed: {error}\nfixture result: {fixture_result:?}")
+    });
+    assert!(fixture_result.is_ok(), "fixture failed: {fixture_result:?}");
+    assert!(output.status.success());
+    output.assert_restored(true);
+    assert!(output.saw("Levels reported by the service"));
+}
+
+#[test]
 fn tui_pty_slash_palette_filters_completes_and_runs_model_then_esc_closes_without_mutation() {
     let fixture = fixture(FixtureMode::SlashModel);
     let home = TestHome::new();
@@ -5329,17 +5408,17 @@ fn tui_pty_tool_cards_render_every_outcome_family_and_the_quiet_group() {
     output.assert_restored(true);
     let last = output.screens.last().expect("no screens captured");
     for fact in [
-        "read notes.txt",
+        "Read notes.txt",
         "succeeded",
-        "exec fixture-target",
+        "Command · fixture-target",
         "failed",
         "fixture failure body",
-        "write /fixture/deny-target",
+        "Write /fixture/deny-target",
         "refused",
         "denied",
-        "fetch docs/fixture.md",
+        "Fetch docs/fixture.md",
         "cancelled",
-        "grep fixture-pattern",
+        "Search · fixture-pattern",
         "not executed",
         "outcome unknown",
         "Explored 2 reads",
@@ -5460,15 +5539,16 @@ fn tui_pty_wait_class_labels_track_daemon_state() {
         .screens
         .iter()
         .position(|screen| screen.contains("fixture thinking"))
-        .expect("clicking the Thinking heading did not show its body");
+        .expect("clicking the reasoning heading did not show its body");
     assert!(
         output.screens[..expanded]
             .iter()
-            .any(|screen| screen.contains("▸ Thinking") && !screen.contains("fixture thinking")),
+            .any(|screen| screen.contains("▸ Reasoning summary")
+                && !screen.contains("fixture thinking")),
         "the summary was not collapsed before the first click"
     );
     assert!(
-        last.contains("▸ Thinking") && !last.contains("fixture thinking"),
+        last.contains("▸ Reasoning summary") && !last.contains("fixture thinking"),
         "the second click must collapse the body, leaving the heading: {last}"
     );
     const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];

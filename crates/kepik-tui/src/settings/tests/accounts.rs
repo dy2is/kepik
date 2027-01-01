@@ -54,6 +54,19 @@ fn open(s: &mut Settings, result: &Value, label: &str) {
 }
 
 #[test]
+fn google_account_hint_does_not_claim_a_text_only_connection() {
+    let mut s = Settings::new(Prefs::default(), "Default".into(), 120, true);
+    s.update(&status("openai"));
+    let row = s
+        .rows()
+        .into_iter()
+        .find(|r| r.label == "Google Gemini API")
+        .unwrap();
+    assert!(row.hint.contains("GEMINI_API_KEY"));
+    assert!(!row.hint.contains("Text chat only"));
+}
+
+#[test]
 fn chatgpt_plan_groups_usage_accounts_and_models_with_a_stable_back_path() {
     let mut s = Settings::new(Prefs::default(), "Using ChatGPT plan".into(), 120, true);
     let mut result = status("chatgpt");
@@ -451,7 +464,7 @@ fn custom_provider_terminal_preview_is_private_and_never_starts_a_chat() {
     assert!(matches!(key(&mut s, KeyCode::Enter), Action::None));
     assert_eq!(s.page_title(), "Model details");
     let row = |key: &str| s.rows().into_iter().find(|r| r.label == key).unwrap().value;
-    assert_eq!(row("Vision"), "Yes");
+    assert_eq!(row("Images"), "Yes");
     assert_eq!(row("Video"), "No");
     assert_eq!(row("Audio"), "Unknown");
     assert_eq!(row("Context window"), "30000");
@@ -519,7 +532,7 @@ fn custom_provider_terminal_refresh_is_scoped_and_details_preserve_the_search() 
         Some(expected.clone())
     );
     s.update(&info);
-    for c in "vision".chars() {
+    for c in "images".chars() {
         key(&mut s, KeyCode::Char(c));
     }
     assert_eq!(s.rows().len(), 1);
@@ -529,14 +542,14 @@ fn custom_provider_terminal_refresh_is_scoped_and_details_preserve_the_search() 
         .catalog_refresh_due(Instant::now() + Duration::from_secs(70))
         .is_none());
     key(&mut s, KeyCode::Esc);
-    assert_eq!(s.query, "vision");
+    assert_eq!(s.query, "images");
     expect_request(
         key(&mut s, KeyCode::F(5)),
         json!({"op":"connect","provider":"custom-lab","refresh":true,"manual_reload":true}),
     );
     info["models"][1] = json!({"id":"next","vision":true});
     s.update(&info);
-    assert_eq!(s.query, "vision");
+    assert_eq!(s.query, "images");
     assert_eq!(s.rows().len(), 2);
     expect_request(
         choose(&mut s, "next"),

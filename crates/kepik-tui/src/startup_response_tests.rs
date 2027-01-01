@@ -270,9 +270,10 @@ mod tests {
 
     #[test]
     fn command_registry_is_bounded_and_filters_prefix_or_substring() {
-        // The bounded registry grew by one for `/report`, which reuses the
-        // Ctrl-O action. The bound itself is unchanged.
-        assert_eq!(commands().len(), 33);
+        // The 33 established commands plus the daemon-backed effort picker.
+        assert_eq!(commands().len(), 34);
+        assert_eq!(filter_commands("/effort")[0].0, "/effort");
+        assert!(filter_commands("/effort")[0].1.contains("daemon-backed"));
         assert_eq!(filter_commands("/settings")[0].0, "/settings");
         assert_eq!(
             filter_commands("/hel"),
@@ -624,7 +625,10 @@ mod tests {
             "tools": ["read", "edit", "write", "exec"],
         }));
         assert!(tools_msg.contains("project"));
-        assert!(tools_msg.contains("exec"));
+        assert!(
+            tools_msg.ends_with("Read, Edit, Write, Command"),
+            "{tools_msg}"
+        );
 
         let empty_hist = crate::notices::format_history_notice(&json!({
             "total_turns": 0,

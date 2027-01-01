@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 mod custom;
+mod effort;
 use custom::Choice;
 pub(super) use custom::Field;
 
@@ -52,6 +53,7 @@ enum Page {
     Account(String),
     Confirm(String),
     Models,
+    Effort,
     Setup,
     Review,
     Details(String),
@@ -65,6 +67,7 @@ pub(super) struct Accounts {
     page: Page,
     back: Vec<(Page, usize, String)>,
     custom: custom::Directory,
+    effort: Option<effort::Picker>,
 }
 
 impl Accounts {
@@ -97,6 +100,8 @@ pub(super) enum Target {
     None,
     Provider(String),
     Model(String),
+    Effort(String),
+    Configure,
     Account(String),
     Models,
     Usage,
@@ -136,7 +141,9 @@ impl Settings {
         if matches!(self.accounts.page, Page::Setup) {
             self.accounts.custom.reset();
         }
-        if !matches!(self.accounts.page, Page::Details(_)) {
+        if matches!(self.accounts.page, Page::Details(_)) {
+            self.discard_edits();
+        } else {
             self.models.clear();
         }
         self.accounts.page = page;
@@ -219,6 +226,7 @@ impl Settings {
             Page::Setup => "Custom provider",
             Page::Review => "Review models",
             Page::Details(_) => "Model details",
+            Page::Effort => "Reasoning",
             Page::RemoveProvider => "Remove provider",
             Page::Providers => "Settings",
             Page::Models => "Choose a model",
@@ -240,11 +248,16 @@ impl Settings {
         match &self.accounts.page {
             Page::Setup => "Chat Completions · Enter to edit",
             Page::Review => "Enter for details. Review before saving.",
-            Page::Details(_) => "Provider metadata. Kepik sends text only here.",
+            Page::Details(_) if self.has_editor() => {
+                "Enter to edit. Yes cannot add support the service lacks."
+            }
+            Page::Details(_) => "Model information. Update the daemon to edit.",
+            Page::Effort => "Choose the level for this conversation.",
             Page::RemoveProvider => "This also removes all saved keys.",
             Page::Models if self.custom_provider().is_some() => {
                 "Type to filter · F5 reload · F6 details"
             }
+            Page::Models => "Type to filter · F6 model details",
             Page::Account(_) | Page::Confirm(_) => &self.provider,
             _ => "Type to filter",
         }
@@ -254,6 +267,7 @@ impl Settings {
         match self.accounts.page {
             Page::Setup | Page::Review | Page::Details(_) | Page::RemoveProvider => "",
             Page::Providers => &self.active,
+            Page::Effort => self.effort_model(),
             Page::Provider => self
                 .accounts
                 .profile(&self.provider)
@@ -272,7 +286,14 @@ impl Settings {
         match self.accounts.page {
             Page::Setup => "Preview uses the address shown. Esc cancels.",
             Page::Review => "Review the catalog, then choose Save provider.",
-            Page::Details(_) => "Esc returns to the catalog.",
+            Page::Details(_) if self.has_draft() => {
+                "Enter changes a choice. Save the provider to keep it."
+            }
+            Page::Details(_) if self.has_editor() => {
+                "Enter changes a choice and saves it. Esc goes back."
+            }
+            Page::Details(_) => "Esc goes back.",
+            Page::Effort => "Enter to choose. Esc closes the picker.",
             Page::RemoveProvider => "Old conversations will need a new connection.",
             Page::Models if self.custom_provider().is_some() => {
                 "Checks for changes every minute. Enter starts a session."
@@ -586,6 +607,7 @@ impl Settings {
             Page::Provider => self.profile_rows(),
             Page::Account(_) | Page::Confirm(_) => self.member_rows(),
             Page::Models => self.model_rows(false),
+            Page::Effort => self.effort_rows(),
         }
     }
 
@@ -624,7 +646,7 @@ impl Settings {
             if key == KeyCode::F(6) {
                 let id = target.search_id();
                 if !id.is_empty() {
-                    self.enter_page(Page::Details(id.to_owned()));
+                    self.open_details(id);
                 }
             }
             return Action::None;
@@ -678,6 +700,8 @@ impl Settings {
         let provider = self.provider.as_str();
         match target {
             Target::Custom(choice) => return self.custom_action(choice),
+            Target::Effort(level) => return Action::Effort(level.clone()),
+            Target::Configure => return self.configure_effort(),
             Target::None => {}
             Target::Provider(id) => return self.open_provider(id),
             Target::Account(id) => self.enter_page(Page::Account(id.clone())),

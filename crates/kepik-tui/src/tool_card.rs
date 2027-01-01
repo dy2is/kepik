@@ -234,6 +234,18 @@ pub(crate) fn timed_card_lines(
 ) -> Vec<RenderLine> {
     let theme = context.theme;
     let width = context.width.max(1);
+    // A daemon note has no tool outcome. Keep genuine unknown receipts visible.
+    if entry.id.starts_with("note:") && entry.status.as_deref() == Some("note") {
+        let bg = Some(theme.surface_container_low);
+        return crate::markdown::wrap_prose_text(&entry.raw_text, width, false)
+            .into_iter()
+            .map(|text| RenderLine {
+                spans: vec![span(text, theme.on_surface_variant, bg, false)],
+                is_user: false,
+                bg,
+            })
+            .collect();
+    }
     let dt_kind = detect_deepthink_card(entry);
     let surface = match dt_kind {
         Some(DeepThinkCardKind::ScratchpadSnapshot) => theme.surface_container,
@@ -340,7 +352,11 @@ pub(crate) fn timed_card_lines(
             theme.on_surface,
             true,
         ),
-        (Some(label), None) => (label.clone(), theme.on_surface, true),
+        (Some(label), None) => (
+            crate::tool_grouping::headline(label, context.glyph),
+            theme.on_surface,
+            true,
+        ),
         (None, Some(DeepThinkCardKind::ScratchpadSnapshot)) => (
             "scratchpad snapshot".to_owned(),
             theme.on_surface_variant,
@@ -445,7 +461,14 @@ pub(crate) fn timed_card_lines(
             // band, not just a tinted chip. The ink stays on-surface; the
             // wash carries the fact.
             let wash = Some(theme.danger_soft);
-            for row in wrap_cells(body, width.saturating_sub(2).max(1)) {
+            let width_inside = width.saturating_sub(2).max(1);
+            // An error message is prose; the output of a tool is not.
+            let rows = if context.marker == '!' {
+                crate::markdown::wrap_prose_text(body, width_inside, false)
+            } else {
+                wrap_cells(body, width_inside)
+            };
+            for row in rows {
                 lines.push(RenderLine {
                     spans: padded(
                         vec![
@@ -528,6 +551,15 @@ pub(crate) fn timed_card_lines(
             format!("{body_lines} lines folded")
         });
     }
+    // The exact name helps a diagnosis. It belongs to the open card.
+    if let Some(tool) = label
+        .as_deref()
+        .map(|label| crate::tool_grouping::tool_and_target(label).0)
+        .filter(|tool| !crate::tool_grouping::tool_word(tool).eq_ignore_ascii_case(tool))
+        .filter(|_| context.expanded && has_body)
+    {
+        meta.push(format!("tool {tool}"));
+    }
     if let Some(receipt) = entry.receipt_id.as_deref() {
         meta.push(format!("receipt {receipt}"));
     }
@@ -547,6 +579,13 @@ pub(crate) fn timed_card_lines(
             format!("probe inconclusive {dash} claim remains unverified"),
         ),
         Outcome::Uncertain => Some(format!("outcome unknown {dash} inspect daemon/session")),
+        Outcome::Timeout
+            if entry.status.as_deref() == Some(crate::tool_grouping::UNCERTAIN_TIMEOUT) =>
+        {
+            Some(format!(
+                "timed out, outcome unknown {dash} verify the effect before retrying"
+            ))
+        }
         Outcome::Timeout => Some(format!(
             "timed out {dash} verify the effect before retrying"
         )),
@@ -624,6 +663,20 @@ mod tests {
                 expanded,
             },
         ))
+    }
+
+    #[test]
+    fn a_daemon_note_has_no_tool_outcome() {
+        let mut note = entry(
+            None,
+            "You can stop automatic retries at any time.",
+            Some("note"),
+        );
+        let unknown = render(&note, 60, GlyphTier::Ascii, true).join(" ");
+        assert!(unknown.contains("outcome unknown"));
+        note.id = "note:slow-service:t".into();
+        let lines = render(&note, 24, GlyphTier::Ascii, false);
+        assert_eq!(lines.join(" "), note.raw_text);
     }
 
     #[test]
@@ -730,7 +783,7 @@ mod tests {
             let label = lines[0]
                 .spans
                 .iter()
-                .find(|span| span.text.contains("exec cargo publish"))
+                .find(|span| span.text.contains("Command · cargo publish"))
                 .unwrap_or_else(|| panic!("{status}: intent label missing in {:?}", text(&lines)));
             assert!(label.strike, "{status}: cancelled intent must be struck");
             assert!(
@@ -1148,5 +1201,29 @@ mod tests {
         for row in &ascii {
             assert!(row.width() <= 32, "{ascii:#?}");
         }
+    }
+
+    #[test]
+    fn an_error_message_breaks_between_words_and_tool_output_does_not() {
+        let body = "Too many requests. Wait a little before continuing here. (rate_limit_exceeded)";
+        let mut card = entry(None, body, Some("failed"));
+        card.kind = EntryKind::Activity { marker: '!' };
+        let theme = theme();
+        let rows = |marker| {
+            let context = CardContext {
+                theme: &theme,
+                glyph: GlyphTier::Ascii,
+                width: 30,
+                marker,
+                expanded: true,
+            };
+            text(&card_lines(&card, &context)).join(" ")
+        };
+        let prose = rows('!');
+        let shown: Vec<_> = prose.split_whitespace().collect();
+        for word in body.split(' ') {
+            assert!(shown.contains(&word), "{word}: {prose}");
+        }
+        assert!(!rows('$').split_whitespace().any(|word| word == "little"));
     }
 }

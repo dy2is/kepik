@@ -2,15 +2,18 @@
 //! draft in preferences, include the key in Debug or accept a model from a
 //! preview as a session choice.
 use super::*;
+
+mod overrides;
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 const FORMAT: [&str; 3] = ["standard", "ollama", "lmstudio"];
 const FORMAT_NAME: [&str; 3] = ["Standard", "Ollama", "LM Studio"];
-const FLAGS: [(&str, &str); 7] = [
-    ("vision", "Vision"),
+const FLAGS: [(&str, &str); 8] = [
+    ("vision", "Images"),
     ("video", "Video"),
     ("audio", "Audio"),
+    ("file", "PDF files"),
     ("tools", "Tools"),
     ("reasoning", "Reasoning"),
     ("streaming", "Streaming"),
@@ -60,6 +63,7 @@ pub(in crate::settings) enum Choice {
     Confirm,
     Details(String),
     Visibility(String),
+    SetFact(&'static str, Value),
 }
 
 #[derive(Clone, Default)]
@@ -72,6 +76,7 @@ struct Draft {
     old: Option<Value>,
     preview: Option<Value>,
     hidden: BTreeSet<String>,
+    overrides: BTreeMap<String, overrides::Patch>,
 }
 
 impl std::fmt::Debug for Draft {
@@ -134,6 +139,9 @@ impl Draft {
         {
             p["hidden"] = json!(self.hidden);
         }
+        if save && !self.overrides.is_empty() {
+            p["overrides"] = json!(self.overrides);
+        }
         if !self.reuse() && !self.key.is_empty() {
             p["key"] = json!(self.key);
         }
@@ -148,10 +156,15 @@ pub(super) struct Directory {
     draft: Option<Draft>,
     metadata: Vec<Value>,
     last: Option<Instant>,
+    edits: overrides::Patch,
+    saved: Option<Value>,
+    levels_configurable: Option<bool>,
 }
 
 impl Directory {
     pub fn reset(&mut self) {
+        self.edits.clear();
+        self.levels_configurable = None;
         self.draft = None;
         self.metadata.clear();
         self.last = None;
@@ -169,6 +182,11 @@ fn action(label: &str, hint: &str, value: &str, choice: Choice) -> Row {
 }
 
 impl Settings {
+    /// A provider that is not saved yet.
+    pub(in crate::settings) fn has_draft(&self) -> bool {
+        self.accounts.custom.draft.is_some()
+    }
+
     pub(super) fn custom_provider(&self) -> Option<&Value> {
         self.providers
             .iter()
@@ -176,6 +194,9 @@ impl Settings {
     }
 
     pub(super) fn custom_status(&mut self, result: &Value) {
+        if result["overrides"].is_object() {
+            self.accounts.custom.saved = Some(result["overrides"].clone());
+        }
         if result["custom_providers"].is_boolean() {
             self.accounts.custom.supported = result["custom_providers"] == true;
         }
@@ -207,11 +228,18 @@ impl Settings {
             }
             return true;
         }
+        if result["preview_models"].is_array() || result["models"].is_array() {
+            self.accounts.custom.levels_configurable = result["reasoning_configurable"].as_bool();
+        }
         if let Some(models) = result["preview_models"].as_array() {
             if !matches!(self.accounts.page, Page::Setup) || !result["preview_id"].is_string() {
                 return true;
             }
             if let Some(draft) = &mut self.accounts.custom.draft {
+                // A refreshed preview may no longer contain an edited model.
+                draft
+                    .overrides
+                    .retain(|id, _| models.iter().any(|row| row["id"] == *id));
                 draft.hidden = result["hidden"]
                     .as_array()
                     .into_iter()
@@ -292,6 +320,7 @@ impl Settings {
             Field::Key => d.key = text,
         }
         d.preview = None;
+        d.overrides.clear();
         self.message.clear();
         self.index = self.index.min(self.rows().len().saturating_sub(1));
     }
@@ -341,6 +370,7 @@ impl Settings {
                     d.source = (d.source + 1) % FORMAT.len();
                     d.key.clear();
                     d.preview = None;
+                    d.overrides.clear();
                 }
             }
             Choice::Preview | Choice::Save => {
@@ -361,7 +391,8 @@ impl Settings {
                     );
                 }
             }
-            Choice::Details(id) => self.enter_page(Page::Details(id.clone())),
+            Choice::Details(id) => self.open_details(id),
+            Choice::SetFact(key, value) => return self.set_fact(key, value),
             Choice::Visibility(id) => {
                 if let Some(draft) = &mut self.accounts.custom.draft {
                     if !draft.hidden.remove(id) {
@@ -371,6 +402,35 @@ impl Settings {
             }
         }
         Action::None
+    }
+
+    pub(in crate::settings::accounts) fn set_effort_model(&mut self, response: &Value) {
+        let dir = &mut self.accounts.custom;
+        dir.levels_configurable = response["configurable"].as_bool();
+        let id = &response["model"];
+        let mut row = if response["row"]["id"] == *id {
+            response["row"].clone()
+        } else {
+            json!({"id":id})
+        };
+        if response["reasoning_protocol"] == "gemini" {
+            row["reasoning_protocol"] = json!("gemini");
+        }
+        let inputs = &response["composer"]["inputs"];
+        for key in ["vision", "audio", "video", "file"] {
+            if row.get(key).is_none() && inputs[key]["source"] == "service" {
+                row[key] = inputs[key]["value"].clone();
+            }
+        }
+        if response["origin"] == "reported" {
+            if row.get("reasoning_levels").is_none() {
+                row["reasoning_levels"] = response["levels"].clone();
+            }
+            if row.get("reasoning_field").is_none() {
+                row["reasoning_field"] = response["field"].clone();
+            }
+        }
+        dir.metadata = vec![row];
     }
 
     pub(super) fn model_rows(&self, preview: bool) -> Vec<Row> {
@@ -433,14 +493,8 @@ impl Settings {
             || Row::new("Cancel", "Return to the previous page.", "Back").to(Target::Cancel);
         match &self.accounts.page {
             Page::Details(id) => {
-                let Some(model) = dir.metadata.iter().find(|p| p["id"] == *id) else {
-                    return vec![cancel()];
-                };
-                let mut rows = vec![Row::new(
-                    id,
-                    "Reported by the provider. Kepik sends text only here.",
-                    "",
-                )];
+                let model = self.detail_model(id);
+                let mut rows = self.detail_header(id);
                 if let Some(draft) = &dir.draft {
                     rows.push(
                         Row::switch(
@@ -450,6 +504,9 @@ impl Settings {
                         )
                         .to(Target::Custom(Choice::Visibility(id.clone()))),
                     );
+                }
+                if self.has_editor() {
+                    self.add_override_rows(&mut rows, id, model);
                 }
                 for (field, title) in [
                     ("context_length", "Context window"),
@@ -479,6 +536,9 @@ impl Settings {
                     rows.push(Row::new(title, names, names));
                 }
                 for (key, title) in FLAGS {
+                    if self.has_editor() && overrides::editable(key) {
+                        continue;
+                    }
                     rows.push(Row::new(
                         title,
                         "",
@@ -489,7 +549,9 @@ impl Settings {
                         },
                     ));
                 }
-                rows.push(Row::new("Back", "Return to the catalog.", "Back").to(Target::Cancel));
+                rows.push(
+                    Row::new("Back", "Return to the previous page.", "Back").to(Target::Cancel),
+                );
                 rows
             }
             Page::RemoveProvider => vec![

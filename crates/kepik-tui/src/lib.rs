@@ -22,6 +22,7 @@ static TERMINAL_PANIC_HOOK: OnceLock<()> = OnceLock::new();
 #[cfg(test)]
 mod startup_response_tests;
 
+pub(crate) mod agent_text;
 pub mod app;
 pub(crate) mod background;
 pub mod buffer;
@@ -56,6 +57,7 @@ pub(crate) mod palette;
 pub(crate) mod picker;
 pub mod prefs;
 pub mod python_history;
+pub(crate) mod reasoning;
 pub(crate) mod recovery_input;
 pub mod reducer;
 pub mod render;
@@ -64,6 +66,7 @@ pub mod render;
 pub(crate) mod report;
 mod scroll;
 pub mod scrollbar;
+pub(crate) mod service;
 pub(crate) mod session_switcher;
 pub mod sessions;
 pub mod state;

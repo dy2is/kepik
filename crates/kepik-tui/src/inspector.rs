@@ -906,10 +906,13 @@ fn swarm_rows(swarm: &SwarmView, width: usize, glyph: GlyphTier) -> Vec<Row> {
         let detail_indent = if branch.is_empty() { "  " } else { "     " };
         let status_word = clip_cells(&sanitize(&agent.status, 18), 12, glyph);
         let depth_tag = format!("d{depth}");
-        let header_line = format!(
-            "{branch}{status_icon} {status_word} {} [{depth_tag}]",
-            sanitize(&agent.handle, 32)
-        );
+        // Commands such as /steer-agent take the handle.
+        let handle = sanitize(&agent.handle, 32);
+        let name = match agent.name.as_deref() {
+            Some(name) => format!("{} ({handle})", sanitize(name, 32)),
+            None => handle,
+        };
+        let header_line = format!("{branch}{status_icon} {status_word} {name} [{depth_tag}]");
         out.push(Row {
             pieces: vec![piece(
                 clip_cells(&header_line, width, glyph),
@@ -944,7 +947,8 @@ fn swarm_rows(swarm: &SwarmView, width: usize, glyph: GlyphTier) -> Vec<Row> {
             metrics.push(format!("bb {hits}"));
         }
         if let Some(tool) = agent.active_tool.as_deref() {
-            metrics.push(format!("tool {}", sanitize(tool, 24)));
+            let word = crate::tool_grouping::tool_word(tool);
+            metrics.push(format!("last tool {}", sanitize(word, 24)));
         }
         let metrics_line = metrics.join(sep);
         for line in wrap_words(&metrics_line, detail_width) {
@@ -3569,11 +3573,58 @@ mod tests {
         inspector.handle_key(key(KeyCode::Char('7')), data, 100, 30);
         assert_eq!(inspector.tab, InspectorTab::Debug);
 
+        // Twelve running agents: each keeps its name, state and last tool.
+        let names = [
+            "Joy", "Clara", "Milo", "Ines", "Theo", "Nora", "Hugo", "Lea", "Adam", "Zoe", "Paul",
+            "Emma",
+        ];
+        let agents = names.iter().enumerate().map(|(n, name)| SwarmAgentView {
+            handle: format!("sub_{n}"),
+            name: Some((*name).into()),
+            depth: 1,
+            task: "Compare the two storage formats and list every difference".into(),
+            model: "vendor/a-rather-long-model-name".into(),
+            status: "running".into(),
+            step_n: 3,
+            active_tool: Some("mcp_call".into()),
+            child_session_id: Some(format!("20261230-{n:04}")),
+            ..Default::default()
+        });
+        let twelve = SwarmView {
+            agents: agents.collect(),
+            total_spawns: 12,
+            ..Default::default()
+        };
+        for width in [28, 40, 80] {
+            let rows = swarm_rows(&twelve, width, GlyphTier::UnicodeSafe);
+            let rows: Vec<String> = rows
+                .iter()
+                .map(|row| row.pieces.iter().map(|piece| piece.text.as_str()).collect())
+                .collect();
+            for (n, name) in names.iter().enumerate() {
+                let head = format!("running {name} (sub_{n})");
+                assert_eq!(
+                    rows.iter().filter(|r| r.contains(&head)).count(),
+                    1,
+                    "{rows:#?}"
+                );
+            }
+            let all = rows
+                .join(" ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert_eq!(all.matches("last tool External tool").count(), 12, "{all}");
+            assert!(!all.contains("mcp_call"));
+            assert!(rows.iter().all(|row| row.width() <= width), "{rows:#?}");
+        }
+
         // Fallback band at tiny height also formats Swarm cleanly.
         let mut tiny = Inspector::new(InspectorTab::Swarm);
         tiny.swarm = SwarmView {
             agents: vec![SwarmAgentView {
                 handle: "scout-tiny".into(),
+                name: None,
                 parent_handle: None,
                 depth: 1,
                 task: "scan".into(),

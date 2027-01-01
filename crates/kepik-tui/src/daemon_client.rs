@@ -1,7 +1,7 @@
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use kepik_types::{
-    OpaqueId, RpcRequest, RpcResponse, ServerFrame, SubagentSpawnEvent, SubagentSteerEvent,
-    WireEvent,
+    OpaqueId, ReplyParts, RpcRequest, RpcResponse, ServerFrame, SubagentSpawnEvent,
+    SubagentSteerEvent, WireEvent,
 };
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -9,11 +9,12 @@ use std::env;
 use std::io;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
-    Arc,
+    Arc, Mutex,
 };
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use tokio_tungstenite::{connect_async_with_config, tungstenite::Message};
 
 /// Daemon transport with exactly one reader and one ordered writer.
@@ -26,6 +27,7 @@ pub struct DaemonClient {
     outgoing: mpsc::Sender<Message>,
     incoming: mpsc::Receiver<ClientFrame>,
     inbox_notify: Arc<Notify>,
+    reply_progress: Arc<Mutex<Option<(u64, Instant)>>>,
     deferred: VecDeque<ClientFrame>,
     next_id: u64,
     connected: bool,
@@ -184,10 +186,22 @@ impl ClientFrame {
         }
     }
 
+    /// Answer or visible reasoning text: many of these can share one paint.
     pub(crate) fn is_text_delta(&self, session: &str) -> bool {
-        matches!(self, Self::Server(frame) if matches!(frame.as_ref(),
-            ServerFrame::Event { event } if event.session_id == session
-                && matches!(event.event.as_str(), "text" | "assistant_delta")))
+        let Self::Server(frame) = self else {
+            return false;
+        };
+        let ServerFrame::Event { event } = frame.as_ref() else {
+            return false;
+        };
+        event.session_id == session
+            && match event.event.as_str() {
+                "text" | "assistant_delta" => true,
+                "thinking" | "thinking_delta" => {
+                    crate::reducer::visible_reasoning(&event.payload).is_some()
+                }
+                _ => false,
+            }
     }
 }
 
@@ -206,13 +220,15 @@ impl DaemonClient {
         let (incoming, incoming_rx) = mpsc::channel::<ClientFrame>(INBOX_CAPACITY);
         let inbox_notify = Arc::new(Notify::new());
         let reader_notify = Arc::clone(&inbox_notify);
+        let reply_progress = Arc::new(Mutex::new(None));
+        let reader_progress = Arc::clone(&reply_progress);
         let transport = tokio::spawn(async move {
             // Either half ending tears down the other. A failed writer must
             // wake an RPC waiting on the reader; reconnect must not leave an
             // idle reader task holding the previous socket alive.
             let peer_closed = tokio::select! {
                 () = write_loop(&mut writer, &mut outgoing_rx) => false,
-                peer_closed = read_loop(&mut reader, &incoming, &reader_notify) => peer_closed,
+                peer_closed = read_loop(&mut reader, &incoming, &reader_notify, &reader_progress) => peer_closed,
             };
             // Wake any UI waiter once on transport close so disconnect state
             // is observed without waiting for an idle tick.
@@ -235,6 +251,7 @@ impl DaemonClient {
             outgoing,
             incoming: incoming_rx,
             inbox_notify,
+            reply_progress,
             deferred: VecDeque::new(),
             next_id: 1,
             connected: true,
@@ -408,8 +425,8 @@ impl DaemonClient {
         )
     }
 
-    /// The deadline covers the whole RPC, not each incoming frame: a busy
-    /// event stream must not keep an unacknowledged request alive forever.
+    /// Only a validated part of the requested reply resets the inactivity
+    /// timeout. A busy event stream cannot keep the request alive.
     /// Timeout never retries the operation; delivery may already have occurred.
     pub async fn request_with_timeout(
         &mut self,
@@ -417,16 +434,35 @@ impl DaemonClient {
         params: Value,
         deadline: Duration,
     ) -> io::Result<RpcResponse> {
-        match tokio::time::timeout(deadline, self.request_inner(method, params)).await {
-            Ok(result) => result,
-            Err(_) => {
-                self.disconnect();
-                Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "daemon RPC timed out; delivery uncertain, reconnect without resending",
-                ))
+        let id = self.next_id;
+        let progress = Arc::clone(&self.reply_progress);
+        let started = Instant::now();
+        // A maximum-size reply takes 64 full parts. Bound a slow trickle too.
+        let limit = deadline.saturating_mul(64);
+        {
+            let response = self.request_inner(method, params);
+            tokio::pin!(response);
+            let mut remaining = deadline;
+            loop {
+                if let Ok(result) = tokio::time::timeout(remaining, &mut response).await {
+                    return result;
+                }
+                let Some((part_id, received)) = *progress.lock().unwrap() else {
+                    break;
+                };
+                remaining = deadline
+                    .saturating_sub(received.elapsed())
+                    .min(limit.saturating_sub(started.elapsed()));
+                if part_id != id || remaining.is_zero() {
+                    break;
+                }
             }
         }
+        self.disconnect();
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "daemon RPC timed out; delivery uncertain, reconnect without resending",
+        ))
     }
 
     async fn request_inner(&mut self, method: &str, params: Value) -> io::Result<RpcResponse> {
@@ -474,7 +510,12 @@ impl DaemonClient {
         }
         let id = Value::from(self.next_id);
         self.next_id = self.next_id.saturating_add(1);
-        let request = RpcRequest::new(id.clone(), method, params);
+        let mut request = RpcRequest::new(id.clone(), method, params);
+        if matches!(method, "attach" | "state" | "history")
+            && (request.params.is_object() || request.params.is_null())
+        {
+            request.params["reply_parts"] = Value::Bool(true);
+        }
         let encoded = serde_json::to_string(&request)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         self.outgoing
@@ -594,6 +635,7 @@ impl DaemonClient {
             outgoing,
             incoming: incoming_rx,
             inbox_notify: Arc::new(Notify::new()),
+            reply_progress: Arc::default(),
             deferred: deferred.into(),
             next_id: 1,
             // Model a graceful stop: the transport has ended but polling
@@ -674,12 +716,14 @@ async fn read_loop<R>(
     mut reader: R,
     incoming: &mpsc::Sender<ClientFrame>,
     inbox_notify: &Notify,
+    reply_progress: &Mutex<Option<(u64, Instant)>>,
 ) -> bool
 where
     R: Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
 {
     let receipt_epoch = NEXT_RECEIPT_EPOCH.fetch_add(1, Ordering::Relaxed);
     let mut receipt_ordinal = 0_u64;
+    let mut parts = ReplyParts::default();
     while let Some(message) = reader.next().await {
         let message = match message {
             Ok(message) => message,
@@ -698,6 +742,23 @@ where
         };
         let frame = match serde_json::from_str::<ServerFrame>(&text) {
             Ok(mut frame) => {
+                if let ServerFrame::Response { response } = &mut frame {
+                    match parts.push(response) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            if let Some(id) = response
+                                .req_id
+                                .as_ref()
+                                .or(response.id.as_ref())
+                                .and_then(Value::as_u64)
+                            {
+                                *reply_progress.lock().unwrap() = Some((id, Instant::now()));
+                            }
+                            continue;
+                        }
+                        Err(_) => break,
+                    }
+                }
                 if let ServerFrame::Event { event } | ServerFrame::Error { event } = &mut frame {
                     if event.server_event_id.is_none()
                         && event.journal_n.is_none()
@@ -716,6 +777,7 @@ where
                 }
                 ClientFrame::Server(Box::new(frame))
             }
+            Err(_) if parts.is_pending() => break,
             Err(error) => ClientFrame::TransportNotice(format!("malformed daemon frame: {error}")),
         };
         if incoming.try_send(frame).is_err() {
@@ -766,6 +828,156 @@ mod tests {
         ));
     }
 
+    fn reply_part(request: &RpcRequest, offset: usize, total: usize, data: &str) -> Value {
+        json!({"req_id":request.req_id,"id":request.req_id,"result":{
+            "_kepik_part":offset,"total_bytes":total,"data":data
+        }})
+    }
+
+    #[tokio::test]
+    async fn only_valid_parts_of_the_expected_reply_extend_the_rpc_timeout() {
+        for scenario in ["progress", "stalled", "other"] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let mut server = FixtureTask(tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = accept_async(stream).await.unwrap();
+                let other = receive_request(&mut socket).await;
+                let request = receive_request(&mut socket).await;
+                let target = if scenario == "other" {
+                    &other
+                } else {
+                    &request
+                };
+                let data = r#"{"n":1}"#;
+                for (offset, byte) in data.char_indices() {
+                    if offset != 0 {
+                        tokio::time::sleep(Duration::from_millis(75)).await;
+                    }
+                    let frame = if scenario == "stalled" && offset != 0 {
+                        json!({"session":"s","event":"text","text":"unrelated"})
+                    } else {
+                        reply_part(target, offset, data.len(), &byte.to_string())
+                    };
+                    if socket.send(Message::text(frame.to_string())).await.is_err() {
+                        break;
+                    }
+                }
+            }));
+            let mut client = DaemonClient::connect(&address.to_string()).await.unwrap();
+            // Both requests share the connection. Only one is awaited.
+            let first = client.send_request("history", json!({})).unwrap();
+            assert_eq!(first, json!(1));
+            let result = client
+                .request_with_timeout("attach", json!({}), Duration::from_millis(250))
+                .await;
+            if scenario == "progress" {
+                assert_eq!(result.unwrap().result, Some(json!({"n":1})));
+            } else {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+                assert!(!client.is_connected());
+            }
+            timeout(DEADLINE, &mut server.0).await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn reply_parts_only_resolve_a_complete_snapshot_and_keep_interleaved_frames() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut server = FixtureTask(tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = accept_async(stream).await.unwrap();
+            let version = receive_request(&mut socket).await;
+            assert_eq!(version.params, json!({}));
+            let attach = receive_request(&mut socket).await;
+            assert_eq!(attach.params["reply_parts"], true);
+            let first = r#"{"row":"été🌿"#;
+            let last = r#"\nfin"}"#;
+            let total = first.len() + last.len();
+            for frame in [
+                reply_part(&attach, 0, total, first),
+                json!({"session":"s","event":"text","text":"live"}),
+                json!({"id":version.req_id,"result":{"version":1}}),
+                reply_part(&attach, first.len(), total, last),
+            ] {
+                socket.send(Message::text(frame.to_string())).await.unwrap();
+            }
+            socket.close(None).await.unwrap();
+        }));
+        let mut client = DaemonClient::connect(&address.to_string()).await.unwrap();
+        let version = client.send_request("version", json!({})).unwrap();
+        let snapshot = timeout(DEADLINE, client.request("attach", json!({})))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(snapshot.result, Some(json!({"row":"été🌿\nfin"})));
+        let mut other = client.poll_frames();
+        assert_eq!(other.len(), 2);
+        assert_eq!(
+            other.pop().unwrap().into_reply(&version).unwrap().result,
+            Some(json!({"version":1}))
+        );
+        assert!(other[0].is_text_delta("s"));
+        timeout(DEADLINE, &mut server.0).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn reply_parts_are_discarded_on_corruption_or_disconnect() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut server = FixtureTask(tokio::spawn(async move {
+            for attempt in 0..3 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = accept_async(stream).await.unwrap();
+                let request = receive_request(&mut socket).await;
+                let first = reply_part(&request, 0, 2, "{");
+                socket.send(Message::text(first.to_string())).await.unwrap();
+                if attempt == 0 {
+                    socket.close(None).await.unwrap();
+                    continue;
+                }
+                let last = reply_part(&request, usize::from(attempt == 2), 2, "}");
+                socket.send(Message::text(last.to_string())).await.unwrap();
+                if attempt == 1 {
+                    assert_socket_closed(&mut socket).await;
+                }
+            }
+        }));
+        let mut client = DaemonClient::connect(&address.to_string()).await.unwrap();
+        for _ in 0..2 {
+            let result = timeout(DEADLINE, client.request("history", json!({})))
+                .await
+                .unwrap();
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+            assert!(client.poll_frames().is_empty());
+            client.reconnect().await.unwrap();
+        }
+        let result = timeout(DEADLINE, client.request("history", json!({})))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.result, Some(json!({})));
+        timeout(DEADLINE, &mut server.0).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn reply_parts_stop_the_reader_on_malformed_json_only_during_assembly() {
+        let request = RpcRequest::new(1, "attach", json!({}));
+        for bad in [r#"{"req_id":1,"result":{"_kepik_part":"#, "[]"] {
+            let (tx, mut rx) = mpsc::channel(4);
+            let reader = futures_util::stream::iter([
+                Ok(Message::text("[]")),
+                Ok(Message::text(reply_part(&request, 0, 2, "{").to_string())),
+                Ok(Message::text(bad)),
+                Ok(Message::text(reply_part(&request, 1, 2, "}").to_string())),
+            ]);
+            assert!(!read_loop(reader, &tx, &Notify::new(), &Mutex::new(None)).await);
+            assert!(matches!(rx.try_recv(), Ok(ClientFrame::TransportNotice(_))));
+            assert!(rx.is_empty());
+        }
+    }
+
     #[tokio::test]
     async fn owned_reconnect_keeps_ui_responsive_until_attach_barrier_releases() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -790,7 +1002,7 @@ mod tests {
             assert_eq!(attach.req_id, Some(json!(2)));
             assert_eq!(
                 attach.params,
-                json!({"session_id":"session", "session":"session", "since_event_n":42})
+                json!({"session_id":"session", "session":"session", "since_event_n":42,"reply_parts":true})
             );
             attach_seen_tx.send(()).unwrap();
             release_attach_rx.await.unwrap();
@@ -1020,6 +1232,7 @@ mod tests {
 
             let follow_up = receive_request(&mut socket).await;
             assert_eq!(follow_up.method, "state");
+            assert_eq!(follow_up.params["reply_parts"], true);
             socket
                 .send(Message::Text(
                     json!({
@@ -1477,7 +1690,8 @@ mod tests {
                 json!({
                     "session_id":"session",
                     "session":"session",
-                    "since_event_n":2
+                    "since_event_n":2,
+                    "reply_parts":true
                 })
             );
             assert_ne!(attach.req_id, chat.req_id);
@@ -1562,6 +1776,29 @@ mod tests {
         event.payload["index"].as_u64().unwrap()
     }
 
+    #[test]
+    fn visible_reasoning_shares_a_paint_like_answer_text_and_hidden_reasoning_does_not() {
+        let frame = |kind: &str, payload| {
+            let event = WireEvent::live("session", 1, kind, payload);
+            ClientFrame::Server(Box::new(ServerFrame::Event { event }))
+        };
+        for payload in [
+            json!({"text":"a","response_id":"r","summary":true}),
+            json!({"text":"a","response_id":"r","summary":false,"reasoning":"raw"}),
+        ] {
+            let delta = frame("thinking", payload);
+            assert!(delta.is_text_delta("session"));
+            assert!(!delta.is_text_delta("other"));
+        }
+        for payload in [
+            json!({"text":"a","response_id":"r"}),
+            json!({"text":"a","response_id":"r","summary":false}),
+            json!({"text":"a","response_id":"r","reasoning":"raw"}),
+        ] {
+            assert!(!frame("thinking", payload).is_text_delta("session"));
+        }
+    }
+
     #[tokio::test]
     async fn text_batches_keep_input_cancellation_lossless_and_release_on_non_text() {
         use futures_util::FutureExt;
@@ -1572,6 +1809,7 @@ mod tests {
             outgoing,
             incoming: incoming_rx,
             inbox_notify: Arc::new(Notify::new()),
+            reply_progress: Arc::default(),
             deferred: VecDeque::new(),
             next_id: 1,
             connected: true,
@@ -1647,6 +1885,7 @@ mod tests {
                 outgoing,
                 incoming: incoming_rx,
                 inbox_notify: Arc::new(Notify::new()),
+                reply_progress: Arc::default(),
                 deferred: VecDeque::new(),
                 next_id: 1,
                 connected: true,
@@ -1713,6 +1952,7 @@ mod tests {
             outgoing,
             incoming: incoming_rx,
             inbox_notify: Arc::new(Notify::new()),
+            reply_progress: Arc::default(),
             deferred,
             next_id: 1,
             connected: true,
@@ -1766,6 +2006,7 @@ mod tests {
             outgoing,
             incoming: incoming_rx,
             inbox_notify: Arc::new(Notify::new()),
+            reply_progress: Arc::default(),
             deferred: VecDeque::from([buffered_event(0), buffered_event(1)]),
             next_id: 1,
             connected: true,
@@ -1795,6 +2036,7 @@ mod tests {
             outgoing,
             incoming: incoming_rx,
             inbox_notify: Arc::new(Notify::new()),
+            reply_progress: Arc::default(),
             deferred: VecDeque::new(),
             next_id: 1,
             connected: true,

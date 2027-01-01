@@ -42,6 +42,35 @@ impl Verbosity {
     }
 }
 
+/// What a reasoning card does until the person folds or unfolds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningView {
+    /// Open while the model reasons, folded once the answer or a tool starts.
+    #[default]
+    Auto,
+    Open,
+    Folded,
+}
+
+impl ReasoningView {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Automatic",
+            Self::Open => "Always open",
+            Self::Folded => "Always folded",
+        }
+    }
+
+    pub(crate) fn step(self, back: bool) -> Self {
+        match (self, back) {
+            (Self::Auto, false) | (Self::Folded, true) => Self::Open,
+            (Self::Open, false) | (Self::Auto, true) => Self::Folded,
+            _ => Self::Auto,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
@@ -51,8 +80,12 @@ pub struct Prefs {
     pub bell: bool,
     #[serde(default)]
     pub verbosity: Verbosity,
+    /// The older on/off form of `reasoning_view`, still written for older
+    /// versions. Read and change both through `reasoning()`.
     #[serde(default)]
     pub thinking_shown: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_view: Option<ReasoningView>,
     #[serde(default)]
     pub details_shown: bool,
     /// The designed reduced-motion preference. `KEPIK_TUI_REDUCED_MOTION=1`
@@ -71,10 +104,29 @@ impl Default for Prefs {
             bell: true,
             verbosity: Verbosity::Normal,
             thinking_shown: false,
+            reasoning_view: None,
             details_shown: false,
             reduced_motion: false,
             extra: serde_json::Map::new(),
         }
+    }
+}
+
+impl Prefs {
+    /// A file from before the three choices has only `thinking_shown`. `true`
+    /// was always a choice; `false` was the default and is in every saved
+    /// file, so it means Automatic.
+    pub fn reasoning(&self) -> ReasoningView {
+        self.reasoning_view.unwrap_or(if self.thinking_shown {
+            ReasoningView::Open
+        } else {
+            ReasoningView::Auto
+        })
+    }
+
+    pub fn set_reasoning(&mut self, view: ReasoningView) {
+        self.reasoning_view = Some(view);
+        self.thinking_shown = view == ReasoningView::Open;
     }
 }
 
@@ -199,13 +251,17 @@ pub fn save(p: &Prefs) -> std::io::Result<()> {
 
 /// Save to an explicit path (see [`load_from`] for why this exists).
 pub fn save_to(path: &std::path::Path, p: &Prefs) -> std::io::Result<()> {
+    quarantine_unparseable(path)?;
+    write_atomic(path, &serde_json::to_string_pretty(p)?)
+}
+
+/// Replace a local state file through a sibling staging file.
+pub(crate) fn write_atomic(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    quarantine_unparseable(path)?;
     let tmp = staging_path(path);
-    let text = serde_json::to_string_pretty(p)?;
-    std::fs::write(&tmp, &text)?;
+    std::fs::write(&tmp, text)?;
     if let Err(error) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(error);
@@ -275,6 +331,36 @@ mod tests {
             &serde_json::json!("value"),
             "custom extra field mismatch"
         );
+    }
+
+    #[test]
+    fn reasoning_view_reads_the_older_switch_and_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("tui.json");
+        assert_eq!(load_from(&p).reasoning(), ReasoningView::Auto);
+        for (old, view) in [
+            (r#"{"thinking_shown":true}"#, ReasoningView::Open),
+            (r#"{"thinking_shown":false}"#, ReasoningView::Auto),
+            (r#"{"bell":false}"#, ReasoningView::Auto),
+        ] {
+            std::fs::write(&p, old).unwrap();
+            assert_eq!(load_from(&p).reasoning(), view, "{old}");
+        }
+        for (view, shown) in [
+            (ReasoningView::Auto, false),
+            (ReasoningView::Open, true),
+            (ReasoningView::Folded, false),
+        ] {
+            std::fs::write(&p, r#"{"thinking_shown":true,"unknown_key":"keep_me"}"#).unwrap();
+            let mut prefs = load_from(&p);
+            prefs.set_reasoning(view);
+            save_to(&p, &prefs).unwrap();
+            let loaded = load_from(&p);
+            assert_eq!(loaded.reasoning(), view);
+            // An older version reads the switch and keeps the rest.
+            assert_eq!(loaded.thinking_shown, shown);
+            assert_eq!(loaded.extra["unknown_key"], "keep_me");
+        }
     }
 
     #[test]

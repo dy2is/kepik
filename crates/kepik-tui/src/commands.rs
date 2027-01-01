@@ -12,7 +12,7 @@ pub(crate) fn commands() -> &'static [(&'static str, &'static str)] {
         ),
         ("/focus", "toggle the bounded summary view (local)"),
         ("/details", "toggle successful activity details (local)"),
-        ("/thinking", "expand or collapse all Thinking summaries"),
+        ("/thinking", "expand or collapse all reasoning cards"),
         (
             "/theme reload",
             "reload local system colors (no daemon RPC)",
@@ -38,6 +38,7 @@ pub(crate) fn commands() -> &'static [(&'static str, &'static str)] {
             "acknowledge interrupted recovery; /recover call=applied|not_applied|unknown [-- reason] for in-doubt writes (daemon-backed; no replay)",
         ),
         ("/model", "choose the session model (daemon-backed)"),
+        ("/effort", "choose reasoning effort for this session (daemon-backed)"),
         ("/agent", "show active agent runtime profile (daemon-backed)"),
         ("/undo", "undo the last conversation turn (daemon-backed)"),
         (

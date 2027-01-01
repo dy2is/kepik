@@ -107,9 +107,30 @@ fn parse_inline_segment(text: &str) -> Vec<TextSpan> {
             ..empty_span()
         }];
     }
+    parse_inline_noting(text, None)
+}
+
+/// Places in a line that matter when it must be cut.
+#[derive(Default)]
+struct InlineMarks {
+    /// Starts of words that are outside every span and cannot start a block.
+    words: Vec<usize>,
+    /// Markers without their closing half.
+    open: Vec<usize>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static INLINE_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// With `marks` only record cut positions. The caller will parse each part
+/// separately, so there is no need to build the same spans twice.
+fn parse_inline_noting(text: &str, mut marks: Option<&mut InlineMarks>) -> Vec<TextSpan> {
     let mut spans = Vec::new();
     let mut plain = String::new();
     let mut index = 0;
+    let mut skip_labels_until = 0;
 
     let flush_plain = |spans: &mut Vec<TextSpan>, plain: &mut String| {
         if !plain.is_empty() {
@@ -126,6 +147,28 @@ fn parse_inline_segment(text: &str) -> Vec<TextSpan> {
     };
 
     while index < text.len() {
+        // Consume ordinary text in one run. All delimiter bytes are ASCII,
+        // so the two ends of the run are always character boundaries.
+        let start = index;
+        while let Some(&byte) = text.as_bytes().get(index) {
+            if matches!(byte, b'\\' | b'`' | b'[' | b'!' | b'*' | b'_' | b'~') {
+                break;
+            }
+            index += 1;
+            if byte == b' ' {
+                if let Some(marks) = marks.as_deref_mut() {
+                    if starts_prose(text, index) {
+                        marks.words.push(index);
+                    }
+                }
+            }
+        }
+        if index != start {
+            if marks.is_none() {
+                plain.push_str(&text[start..index]);
+            }
+            continue;
+        }
         let remainder = &text[index..];
 
         // Backslash escapes are handled before delimiter recognition.  Only
@@ -144,31 +187,55 @@ fn parse_inline_segment(text: &str) -> Vec<TextSpan> {
         // Code spans use a matching run of backticks.  Their contents are not
         // recursively interpreted as Markdown.
         if remainder.starts_with('`') {
+            #[cfg(test)]
+            INLINE_SEARCHES.set(INLINE_SEARCHES.get() + 1);
             let run = remainder.bytes().take_while(|b| *b == b'`').count();
             if let Some(end) = find_backtick_close(&remainder[run..], run) {
+                index += run + end + run;
+                if marks.is_some() {
+                    continue;
+                }
                 flush_plain(&mut spans, &mut plain);
                 let mut code = remainder[run..run + end].to_string();
                 if code.len() >= 2 && code.starts_with(' ') && code.ends_with(' ') {
                     code = code[1..code.len() - 1].to_string();
                 }
                 push_span(&mut spans, code, false, false, true, false, None);
-                index += run + end + run;
                 continue;
             }
+            // A shorter suffix of this run cannot start a code span.
+            if let Some(marks) = marks.as_deref_mut() {
+                marks.open.push(index);
+            } else {
+                plain.push_str(&remainder[..run]);
+            }
+            index += run;
+            continue;
         }
 
         // Images are represented by their alt text.  Displaying the URL is not
         // useful in the transcript and avoids accidental terminal actions.
         let image = remainder.starts_with("![");
-        if remainder.starts_with('[') || image {
+        if index >= skip_labels_until && (remainder.starts_with('[') || image) {
+            #[cfg(test)]
+            INLINE_SEARCHES.set(INLINE_SEARCHES.get() + 1);
             let label_start = usize::from(image);
+            // All intervening openers share the same first ']' and destination.
+            // If either closing character is missing, no later link can close.
+            skip_labels_until = text.len();
             if let Some(close_label) = remainder[label_start + 1..].find(']') {
                 let close_label = label_start + 1 + close_label;
                 let after = &remainder[close_label + 1..];
+                skip_labels_until = index + close_label + 1;
                 if let Some((destination, tail)) = after
                     .strip_prefix('(')
                     .and_then(|text| text.split_once(')'))
                 {
+                    // Advance independently of label or URL sanitization.
+                    index = text.len() - tail.len();
+                    if marks.is_some() {
+                        continue;
+                    }
                     let label = &remainder[label_start + 1..close_label];
                     flush_plain(&mut spans, &mut plain);
                     let destination = sanitize_link_destination(destination);
@@ -181,9 +248,10 @@ fn parse_inline_segment(text: &str) -> Vec<TextSpan> {
                         false,
                         Some(destination),
                     );
-                    // Advance in the source, independently of label or URL sanitization.
-                    index = text.len() - tail.len();
                     continue;
+                }
+                if after.starts_with('(') {
+                    skip_labels_until = text.len();
                 }
             }
         }
@@ -206,6 +274,11 @@ fn parse_inline_segment(text: &str) -> Vec<TextSpan> {
             if let Some(ch) = remainder.chars().next() {
                 plain.push(ch);
                 index += ch.len_utf8();
+                if let Some(marks) = marks.as_deref_mut() {
+                    if ch == '[' {
+                        marks.open.push(index - 1);
+                    }
+                }
             }
             continue;
         };
@@ -216,6 +289,10 @@ fn parse_inline_segment(text: &str) -> Vec<TextSpan> {
             // "* item" when a list was not recognised by the block parser.
             let inner = &remainder[delimiter.len()..delimiter.len() + close];
             if !inner.is_empty() && !inner.chars().all(char::is_whitespace) {
+                index += delimiter.len() + close + delimiter.len();
+                if marks.is_some() {
+                    continue;
+                }
                 flush_plain(&mut spans, &mut plain);
                 let mut inner_spans = parse_inline_segment(inner);
                 for span in &mut inner_spans {
@@ -226,20 +303,36 @@ fn parse_inline_segment(text: &str) -> Vec<TextSpan> {
                     }
                 }
                 spans.extend(inner_spans);
-                index += delimiter.len() + close + delimiter.len();
                 continue;
             }
         }
 
+        if let Some(marks) = marks.as_deref_mut() {
+            marks.open.push(index);
+        }
         plain.push_str(delimiter);
         index += delimiter.len();
     }
 
+    if marks.is_some() {
+        return spans;
+    }
     flush_plain(&mut spans, &mut plain);
     if spans.is_empty() {
         spans.push(empty_span());
     }
     spans
+}
+
+/// Can the text after this space start a new paragraph without splitting
+/// the space from a combining mark?
+fn starts_prose(text: &str, at: usize) -> bool {
+    let word = &text[at..];
+    let marker = |c: char| c.is_ascii_digit() || c.is_whitespace() || "-+*#>|=~_".contains(c);
+    !word.is_empty()
+        && !word.starts_with(marker)
+        && !word.starts_with("``")
+        && (word.as_bytes()[0].is_ascii() || text[at - 1..].graphemes(true).next() == Some(" "))
 }
 
 fn empty_span() -> TextSpan {
@@ -340,19 +433,37 @@ pub fn parse_markdown(text: &str) -> Vec<MarkdownBlock> {
 }
 
 fn parse_normalized_markdown(text: &str) -> Vec<MarkdownBlock> {
-    if text.is_empty() {
-        return Vec::new();
-    }
+    parse_lines(&source_lines(text), &mut Vec::new(), 0, false).0
+}
+
+fn source_lines(text: &str) -> Vec<&str> {
     let mut lines: Vec<&str> = text.split('\n').collect();
     // A terminal newline terminates the previous line; it is not itself an
     // empty paragraph.  Two newlines still produce one BlankLine.
     if lines.last() == Some(&"") {
         lines.pop();
     }
+    lines
+}
 
+/// Parse complete source lines, noting the first line of each block and the
+/// value of `item` there. Report whether the last block is an open fence.
+fn parse_lines(
+    lines: &[&str],
+    starts: &mut Vec<(usize, usize)>,
+    mut item: usize,
+    continues_line: bool,
+) -> (Vec<MarkdownBlock>, bool) {
     let mut blocks = Vec::new();
     let mut i = 0;
+    let mut open = false;
+    if continues_line && !lines.is_empty() {
+        // A cut within prose cannot turn inline punctuation into a block marker.
+        starts.push((0, item));
+        blocks.push(take_paragraph(lines, &mut i, item));
+    }
     while i < lines.len() {
+        starts.push((i, item));
         let line = lines[i];
         if line.trim().is_empty() {
             blocks.push(MarkdownBlock::BlankLine);
@@ -360,23 +471,29 @@ fn parse_normalized_markdown(text: &str) -> Vec<MarkdownBlock> {
             continue;
         }
 
-        if let Some((marker, marker_len, language)) = opening_fence(line) {
+        // The indent that places a line under its list item is not part of it.
+        let inner = dedent(line, item);
+        item = item.min(indent_width(line));
+        if item < 2 {
+            item = 0;
+        }
+
+        if let Some((marker, marker_len, language)) = opening_fence(inner) {
             let mut code = Vec::new();
-            let mut closed = false;
+            open = true;
             i += 1;
             while i < lines.len() {
-                if closing_fence(lines[i], marker, marker_len) {
-                    closed = true;
+                if closing_fence(dedent(lines[i], item), marker, marker_len) {
+                    open = false;
                     i += 1;
                     break;
                 }
-                code.push(lines[i]);
+                code.push(dedent(lines[i], indent_width(line)));
                 i += 1;
             }
             // An incomplete fence is still represented as code, with its
             // contents intact.  parse_markdown_stream exposes the tail to a
             // caller that wants to defer painting it until finalisation.
-            let _ = closed;
             blocks.push(MarkdownBlock::CodeBlock(language, code.join("\n")));
             continue;
         }
@@ -384,19 +501,12 @@ fn parse_normalized_markdown(text: &str) -> Vec<MarkdownBlock> {
         // Four-space indented code is a useful fallback for Markdown emitted
         // by older providers that do not use fences.
         // Deeply indented markers extend an existing list, but do not turn
-        // standalone indented code such as `    - literal` into a list.
-        let continues_list = matches!(
-            blocks.last(),
-            Some(
-                MarkdownBlock::ListItem(_)
-                    | MarkdownBlock::OrderedListItem(..)
-                    | MarkdownBlock::NestedListItem { .. }
-            )
-        );
-        if is_indented_code(line) && !(continues_list && list_marker(line).is_some()) {
+        // standalone indented code such as `    - literal` into a list. Right
+        // after an item, an indented line continues its text.
+        if is_indented_code(inner) && !blocks.last().is_some_and(is_list_item) {
             let mut code = Vec::new();
             while i < lines.len() {
-                let current = lines[i];
+                let current = dedent(lines[i], item);
                 if current.trim().is_empty() {
                     code.push("");
                     i += 1;
@@ -440,6 +550,7 @@ fn parse_normalized_markdown(text: &str) -> Vec<MarkdownBlock> {
         }
 
         if let Some((depth, ordered, number, content)) = list_marker(line) {
+            item = line.len() - content.len();
             let spans = parse_inline_segment(content);
             if depth == 0 && !ordered {
                 blocks.push(MarkdownBlock::ListItem(spans));
@@ -475,49 +586,235 @@ fn parse_normalized_markdown(text: &str) -> Vec<MarkdownBlock> {
                     }
                     rows.push(
                         row.into_iter()
-                            .map(|cell| parse_inline_segment(&cell))
+                            .map(|cell| parse_table_cell(&cell))
                             .collect(),
                     );
                     i += 1;
                 }
                 let headers = header
                     .into_iter()
-                    .map(|cell| parse_inline_segment(&cell))
+                    .map(|cell| parse_table_cell(&cell))
                     .collect();
                 blocks.push(MarkdownBlock::Table { headers, rows });
                 continue;
             }
         }
 
-        // A paragraph is a block, not a line.  Keeping embedded newlines in a
-        // single span lets the renderer preserve source spacing while still
-        // allowing terminal wrapping.
-        let start = i;
-        i += 1;
-        while i < lines.len() {
-            let next = lines[i];
-            if next.trim().is_empty()
-                || opening_fence(next).is_some()
-                || heading_line(next).is_some()
-                || is_rule(next)
-                || list_marker(next).is_some()
-                || quote_line(next).is_some()
-                || is_indented_code(next)
-                || (i + 1 < lines.len() && is_table_separator(lines[i + 1]))
-            {
-                break;
-            }
-            // A setext underline belongs to the preceding paragraph.
-            if setext_level(next).is_some() {
-                break;
-            }
-            i += 1;
-        }
-        let content = lines[start..i].join("\n");
-        blocks.push(MarkdownBlock::Paragraph(parse_inline_segment(&content)));
+        blocks.push(take_paragraph(lines, &mut i, item));
     }
 
-    blocks
+    (blocks, open)
+}
+
+/// Keep embedded newlines in the paragraph, up to the next block.
+fn take_paragraph(lines: &[&str], index: &mut usize, item: usize) -> MarkdownBlock {
+    let start = *index;
+    let mut i = start + 1;
+    while i < lines.len() {
+        let next = dedent(lines[i], item);
+        if next.trim().is_empty()
+            || opening_fence(next).is_some()
+            || heading_line(next).is_some()
+            || is_rule(next)
+            || list_marker(next).is_some()
+            || quote_line(next).is_some()
+            || is_indented_code(next)
+            || (i + 1 < lines.len() && is_table_separator(lines[i + 1]))
+            || setext_level(next).is_some()
+        {
+            break;
+        }
+        i += 1;
+    }
+    *index = i;
+    MarkdownBlock::Paragraph(parse_inline_segment(&lines[start..i].join("\n")))
+}
+
+pub(crate) struct GrowingParse {
+    pub(crate) blocks: Vec<MarkdownBlock>,
+    /// Leading blocks that no later text can change, and the source bytes
+    /// they cover.
+    pub(crate) sealed_blocks: usize,
+    pub(crate) sealed_bytes: usize,
+    /// Opening line and list indentation needed to resume a cut fence.
+    pub(crate) fence: Option<(String, usize)>,
+}
+
+/// A paragraph or a fenced block without an end is cut past this size. Only
+/// emphasis that spans the cut line is painted differently.
+const OPEN_BLOCK_MAX: usize = 16 * 1024;
+
+/// Where to cut a very long line. A cut between two words, outside code, links
+/// and emphasis, does not change how the text reads.
+fn line_cuts(line: &str) -> Vec<usize> {
+    let mut marks = InlineMarks::default();
+    if line.len() > OPEN_BLOCK_MAX {
+        parse_inline_noting(line, Some(&mut marks));
+    }
+    cuts_at_marks(line, marks.words.into_iter(), marks.open.into_iter())
+}
+
+/// Both indexes are in source order. Never rescan them from either end.
+fn cuts_at_marks(
+    line: &str,
+    words: impl Iterator<Item = usize>,
+    open: impl Iterator<Item = usize>,
+) -> Vec<usize> {
+    let mut words = words.peekable();
+    let mut open = open.peekable();
+    let (mut cuts, mut start) = (Vec::new(), 0);
+    while line.len() - start > OPEN_BLOCK_MAX {
+        let (half, end) = (start + OPEN_BLOCK_MAX / 2, start + OPEN_BLOCK_MAX);
+        let mut word = |limit| {
+            let mut last = None;
+            while let Some(at) = words.next_if(|at| *at <= limit) {
+                last = Some(at);
+            }
+            last.filter(|at| *at >= half)
+        };
+        // The closing marker of the last span may not have arrived yet.
+        while open.next_if(|at| *at < half).is_some() {}
+        let limit = open.peek().copied().unwrap_or(end).min(end);
+        let cluster = || {
+            let clusters = line[start..].grapheme_indices(true);
+            clusters
+                .map(|(at, _)| start + at)
+                .take_while(|at| *at <= end)
+                .last()
+        };
+        match word(limit).or_else(|| word(end)).or_else(cluster) {
+            Some(cut) if cut > start => {
+                cuts.push(cut);
+                start = cut;
+            }
+            _ => break,
+        }
+    }
+    cuts
+}
+
+/// Parse the open tail of a text that only grows at its end.
+pub(crate) fn parse_growing_markdown(
+    text: &str,
+    item: usize,
+    continues_line: bool,
+) -> GrowingParse {
+    let normalized = normalized_text(text);
+    let lines = source_lines(&normalized);
+    let complete = lines.len() - usize::from(!lines.is_empty() && !normalized.ends_with('\n'));
+    let mut starts = Vec::new();
+    let (mut blocks, open) = parse_lines(&lines, &mut starts, item, continues_line);
+    // Text under a list item reads differently on its own. A new item or a
+    // line at the left edge does not.
+    let alone = |j: usize| {
+        let (line, item) = starts[j];
+        let indent = indent_width(lines[line]);
+        item == 0
+            || (blocks[j] != MarkdownBlock::BlankLine
+                && (indent < 2 || (indent < TAB_WIDTH && is_list_item(&blocks[j]))))
+    };
+    // The parser looks one line past a block, so that line must be complete.
+    // A very long line can no longer become an underline or a table rule.
+    let settled = match lines.last() {
+        Some(last) if last.len() > OPEN_BLOCK_MAX => lines.len() + 1,
+        _ => complete,
+    };
+    let mut sealed_blocks = (1..blocks.len())
+        .rev()
+        .find(|&j| {
+            (blocks[j - 1] == MarkdownBlock::BlankLine || starts[j].0 + 1 < settled) && alone(j)
+        })
+        .unwrap_or(0);
+    // Inside a list a fence cannot normally stand alone. A cut carries the
+    // list's indentation forward, so earlier items can be sealed with it.
+    let code_cut = complete.saturating_sub(1);
+    if open && text.len() > OPEN_BLOCK_MAX {
+        let last = blocks.len() - 1;
+        let line = starts[last].0;
+        if code_cut > line + 1 && text.len() - raw_line_start(text, line) > OPEN_BLOCK_MAX {
+            sealed_blocks = last;
+        }
+    }
+    let mut line = starts.get(sealed_blocks).map_or(0, |start| start.0);
+    let mut start = raw_line_start(text, line);
+    let mut fence = None;
+    if sealed_blocks + 1 == blocks.len() && text.len() - start > OPEN_BLOCK_MAX {
+        let first = text[start..].split(['\n', '\r']).next().unwrap_or_default();
+        // Two complete lines stay open: the last one may still become a
+        // heading or a table header.
+        let cut = settled.saturating_sub(2);
+        match &blocks[sealed_blocks] {
+            MarkdownBlock::Paragraph(_) if first.len() > OPEN_BLOCK_MAX => {
+                blocks.pop();
+                let from = start;
+                for end in line_cuts(first) {
+                    let part = normalized_text(&text[start..from + end]);
+                    blocks.push(MarkdownBlock::Paragraph(parse_inline_segment(&part)));
+                    start = from + end;
+                }
+                sealed_blocks = blocks.len();
+                let tail = normalized_text(&text[start..]);
+                blocks.extend(parse_lines(&source_lines(&tail), &mut Vec::new(), 0, true).0);
+            }
+            MarkdownBlock::Paragraph(_) if cut > line => {
+                blocks.pop();
+                blocks.extend(
+                    parse_lines(
+                        &lines[line..cut],
+                        &mut Vec::new(),
+                        0,
+                        line == 0 && continues_line,
+                    )
+                    .0,
+                );
+                sealed_blocks = blocks.len();
+                blocks.extend(parse_lines(&lines[cut..], &mut Vec::new(), 0, false).0);
+                line = cut;
+                start = raw_line_start(text, line);
+            }
+            MarkdownBlock::CodeBlock(language, _) if code_cut > line + 1 && open => {
+                let language = language.clone();
+                fence = Some((format!("{}\n", lines[line]), starts[sealed_blocks].1));
+                blocks.pop();
+                let indent = indent_width(lines[line]);
+                let part = |lines: &[&str]| {
+                    let code: Vec<_> = lines.iter().map(|line| dedent(line, indent)).collect();
+                    MarkdownBlock::CodeBlock(language.clone(), code.join("\n"))
+                };
+                blocks.push(part(&lines[line + 1..code_cut]));
+                sealed_blocks = blocks.len();
+                blocks.push(part(&lines[code_cut..]));
+                start = raw_line_start(text, code_cut);
+            }
+            _ => {}
+        }
+    }
+    GrowingParse {
+        blocks,
+        sealed_blocks,
+        sealed_bytes: start,
+        fence,
+    }
+}
+
+/// Byte offset of a line in the source as received, where CRLF and a lone CR
+/// also end a line.
+fn raw_line_start(text: &str, line: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut offset = 0;
+    let mut left = line;
+    while left > 0 && offset < bytes.len() {
+        match bytes[offset] {
+            b'\r' if bytes.get(offset + 1) == Some(&b'\n') => {
+                offset += 1;
+                left -= 1;
+            }
+            b'\r' | b'\n' => left -= 1,
+            _ => {}
+        }
+        offset += 1;
+    }
+    offset
 }
 
 /// Parse a delta without committing the final physical line or an open code
@@ -693,8 +990,26 @@ fn quote_line(line: &str) -> Option<&str> {
     Some(rest.strip_prefix(' ').unwrap_or(rest))
 }
 
+fn is_list_item(block: &MarkdownBlock) -> bool {
+    matches!(
+        block,
+        MarkdownBlock::ListItem(_)
+            | MarkdownBlock::OrderedListItem(..)
+            | MarkdownBlock::NestedListItem { .. }
+    )
+}
+
+fn indent_width(line: &str) -> usize {
+    line.len() - line.trim_start_matches(' ').len()
+}
+
+/// Remove up to `width` leading spaces.
+fn dedent(line: &str, width: usize) -> &str {
+    &line[width.min(indent_width(line))..]
+}
+
 fn is_indented_code(line: &str) -> bool {
-    line.len() - line.trim_start_matches(' ').len() >= TAB_WIDTH
+    indent_width(line) >= TAB_WIDTH
 }
 
 fn dedent_code_line(line: &str) -> &str {
@@ -729,6 +1044,27 @@ fn table_row(line: &str) -> Vec<String> {
     }
     cells.push(cell.trim().replace("\\|", "|"));
     cells
+}
+
+/// A table row is one source line, so models write `<br>` to break a line
+/// inside a cell.
+fn parse_table_cell(cell: &str) -> Vec<TextSpan> {
+    let mut spans = parse_inline_segment(cell);
+    for span in spans.iter_mut().filter(|span| !span.code) {
+        for tag in ["<br>", "<br/>", "<br />", "<BR>", "<BR/>", "<BR />"] {
+            if let Some((first, rest)) = span.text.split_once(tag) {
+                // Spaces next to a styled word still separate it from this span.
+                let mut text = first.to_owned();
+                for part in rest.split(tag) {
+                    text.truncate(text.trim_end_matches(' ').len());
+                    text.push('\n');
+                    text.push_str(part.trim_start());
+                }
+                span.text = text;
+            }
+        }
+    }
+    spans
 }
 
 fn is_table_separator(line: &str) -> bool {
@@ -772,6 +1108,17 @@ pub fn spans_to_styled(
         });
     }
     styled
+}
+
+/// The widest row of prose. Long lines are tiring to read, so they stop at the
+/// width of the input box. A 120-column window is still used in full. Code,
+/// tables and diffs always use the whole field.
+fn prose_width(max_width: usize) -> usize {
+    if max_width <= 120 - 2 * crate::state::LEDGER_GUTTER {
+        max_width
+    } else {
+        crate::state::DOCK_MAX_WIDTH
+    }
 }
 
 pub fn render_markdown_block(
@@ -819,7 +1166,7 @@ pub(crate) fn render_markdown_block_with_glyph(
             });
         }
         MarkdownBlock::Paragraph(spans) => {
-            let wrapped_lines = wrap_spans(spans, max_width);
+            let wrapped_lines = wrap_prose(spans, prose_width(max_width));
             for l in wrapped_lines {
                 let styled_spans = spans_to_styled(&l, default_fg, bg, theme);
                 lines.push(RenderLine {
@@ -833,21 +1180,24 @@ pub(crate) fn render_markdown_block_with_glyph(
             let prefix = match (level, glyph) {
                 (1, crate::capability::GlyphTier::UnicodeSafe) => "■ ",
                 (2, crate::capability::GlyphTier::UnicodeSafe) => "▪ ",
-                (_, crate::capability::GlyphTier::UnicodeSafe) => "• ",
+                // Not a bullet: a heading can follow a list.
+                (_, crate::capability::GlyphTier::UnicodeSafe) => "▌ ",
                 _ => "# ",
             };
-            let mut prefixed_spans = vec![TextSpan {
-                text: prefix.into(),
-                bold: true,
-                italic: false,
-                code: false,
-                strike: false,
-                link: None,
-            }];
-            prefixed_spans.extend(spans.clone());
-            let wrapped_lines = wrap_spans(&prefixed_spans, max_width);
-            for l in wrapped_lines {
-                let styled_spans = spans_to_styled(&l, theme.primary, bg, theme);
+            let prefix = if max_width < 4 { "" } else { prefix };
+            let wrapped_lines = wrap_prose(spans, prose_width(max_width) - prefix.width());
+            for (index, l) in wrapped_lines.into_iter().enumerate() {
+                let mut row = vec![TextSpan {
+                    text: if index == 0 {
+                        prefix.into()
+                    } else {
+                        " ".repeat(prefix.width())
+                    },
+                    bold: true,
+                    ..empty_span()
+                }];
+                row.extend(l);
+                let styled_spans = spans_to_styled(&row, theme.primary, bg, theme);
                 lines.push(RenderLine {
                     spans: styled_spans,
                     is_user,
@@ -856,6 +1206,7 @@ pub(crate) fn render_markdown_block_with_glyph(
             }
         }
         MarkdownBlock::Quote(spans) => {
+            let max_width = prose_width(max_width);
             let quote_prefix = crate::surface::structural_glyph(glyph, '│', '|').to_string();
             let quote_prefix = match max_width {
                 0 | 1 => String::new(),
@@ -863,7 +1214,7 @@ pub(crate) fn render_markdown_block_with_glyph(
                 _ => quote_prefix + " ",
             };
             let quote_width = quote_prefix.width();
-            let wrapped_lines = wrap_spans(spans, max_width.saturating_sub(quote_width));
+            let wrapped_lines = wrap_prose(spans, max_width.saturating_sub(quote_width));
             for l in wrapped_lines {
                 let mut styled_spans = vec![StyledSpan {
                     text: clip_grapheme_text(&quote_prefix, max_width),
@@ -1093,6 +1444,7 @@ fn render_list_item(
     } else {
         format!("{} ", crate::surface::structural_glyph(glyph, '•', '-'))
     };
+    let max_width = prose_width(max_width);
     // Give content at least two cells where possible, so wide graphemes
     // survive. Drop indentation first, then shorten the marker itself.
     let prefix_budget = max_width.saturating_sub(if max_width >= 3 { 2 } else { 1 });
@@ -1105,7 +1457,7 @@ fn render_list_item(
     let indent = depth.saturating_mul(2).min(prefix_budget - marker.width());
     let marker = format!("{}{marker}", " ".repeat(indent));
     let marker_width = marker.width();
-    let wrapped_lines = wrap_spans(spans, max_width.saturating_sub(marker_width));
+    let wrapped_lines = wrap_prose(spans, max_width.saturating_sub(marker_width));
     for (i, l) in wrapped_lines.into_iter().enumerate() {
         let prefix = if i == 0 {
             marker.clone()
@@ -1162,11 +1514,20 @@ fn render_table(
         }
     };
     if available >= columns {
-        let widths = shrink_to_fit(natural_widths(&all_rows, columns), available);
+        let widths = fit_widths(&all_rows, columns, available);
         render_table_border(&widths, tl, tm, tr, hz, theme, is_user, bg, lines);
         render_table_row(headers, &widths, theme, is_user, bg, vt, None, lines);
         render_table_border(&widths, ml, mm, mr, hz, theme, is_user, bg, lines);
-        for row in rows {
+        // Once a cell takes several lines, a rule shows where each row ends.
+        let wraps = |row: &Vec<Vec<TextSpan>>| {
+            let mut cells = row.iter().zip(&widths);
+            cells.any(|(cell, width)| wrap_prose(cell, *width).len() > 1)
+        };
+        let ruled = rows.iter().any(wraps);
+        for (index, row) in rows.iter().enumerate() {
+            if ruled && index > 0 {
+                render_table_border(&widths, ml, mm, mr, hz, theme, is_user, bg, lines);
+            }
             render_table_row(row, &widths, theme, is_user, bg, vt, None, lines);
         }
         render_table_border(&widths, bl, bm, br, hz, theme, is_user, bg, lines);
@@ -1208,9 +1569,8 @@ fn render_table(
         crate::capability::GlyphTier::Ascii => format!("...+{hidden}"),
         crate::capability::GlyphTier::UnicodeSafe => format!("…+{hidden}"),
     });
-    let visible_widths = natural_widths(&all_rows, visible);
     let visible_overhead = visible * 3 + 1;
-    let widths = shrink_to_fit(visible_widths, max_width - visible_overhead);
+    let widths = fit_widths(&all_rows, visible, max_width - visible_overhead);
     render_table_border(&widths, tl, tm, tr, hz, theme, is_user, bg, lines);
     render_table_row(
         headers,
@@ -1238,35 +1598,59 @@ fn render_table(
     render_table_border(&widths, bl, bm, br, hz, theme, is_user, bg, lines);
 }
 
-/// Widest cell in each of the first `columns` columns, at least one cell each.
-fn natural_widths(all_rows: &[&[Vec<TextSpan>]], columns: usize) -> Vec<usize> {
-    let mut widths = vec![1usize; columns];
+/// Widths of the first `columns` columns, `available` cells in all. A column
+/// that is narrow anyway keeps its natural width and the widest ones give up
+/// the missing room, down to their longest word while that is possible.
+fn fit_widths(all_rows: &[&[Vec<TextSpan>]], columns: usize, available: usize) -> Vec<usize> {
+    let mut natural = vec![1; columns];
+    let mut words = vec![1; columns];
     for row in all_rows {
         for (column, cell) in row.iter().enumerate().take(columns) {
-            widths[column] = widths[column].max(inline_width(cell));
+            natural[column] = natural[column].max(inline_width(cell));
+            // No table can make room for a word like a long link.
+            let word = longest_word(cell);
+            if word * 2 <= available {
+                words[column] = words[column].max(word);
+            }
         }
     }
-    widths
+    if natural.iter().sum::<usize>() <= available {
+        return natural;
+    }
+    let fit = |cap: usize, words: &[usize]| -> Vec<usize> {
+        let columns = natural.iter().zip(words);
+        columns
+            .map(|(all, word)| (*all).min(cap.max(*word)))
+            .collect()
+    };
+    if fit(1, &words).iter().sum::<usize>() > available {
+        words.fill(1);
+    }
+    let mut cap = 1;
+    let mut widths = fit(cap, &words);
+    loop {
+        let wider = fit(cap + 1, &words);
+        let left = available - widths.iter().sum::<usize>();
+        if wider.iter().sum::<usize>() > available {
+            let grown = widths
+                .iter_mut()
+                .zip(wider)
+                .filter(|(now, next)| **now < *next);
+            grown.take(left).for_each(|(now, next)| *now = next);
+            return widths;
+        }
+        widths = wider;
+        cap += 1;
+    }
 }
 
-/// Proportionally shrink column widths into `available` cells.  Each column
-/// reserves one cell for every later column, so no column falls to zero when
-/// `available` can hold one cell per column.
-fn shrink_to_fit(mut widths: Vec<usize>, available: usize) -> Vec<usize> {
-    let total: usize = widths.iter().sum();
-    if total > available {
-        let count = widths.len();
-        let mut remaining = available;
-        for (index, width) in widths.iter_mut().enumerate() {
-            let reserve = count - index - 1;
-            let share = (*width * available / total)
-                .max(1)
-                .min(remaining.saturating_sub(reserve));
-            *width = share;
-            remaining = remaining.saturating_sub(share);
-        }
-    }
-    widths
+fn longest_word(cell: &[TextSpan]) -> usize {
+    DisplayText::new(cell)
+        .text
+        .split([' ', '\n'])
+        .map(|word| word.graphemes(true).map(display_cells).sum())
+        .max()
+        .unwrap_or(0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1314,80 +1698,57 @@ fn render_table_row(
     lines: &mut Vec<RenderLine>,
 ) {
     let last_column = widths.len().saturating_sub(1);
-    let mut styled = vec![StyledSpan {
-        text: vertical.to_string(),
-        fg: theme.outline,
+    let ink = |text: String, fg: Color| StyledSpan {
+        text,
+        fg,
         bg,
         bold: false,
         italic: false,
         underline: false,
         strike: false,
-    }];
-    for (index, width) in widths.iter().enumerate() {
-        styled.push(StyledSpan {
-            text: " ".into(),
-            fg: theme.outline,
-            bg,
-            bold: false,
-            italic: false,
-            underline: false,
-            strike: false,
-        });
-        // The trailing cell of a clipped table reserves room for the marker
-        // that reports the hidden columns, so the row stays within its
-        // measured width.
-        let marker = overflow_marker.filter(|_| index == last_column);
-        let mut used = 0;
-        if let Some(cell) = row.get(index) {
-            let budget = match marker {
-                Some(m) => width.saturating_sub(UnicodeWidthStr::width(m)),
-                None => *width,
-            };
-            let clipped = clip_spans(cell, budget);
-            styled.extend(spans_to_styled(&clipped, theme.on_surface, bg, theme));
-            used = inline_width(&clipped);
-        }
-        if let Some(marker) = marker {
-            let shown = clip_grapheme_text(marker, width.saturating_sub(used));
-            if !shown.is_empty() {
-                used += UnicodeWidthStr::width(shown.as_str());
-                styled.push(StyledSpan {
-                    text: shown,
-                    fg: theme.on_surface,
-                    bg,
-                    bold: false,
-                    italic: false,
-                    underline: false,
-                    strike: false,
-                });
+    };
+    // The last cell of a table with hidden columns gives room to the marker
+    // that counts them, so the row stays within its measured width.
+    let marker = |index| overflow_marker.filter(|_| index == last_column);
+    let cells: Vec<Vec<Vec<TextSpan>>> = widths
+        .iter()
+        .enumerate()
+        .map(|(index, width)| match (row.get(index), marker(index)) {
+            (Some(cell), Some(marker)) => {
+                vec![clip_spans(cell, width.saturating_sub(marker.width()))]
             }
+            (Some(cell), None) => wrap_prose(cell, *width),
+            (None, _) => Vec::new(),
+        })
+        .collect();
+    let height = cells.iter().map(Vec::len).max().unwrap_or(0).max(1);
+    for line in 0..height {
+        let mut styled = vec![ink(vertical.to_string(), theme.outline)];
+        for (index, width) in widths.iter().enumerate() {
+            styled.push(ink(" ".into(), theme.outline));
+            let mut used = 0;
+            if let Some(text) = cells[index].get(line) {
+                styled.extend(spans_to_styled(text, theme.on_surface, bg, theme));
+                used = inline_width(text);
+            }
+            if let Some(marker) = marker(index) {
+                let shown = clip_grapheme_text(marker, width.saturating_sub(used));
+                if !shown.is_empty() {
+                    used += shown.width();
+                    styled.push(ink(shown, theme.on_surface));
+                }
+            }
+            if used < *width {
+                styled.push(ink(" ".repeat(*width - used), theme.on_surface));
+            }
+            styled.push(ink(format!(" {vertical}"), theme.outline));
         }
-        if used < *width {
-            styled.push(StyledSpan {
-                text: " ".repeat(*width - used),
-                fg: theme.on_surface,
-                bg,
-                bold: false,
-                italic: false,
-                underline: false,
-                strike: false,
-            });
-        }
-        styled.push(StyledSpan {
-            text: format!(" {vertical}"),
-            fg: theme.outline,
+        lines.push(RenderLine {
+            spans: styled,
+            is_user,
             bg,
-            bold: false,
-            italic: false,
-            underline: false,
-            strike: false,
         });
     }
-    lines.push(RenderLine {
-        spans: styled,
-        is_user,
-        bg,
-    });
 }
 
 /// Sanitized display text with byte ranges back to the semantic spans. A
@@ -1581,6 +1942,181 @@ pub fn wrap_spans(spans: &[TextSpan], max_width: usize) -> Vec<Vec<TextSpan>> {
     result
 }
 
+/// Wrap prose between words. The spaces at a break are dropped, and only a
+/// word wider than a row is cut inside. Rows that continue an indented line
+/// keep its indent.
+pub(crate) fn wrap_prose(spans: &[TextSpan], max_width: usize) -> Vec<Vec<TextSpan>> {
+    wrap_between_words(spans, max_width, false)
+}
+
+/// [`wrap_prose`] for plain text. With `exact`, no space is dropped or added:
+/// the rows put together are the text again.
+pub(crate) fn wrap_prose_text(text: &str, max_width: usize, exact: bool) -> Vec<String> {
+    let span = TextSpan {
+        text: text.to_owned(),
+        ..empty_span()
+    };
+    wrap_between_words(&[span], max_width, exact)
+        .into_iter()
+        .map(|row| row.into_iter().map(|span| span.text).collect())
+        .collect()
+}
+
+fn wrap_between_words(spans: &[TextSpan], max_width: usize, exact: bool) -> Vec<Vec<TextSpan>> {
+    if max_width == 0 {
+        return wrap_spans(spans, 0);
+    }
+    let display = DisplayText::new(spans);
+    let mut result = Vec::new();
+    let mut base = 0;
+    for line in display.text.split('\n') {
+        if line.len() <= max_width && line.is_ascii() {
+            let mut row = Vec::new();
+            display.append_range(&mut row, base..base + line.len());
+            result.push(row);
+            base += line.len() + 1;
+            continue;
+        }
+        let indent = indent_width(line);
+        let hang = if exact || indent * 2 > max_width || indent + 2 > max_width {
+            0
+        } else {
+            indent
+        };
+        let (rows, replace) = if !line.is_ascii() {
+            word_rows(line, line.grapheme_indices(true), max_width, hang, exact)
+        } else {
+            let bytes = (0..line.len()).map(|at| (at, &line[at..at + 1]));
+            word_rows(line, bytes, max_width, hang, exact)
+        };
+        for (index, row) in rows.into_iter().enumerate() {
+            let mut out = Vec::new();
+            if index > 0 && hang > 0 {
+                out.push(TextSpan {
+                    text: " ".repeat(hang),
+                    ..empty_span()
+                });
+            }
+            let mut start = base + row.start;
+            if replace {
+                for (at, cluster) in line[row.clone()].grapheme_indices(true) {
+                    if !fits(cluster, max_width - hang) {
+                        let at = base + row.start + at;
+                        display.append_range(&mut out, start..at);
+                        append_styled_text(&mut out, "\u{fffd}", display.style_at(at));
+                        start = at + cluster.len();
+                    }
+                }
+            }
+            display.append_range(&mut out, start..base + row.end);
+            result.push(out);
+        }
+        base += line.len() + 1;
+    }
+    result
+}
+
+/// A cluster that does not fit is painted as U+FFFD, in one cell.
+fn fits(cluster: &str, max_width: usize) -> bool {
+    (1..=max_width).contains(&cluster.width())
+}
+
+/// Byte ranges of the rows of one line, and whether it has a cluster that does
+/// not fit. Rows after the first start `hang` cells to the right.
+fn word_rows<'a>(
+    line: &str,
+    clusters: impl Iterator<Item = (usize, &'a str)>,
+    max_width: usize,
+    hang: usize,
+    exact: bool,
+) -> (Vec<std::ops::Range<usize>>, bool) {
+    let mut rows = Vec::new();
+    let mut replace = false;
+    // First byte of the current row, and the cells it holds so far.
+    let (mut start, mut used) = (0, 0);
+    // The last allowed break: end of this row, start of the next one, and the
+    // cells before that start.
+    let mut word: Option<(usize, usize, usize)> = None;
+    // The last place where a word that is too long may be cut.
+    let mut cut = (0, 0);
+    let mut spaces: Option<usize> = None;
+    let mut after_wide = false;
+    for (at, cluster) in clusters {
+        let space = cluster == " ";
+        if space && !exact {
+            spaces.get_or_insert(at);
+            used += 1;
+            after_wide = false;
+            continue;
+        }
+        let cells = if fits(cluster, max_width - hang) {
+            cluster.width()
+        } else {
+            replace = true;
+            1
+        };
+        let sticks = match spaces {
+            Some(0) => {
+                if hang == 0 {
+                    word = Some((0, at, used));
+                }
+                false
+            }
+            Some(from) => {
+                let sticks = space_sticks(&line[..from], &line[at..]);
+                if !sticks {
+                    word = Some((from, at, used));
+                }
+                sticks
+            }
+            // Wide characters have no spaces between words.
+            None if after_wide && cells > 1 => {
+                word = Some((at, at, used));
+                false
+            }
+            None => false,
+        };
+        if !sticks {
+            cut = (at, used);
+        }
+        while used + cells > max_width && at > start {
+            let (end, next, before) = match word.take() {
+                Some(word) => word,
+                None if cut.0 > start => (cut.0, cut.0, cut.1),
+                None => (spaces.unwrap_or(at), at, used),
+            };
+            if end > start {
+                rows.push(start..end);
+            }
+            start = next;
+            used = hang + used - before;
+            cut.1 = (hang + cut.1).saturating_sub(before);
+        }
+        used += cells;
+        after_wide = cells > 1;
+        spaces = None;
+        if space {
+            word = Some((at + 1, at + 1, used));
+        }
+    }
+    // Spaces that end the line and do not fit are not worth a row.
+    let end = match spaces {
+        Some(from) if used > max_width => from,
+        _ => line.len(),
+    };
+    rows.push(start..end);
+    (rows, replace)
+}
+
+/// French puts a space before `:` or `%` and inside `« »`. No row breaks
+/// there: it would start with a lone mark.
+fn space_sticks(before: &str, after: &str) -> bool {
+    let mut after = after.chars();
+    before.ends_with('«')
+        || (after.next().is_some_and(|c| ":;!?%€»".contains(c))
+            && after.next().is_none_or(|c| !c.is_alphanumeric()))
+}
+
 fn append_styled_text(line: &mut Vec<TextSpan>, text: &str, style: &TextSpan) {
     push_span(
         line,
@@ -1639,6 +2175,268 @@ mod tests {
 
     fn line_text(spans: &[TextSpan]) -> String {
         spans.iter().map(|span| span.text.as_str()).collect()
+    }
+
+    /// Feed `text` in steps and compare with one parse of the same prefix.
+    fn grow(text: &str, step: usize) -> usize {
+        let (mut sealed, mut blocks) = (0, Vec::new());
+        let ends = text.char_indices().map(|(i, _)| i).skip(1).step_by(step);
+        for end in ends.chain([text.len()]) {
+            let parsed = super::parse_growing_markdown(&text[sealed..end], 0, false);
+            let mut now: Vec<MarkdownBlock> = blocks.clone();
+            now.extend(parsed.blocks.iter().cloned());
+            assert_eq!(now, parse_markdown(&text[..end]), "after {end} bytes");
+            blocks.extend_from_slice(&parsed.blocks[..parsed.sealed_blocks]);
+            sealed += parsed.sealed_bytes;
+        }
+        sealed
+    }
+
+    #[test]
+    fn growing_text_reads_the_same_as_one_parse_at_every_byte() {
+        let text = "First *line*\r\nsecond\r\n\r\n- one\n- two\n    - deep\n\n    - code\n\n    more\n\nTitle\n---\npara\n# head\n1. a\n2. b\n\n| a | b |\n|---|---|\n| 1 | 2 |\nafter\n\n```rust\nlet a = 1;\n\nlet b = 2;\n```\n> quote\n\n\n***\npara\nTable | x\n---|---\n1 | 2\n\t tab\u{1b}[0m\nünïcode\r\rend\n===\nlast";
+        assert!(grow(text, 1) > text.len() / 2);
+        grow(text, 7);
+        // Text, code and tables inside list items, and the way back out.
+        let steps = "1. one\n\n    ```rust\n    let a = 1;\n\n      deep\n    ```\n2. two\n   more\n\n   para\n\n      code\n   - sub\n\n     | a | b |\n     |---|---|\n     | 1 | 2 |\n\n       ```\n  x\n       ```\n\n    late\n\nleft\n\n    code\n\n- a\n\n  ```\n  open\n\n- b\n";
+        grow(steps, 1);
+        grow(steps, 5);
+        // A long list still seals item by item.
+        let list = "1. **step**\n\n   why it matters\n\n".repeat(50);
+        assert!(grow(&list, 11) > list.len() - 80);
+        // Any mix of indents ends, and reads the same in parts.
+        let lines = [
+            "- a",
+            "1. b",
+            "text",
+            "```",
+            "~~~",
+            "| a | b |",
+            "|---|---|",
+            "> q",
+            "# h",
+            "",
+            "",
+        ];
+        let mut seed = 11_u32;
+        let mut pick = |count: usize| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 16) as usize % count
+        };
+        for _ in 0..600 {
+            let text: String = (0..12)
+                .map(|_| format!("{}{}\n", " ".repeat(pick(9)), lines[pick(lines.len())]))
+                .collect();
+            grow(&text, 3);
+        }
+    }
+
+    #[test]
+    fn a_long_paragraph_without_a_break_keeps_a_small_open_tail() {
+        let text = "one plain line of reasoning\n".repeat(4000);
+        let parsed = super::parse_growing_markdown(&text, 0, false);
+        assert!(text.len() - parsed.sealed_bytes < 64);
+        assert_eq!(parsed.sealed_blocks, 1);
+        // The next line can still turn the last one into a heading's text.
+        let tail = format!("{}===\n", &text[parsed.sealed_bytes..]);
+        assert!(!parse_markdown(&tail)
+            .iter()
+            .any(|block| matches!(block, MarkdownBlock::Heading(..))));
+        // Below the limit the paragraph stays whole.
+        let short = "line\n".repeat(100);
+        assert_eq!(
+            super::parse_growing_markdown(&short, 0, false).sealed_bytes,
+            0
+        );
+    }
+    #[test]
+    fn one_long_reasoning_line_leaves_only_a_grapheme_safe_tail() {
+        for unit in ["plain ", "👩🏽‍💻"] {
+            let text = unit.repeat(200 * 1024 / unit.len());
+            let parsed = super::parse_growing_markdown(&text, 0, false);
+            assert!(text.len() - parsed.sealed_bytes <= super::OPEN_BLOCK_MAX);
+            let mut restored = String::new();
+            for block in parsed.blocks {
+                let MarkdownBlock::Paragraph(spans) = block else {
+                    panic!("plain paragraph expected")
+                };
+                for span in spans {
+                    restored.push_str(&span.text);
+                }
+                assert_eq!(
+                    restored.len() % unit.len(),
+                    0,
+                    "split inside a word or emoji"
+                );
+            }
+            assert_eq!(text, restored);
+        }
+    }
+
+    fn check_unclosed_markers(marker: &str, suffix: &str) {
+        // The small input catches a per-character scan before trying a long line.
+        for n in [512, 65_536] {
+            let text = format!("text {}{suffix}", marker.repeat(n));
+            super::INLINE_SEARCHES.set(0);
+            let parsed = super::parse_growing_markdown(&text, 0, false);
+            // Full line, cut positions and one parse per part.
+            let searches = super::INLINE_SEARCHES.get();
+            assert!(
+                searches <= 2 + parsed.blocks.len(),
+                "{searches} searches for {n} markers"
+            );
+            let mut shown = String::new();
+            for block in parsed.blocks {
+                let MarkdownBlock::Paragraph(spans) = block else {
+                    panic!("a cut changed prose into a new block")
+                };
+                for span in spans {
+                    shown.push_str(&span.text);
+                }
+            }
+            assert_eq!(text, shown);
+            assert!(text.len() - parsed.sealed_bytes <= super::OPEN_BLOCK_MAX);
+        }
+    }
+
+    #[test]
+    fn unclosed_ticks_are_searched_once_per_part() {
+        check_unclosed_markers("`", "");
+        let text = format!("text {}", "`".repeat(65_536));
+        let mut body = crate::reasoning::GrowingMarkdown::default();
+        for source in [&text, &format!("{text} more")] {
+            body.render(0, source, &mut Vec::new(), |block, _| {
+                assert!(matches!(block, MarkdownBlock::Paragraph(_)));
+            });
+        }
+        assert_eq!(parse_inline("``one`two``")[0].text, "one`two");
+    }
+
+    #[test]
+    fn unclosed_labels_are_searched_once_per_part() {
+        for suffix in ["", "] no link", "](unfinished"] {
+            check_unclosed_markers("[", suffix);
+        }
+        assert!(parse_inline("[[plain] and [next](url)")
+            .iter()
+            .any(|span| span.text == "next" && span.link.as_deref() == Some("url")));
+    }
+
+    #[test]
+    fn a_cut_in_prose_cannot_start_a_new_block() {
+        let prefix = "x".repeat(super::OPEN_BLOCK_MAX);
+        for marker in [
+            "# title",
+            "---",
+            "> text",
+            "1. item",
+            "- item",
+            "    indent",
+            "```rust",
+            "   ",
+        ] {
+            let text = format!("{prefix}{marker}");
+            let parsed = super::parse_growing_markdown(&text, 0, false);
+            assert_eq!(parsed.sealed_bytes, prefix.len());
+            let expected = MarkdownBlock::Paragraph(parse_inline(marker));
+            assert_eq!(parsed.blocks.last(), Some(&expected), "{marker:?}");
+            let more = format!("{}\n# Next", &text[parsed.sealed_bytes..]);
+            let next = super::parse_growing_markdown(&more, 0, true);
+            assert_eq!(
+                next.blocks,
+                [expected, MarkdownBlock::Heading(1, parse_inline("Next"))]
+            );
+        }
+    }
+
+    #[test]
+    fn cutting_a_long_line_visits_each_index_entry_at_most_once() {
+        let length = 32 * super::OPEN_BLOCK_MAX;
+        let line = "word ".repeat(length / 5);
+        let words = (5..line.len()).step_by(5);
+        let open = (29..line.len()).step_by(997);
+        let entries = words.len() + open.len();
+        let visits = std::cell::Cell::new(0);
+        let count = |_: &usize| visits.set(visits.get() + 1);
+        let cuts = super::cuts_at_marks(&line, words.inspect(count), open.inspect(count));
+        assert!(
+            visits.get() <= entries,
+            "{} visits for {entries} marks",
+            visits.get()
+        );
+        let mut start = 0;
+        for end in cuts {
+            let half = start + super::OPEN_BLOCK_MAX / 2;
+            let next_open = 29 + (half - 29).div_ceil(997) * 997;
+            let limit = next_open.min(start + super::OPEN_BLOCK_MAX);
+            let expected = if limit / 5 * 5 >= half {
+                limit
+            } else {
+                start + super::OPEN_BLOCK_MAX
+            };
+            assert_eq!(end, expected / 5 * 5);
+            start = end;
+        }
+        assert!(line.len() - start <= super::OPEN_BLOCK_MAX);
+    }
+
+    #[test]
+    fn cutting_a_long_line_keeps_a_combining_mark_with_its_space() {
+        let line = format!("{}a \u{301}suite", "é".repeat(8191));
+        let cut = super::line_cuts(&line)[0];
+        assert!(line.grapheme_indices(true).any(|(i, _)| i == cut));
+        assert_eq!(&line[cut..], " \u{301}suite");
+        let line = format!("{}a élargie", "é".repeat(8189));
+        assert_eq!(&line[super::line_cuts(&line)[0]..], "élargie");
+    }
+
+    #[test]
+    fn a_long_line_with_code_and_emphasis_is_cut_between_words() {
+        let unit = "Set `the flag` to **very high** or [read it](https://a.invalid) - 1. then ";
+        for lead in ["", "# Title\n", "one line\n"] {
+            let text = format!("{lead}{}", unit.repeat(3000));
+            // Every length, so the end also falls inside a span.
+            for end in text.len() - 2 * unit.len()..text.len() {
+                let (mut sealed, mut spans) = (0, Vec::new());
+                loop {
+                    let parsed = super::parse_growing_markdown(&text[sealed..end], 0, false);
+                    sealed += parsed.sealed_bytes;
+                    let done = parsed.sealed_blocks == 0;
+                    let count = if done {
+                        usize::MAX
+                    } else {
+                        parsed.sealed_blocks
+                    };
+                    for block in parsed.blocks.into_iter().take(count) {
+                        match block {
+                            MarkdownBlock::Paragraph(part) => spans.extend(part),
+                            MarkdownBlock::Heading(..) if spans.is_empty() => {}
+                            other => panic!("{other:?}"),
+                        }
+                    }
+                    if done {
+                        break;
+                    }
+                }
+                assert!(end - sealed <= super::OPEN_BLOCK_MAX);
+                if end == text.len() - 1 {
+                    let styled = |pick: fn(&TextSpan) -> bool| {
+                        spans.iter().filter(|span| pick(span)).count()
+                    };
+                    assert_eq!(styled(|s| s.code && s.text == "the flag"), 3000);
+                    assert_eq!(styled(|s| s.bold && s.text == "very high"), 3000);
+                    assert_eq!(styled(|s| s.link.is_some() && s.text == "read it"), 3000);
+                }
+            }
+        }
+        // The cut comes before a span whose end has not arrived.
+        for codes in [100, 300] {
+            let text = format!("{}`{}", "word ".repeat(3200), "code ".repeat(codes));
+            assert_eq!(
+                super::parse_growing_markdown(&text, 0, false).sealed_bytes,
+                16_000
+            );
+        }
     }
 
     #[test]
@@ -2179,7 +2977,10 @@ mod tests {
         };
         // Ten 10-cell columns need 131 cells; 80 must shrink them, not clip.
         let lines = render_block_at(&blocks[0], 80, GlyphTier::UnicodeSafe);
-        assert_eq!(lines.len(), 5, "borders, header and one row");
+        // Three rules, and three lines for each row: a cell wraps, it is not cut.
+        assert_eq!(lines.len(), 9, "borders, header and one row");
+        let ink: String = lines.iter().map(rendered_text).collect();
+        assert_eq!(ink.matches('a').count(), 200, "no text is lost");
         let widths: Vec<usize> = lines.iter().map(rendered_line_width).collect();
         for (index, line_width) in widths.iter().enumerate() {
             assert!(
@@ -2202,7 +3003,7 @@ mod tests {
             header.starts_with('│') && header.ends_with('│'),
             "{header:?}"
         );
-        let mid = rendered_text(&lines[2]);
+        let mid = rendered_text(&lines[4]);
         assert!(mid.starts_with('├') && mid.ends_with('┤'), "{mid:?}");
     }
 
@@ -2284,12 +3085,243 @@ mod tests {
             panic!("expected table: {blocks:?}")
         };
         let lines = render_block_at(&blocks[0], 5, GlyphTier::UnicodeSafe);
-        assert_eq!(lines.len(), 5);
+        // One cell of room: each word takes two lines and stays complete.
+        assert_eq!(lines.len(), 7);
+        let ink: String = lines.iter().map(rendered_text).collect();
+        for letter in ["h", "i", "y", "o"] {
+            assert!(ink.contains(letter), "{ink:?}");
+        }
         for line in &lines {
             let text = rendered_text(line);
             assert_eq!(rendered_line_width(line), 5, "{text:?}");
         }
         let top = rendered_text(&lines[0]);
         assert!(top.starts_with('┌') && top.ends_with('┐'), "{top:?}");
+    }
+
+    /// The rows of `source` as text, checked against the measure.
+    fn rows_at(source: &str, width: usize, tier: GlyphTier) -> Vec<String> {
+        let blocks = parse_markdown(source);
+        let lines = blocks.iter().flat_map(|b| render_block_at(b, width, tier));
+        let rows: Vec<_> = lines
+            .inspect(|line| assert!(rendered_line_width(line) <= width))
+            .map(|line| rendered_text(&line))
+            .collect();
+        rows
+    }
+
+    const SENTENCE: &str = "La reprise fonctionne dans le cas simple, mais elle relit tout le journal à chaque ouverture, ce qui se sent dès que la conversation dépasse quelques centaines de tours et que les sous-agents rejouent aussi leurs propres journaux complets.";
+
+    #[test]
+    fn prose_never_breaks_inside_a_word_that_fits_a_row() {
+        let words: Vec<_> = SENTENCE.split(' ').collect();
+        for lead in ["", "# ", "### ", "> ", "- ", "12. ", "    - "] {
+            let list = if lead == "    - " { "- a\n" } else { "" };
+            let source = format!("{list}{lead}{SENTENCE}");
+            for width in [40, 74, 114, 194] {
+                let rows = rows_at(&source, width, GlyphTier::UnicodeSafe);
+                let read = rows.join(" ");
+                let shown: Vec<_> = read
+                    .split_whitespace()
+                    .filter(|word| words.contains(word))
+                    .collect();
+                assert_eq!(shown, words, "{lead:?} at {width}: {rows:#?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_row_never_starts_with_a_lone_french_mark() {
+        let text = "Le prix : 100 % de 20 € ! Vraiment ? Oui ; il a dit « bonjour à tous » hier.";
+        for width in 12..80 {
+            let rows = super::wrap_prose_text(text, width, false);
+            assert_eq!(rows.join(" "), text, "at {width}");
+            for row in &rows {
+                assert!(
+                    !row.starts_with([':', ';', '!', '?', '%', '€', '»']),
+                    "{rows:?}"
+                );
+                assert!(!row.ends_with('«'), "{rows:?}");
+            }
+        }
+        // A mark that starts a word is a normal word.
+        assert_eq!(
+            super::wrap_prose_text("run :help", 5, false),
+            ["run", ":help"]
+        );
+    }
+
+    #[test]
+    fn rows_that_continue_an_indented_line_keep_its_indent() {
+        let rows = super::wrap_prose_text("    one two three four", 12, false);
+        assert_eq!(rows, ["    one two", "    three", "    four"]);
+        // More than half the row would leave no room to read.
+        let rows = super::wrap_prose_text("       one two three", 12, false);
+        assert_eq!(rows, ["       one", "two three"]);
+        let step = "1. Une étape\n\n   Ce point reste facultatif si le journal est abîmé.";
+        let rows = rows_at(step, 30, GlyphTier::UnicodeSafe);
+        assert!(
+            rows.iter().skip(2).all(|row| row.starts_with("   ")),
+            "{rows:#?}"
+        );
+    }
+
+    #[test]
+    fn word_wrapping_loses_nothing_and_stays_in_the_measure() {
+        let pieces = [
+            "a",
+            "mot",
+            " ",
+            "  ",
+            "«",
+            "»",
+            " :",
+            "漢字",
+            "👩🏽‍💻",
+            "é",
+            "e\u{301}",
+            "\n",
+            "\u{200b}",
+            "unmottrèslongsansespace",
+            "    ",
+            "%",
+            "-",
+        ];
+        let mut seed = 7_u32;
+        for _ in 0..4000 {
+            let mut text = String::new();
+            for _ in 0..12 {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                text.push_str(pieces[(seed >> 16) as usize % pieces.len()]);
+            }
+            let width = 1 + (seed >> 8) as usize % 24;
+            let text = sanitize_text(&text);
+            let ink = |text: &str| text.replace([' ', '\n', '\u{fffd}'], "");
+            let fits = |c: &str| c == "\n" || (1..=width).contains(&c.width());
+            let kept: String = text.graphemes(true).filter(|c| fits(c)).collect();
+            for exact in [false, true] {
+                let rows = super::wrap_prose_text(&text, width, exact);
+                assert!(
+                    rows.iter().all(|row| row.width() <= width),
+                    "{text:?} {rows:?}"
+                );
+                if width >= 10 {
+                    assert_eq!(ink(&rows.concat()), ink(&kept), "{text:?} at {width}");
+                }
+                if exact && kept == text {
+                    assert_eq!(rows.concat(), text.replace('\n', ""), "at {width}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn styles_and_links_stay_on_their_words_across_a_break() {
+        let source = "Lire **le point important** puis [la note jointe](https://a.invalid) enfin";
+        let MarkdownBlock::Paragraph(spans) = &parse_markdown(source)[0] else {
+            panic!("paragraph expected")
+        };
+        for width in 9..60 {
+            let rows = super::wrap_prose(spans, width);
+            let text = |pick: fn(&TextSpan) -> bool| {
+                let picked = rows.iter().flatten().filter(|span| pick(span));
+                picked
+                    .map(|span| span.text.replace(' ', ""))
+                    .collect::<String>()
+            };
+            assert_eq!(text(|span| span.bold), "lepointimportant");
+            assert_eq!(text(|span| span.link.is_some()), "lanotejointe");
+        }
+    }
+
+    #[test]
+    fn a_table_break_keeps_the_spaces_next_to_styled_words() {
+        let spans = super::parse_table_cell("**Avant** ici <br> ensuite<br>encore **après**");
+        assert_eq!(line_text(&spans), "Avant ici\nensuite\nencore après");
+        assert_eq!(line_text(&super::parse_table_cell("`<br>`")), "<br>");
+    }
+
+    #[test]
+    fn a_table_wraps_its_wide_cells_and_keeps_narrow_columns_whole() {
+        let source = "| Conversation | Avant | Remarque |\n|---|---|---|\n| 500 tours | 2,8 s | l'écran vide disparaît complètement à l'ouverture de la conversation |\n| 5 000 tours | 31 s | la suite arrive<br>par pages |";
+        for tier in [GlyphTier::UnicodeSafe, GlyphTier::Ascii] {
+            let rows = rows_at(source, 50, tier);
+            let read = rows.join("\n");
+            for whole in ["Conversation", "Avant", "5 000 tours", "2,8 s", "31 s"] {
+                assert!(read.contains(whole), "{whole}: {read}");
+            }
+            for word in
+                "l'écran vide disparaît complètement à l'ouverture de la conversation".split(' ')
+            {
+                assert!(read.contains(word), "{word}: {read}");
+            }
+            assert!(!read.contains("<br>"), "{read}");
+            let line = |text: &str| rows.iter().position(|row| row.contains(text)).unwrap();
+            assert_eq!(line("la suite arrive") + 1, line("par pages"), "{read}");
+        }
+    }
+
+    #[test]
+    fn a_code_block_inside_a_step_is_a_code_block() {
+        for indent in ["   ", "    "] {
+            let source = format!(
+                "2. Envoyer les tours.\n\n{indent}```rust\n{indent}let a = 1;\n{indent}  deep();\n{indent}```\n\n3. Afficher."
+            );
+            let blocks = parse_markdown(&source);
+            assert!(
+                blocks.contains(&MarkdownBlock::CodeBlock(
+                    Some("rust".into()),
+                    "let a = 1;\n  deep();".into(),
+                )),
+                "{blocks:?}"
+            );
+            let rows = rows_at(&source, 60, GlyphTier::UnicodeSafe);
+            assert!(
+                rows.iter().any(|row| row.starts_with("┌─ rust ")),
+                "{rows:#?}"
+            );
+            assert!(!rows.concat().contains("```"), "{rows:#?}");
+            let next = rows.iter().position(|row| row.starts_with("3.")).unwrap();
+            assert_eq!(rows[next - 1].trim(), "", "{rows:#?}");
+        }
+        // The finished part of a long streamed block loses its indent too.
+        let long = format!("  ```rust\n{}", "  let a = 1;\n".repeat(4000));
+        let parsed = super::parse_growing_markdown(&long, 0, false);
+        assert_eq!(parsed.sealed_blocks, 1);
+        for block in parsed.blocks {
+            assert!(matches!(block, MarkdownBlock::CodeBlock(_, code) if code.starts_with("let")));
+        }
+    }
+
+    #[test]
+    fn a_heading_never_starts_like_a_list_item() {
+        for tier in [GlyphTier::UnicodeSafe, GlyphTier::Ascii] {
+            let bullets: Vec<_> = ["- x", "- a\n  - x", "- a\n  - b\n    - x"]
+                .iter()
+                .map(|source| rows_at(source, 40, tier).pop().unwrap())
+                .map(|row| row.trim_start().chars().next().unwrap())
+                .collect();
+            for level in 1..=6 {
+                let row = &rows_at(&format!("{} x", "#".repeat(level)), 40, tier)[0];
+                assert!(!bullets.contains(&row.chars().next().unwrap()), "{row:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn prose_stops_at_the_width_of_the_input_box_and_code_does_not() {
+        let widest = |source: &str, width: usize| {
+            let rows = rows_at(source, width, GlyphTier::UnicodeSafe);
+            rows.iter().map(|row| row.trim_end().width()).max().unwrap()
+        };
+        let text = "mot ".repeat(200);
+        for lead in ["", "## ", "> ", "- "] {
+            let source = format!("{lead}{text}");
+            let wide = widest(&source, 194);
+            assert!((105..=112).contains(&wide), "{lead:?}: {wide}");
+            // A window of 120 columns is used in full.
+            assert!(widest(&source, 114) > 110, "{lead:?}");
+        }
+        assert!(widest(&format!("```\n{text}\n```"), 194) > 180);
     }
 }

@@ -31,7 +31,7 @@ const CONNECTIONS: [(&str, &str, &str); 6] = [
     (
         "google",
         "Google Gemini API",
-        "Uses GEMINI_API_KEY or GOOGLE_API_KEY. Text chat only.",
+        "Uses GEMINI_API_KEY or GOOGLE_API_KEY.",
     ),
     (
         "anthropic",
@@ -86,6 +86,7 @@ pub(crate) enum Action {
     Close,
     Save(Prefs),
     Request(Value),
+    Effort(String),
 }
 
 struct Row {
@@ -150,7 +151,7 @@ impl Settings {
     }
     pub fn from_view(prefs: &Prefs, view: &crate::state::ViewState, accounts: bool) -> Self {
         let mut current = prefs.clone();
-        current.thinking_shown = view.show_thinking;
+        current.set_reasoning(view.reasoning_view());
         current.details_shown = view.show_activity_details;
         Self::new(
             current,
@@ -166,7 +167,7 @@ impl Settings {
         cwd: &str,
     ) -> Option<Value> {
         let Ok(control) = std::env::var("KEPIK_UI_CONTROL") else {
-            self.message = "Start with kepik to manage accounts and limits.".into();
+            self.refused("Start with kepik to manage accounts and limits.".into());
             return None;
         };
         self.message = if request["op"] == "add_account"
@@ -186,11 +187,26 @@ impl Settings {
                 Some(id)
             }
             Err(_) => {
-                self.message = "Connection unavailable. Try again.".into();
+                self.refused("Connection unavailable. Try again.".into());
                 None
             }
         }
     }
+
+    /// A change that was not stored must not stay on screen as if it were.
+    pub(crate) fn refused(&mut self, message: String) {
+        self.waiting = false;
+        self.discard_edits();
+        self.message = message;
+    }
+
+    /// Close the panel, unless it holds a new provider that exists only there.
+    pub(crate) fn connection_lost(panel: Option<Self>) -> Option<Self> {
+        let mut panel = panel.filter(Self::has_draft)?;
+        panel.refused("Connection lost. Your entries are kept.".into());
+        Some(panel)
+    }
+
     fn rows(&self) -> Vec<Row> {
         let mut rows = self.all_rows();
         if self.tab == 2 && !self.query.is_empty() {
@@ -229,10 +245,10 @@ impl Settings {
                     "Notify me when a turn ends or needs approval.",
                     p.bell,
                 ),
-                Row::switch(
-                    "Show thinking",
-                    "Expand available reasoning summaries.",
-                    p.thinking_shown,
+                Row::new(
+                    "Reasoning",
+                    "Automatic opens it while the model thinks, then folds it.",
+                    p.reasoning().label(),
                 ),
                 Row::switch(
                     "Tool details",
@@ -306,7 +322,7 @@ impl Settings {
     }
     pub fn update(&mut self, result: &Value) -> Option<String> {
         self.waiting = false;
-        if self.custom_reply(result) {
+        if self.custom_reply(result) || self.override_reply(result) {
             return None;
         }
         self.providers = result["presets"].as_array().cloned().unwrap_or_default();
@@ -388,7 +404,7 @@ impl Settings {
                         KeyCode::Esc
                     } else if x < l.list.x || x >= l.list.right() {
                         return Action::None;
-                    } else if y == l.panel.y + 3 && !self.waiting {
+                    } else if y == l.panel.y + 3 && !self.waiting && !self.effort_open() {
                         self.change_tab(((x - l.list.x) * 3 / l.list.w).min(2));
                         return Action::None;
                     } else if y >= l.list.y && y < l.list.bottom() && !self.waiting {
@@ -440,6 +456,12 @@ impl Settings {
             KeyCode::F(3..=6) | KeyCode::Delete if self.tab == 2 => {
                 return self.account_shortcut(key, &rows[self.index].target);
             }
+            KeyCode::Tab | KeyCode::BackTab | KeyCode::Right if self.effort_open() => (),
+            KeyCode::Left if self.effort_open() => {
+                if !self.go_back() {
+                    return Action::Close;
+                }
+            }
             KeyCode::Tab => self.change_tab((self.tab + 1) % 3),
             KeyCode::BackTab => self.change_tab((self.tab + 2) % 3),
             KeyCode::Down => self.index = (self.index + 1).min(n - 1),
@@ -478,7 +500,10 @@ impl Settings {
         if active == "Using ChatGPT plan" && w >= 46 {
             return m.column >= w - 18;
         }
-        if !Self::show_shortcut(w, view.pending_new_content > 0) {
+        if !Self::show_shortcut(
+            w,
+            view.pending_new_content > 0 || view.provider_retry.is_some(),
+        ) {
             return false;
         }
         let start =
@@ -552,7 +577,7 @@ impl Settings {
                 }
                 1 => p.reduced_motion = !p.reduced_motion,
                 2 => p.bell = !p.bell,
-                3 => p.thinking_shown = !p.thinking_shown,
+                3 => p.set_reasoning(p.reasoning().step(back)),
                 4 => p.details_shown = !p.details_shown,
                 _ => {
                     p.verbosity = match (p.verbosity, back) {
@@ -635,23 +660,27 @@ pub(crate) fn paint(s: &mut Surface<'_>, state: &Settings, t: &Theme) {
     if width > 40 && title.len() <= 17 {
         s.text(x + 18, y + 1, width - 24, state.title_context(), c.muted);
     }
-    for (i, name) in TABS.iter().enumerate() {
-        let start = x + (width * i).div_ceil(3);
-        let span = (width * (i + 1)).div_ceil(3) - (start - x);
-        let style = if state.tab == i { primary } else { well };
-        let text = if width < 33 {
-            ["View", "Agent", "Login"][i]
-        } else {
-            name
-        };
-        s.fill(Rect::new(start, y + 3, span, 1), style);
-        s.text(
-            start + (span.saturating_sub(text.len())) / 2,
-            y + 3,
-            span,
-            text,
-            style,
-        );
+    if state.effort_open() {
+        s.text(x, y + 3, width, state.effort_subtitle(), c.muted);
+    } else {
+        for (i, name) in TABS.iter().enumerate() {
+            let start = x + (width * i).div_ceil(3);
+            let span = (width * (i + 1)).div_ceil(3) - (start - x);
+            let style = if state.tab == i { primary } else { well };
+            let text = if width < 33 {
+                ["View", "Agent", "Login"][i]
+            } else {
+                name
+            };
+            s.fill(Rect::new(start, y + 3, span, 1), style);
+            s.text(
+                start + (span.saturating_sub(text.len())) / 2,
+                y + 3,
+                span,
+                text,
+                style,
+            );
+        }
     }
     if let Some(entry) = &state.entry {
         let plan = state
@@ -798,7 +827,9 @@ pub(crate) fn paint(s: &mut Surface<'_>, state: &Settings, t: &Theme) {
             label
         },
     );
-    let guide = if state.tab == 2 && state.accounts.directory() && width >= 62 {
+    let guide = if state.effort_open() {
+        "Enter  Select     Esc  Back"
+    } else if state.tab == 2 && state.accounts.directory() && width >= 62 {
         "Tab  Next   F3  Key   F4  Model   Del  Manage   Esc  Back"
     } else if width >= 50 {
         "Tab  Sections     Enter  Select     Esc  Back"
@@ -824,6 +855,7 @@ mod tests {
     use crate::surface::CellState;
     use crossterm::event::{KeyModifiers, MouseEvent};
     mod accounts;
+    mod reasoning;
     fn screen(state: &Settings, w: usize, h: usize, glyph: GlyphTier) -> String {
         let mut cells = vec![vec![CellState::default(); w]; h];
         let mut surface = Surface::new(&mut cells, w, glyph);

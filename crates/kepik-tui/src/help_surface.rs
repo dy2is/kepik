@@ -124,11 +124,6 @@ pub(crate) fn key_bindings_for(enhanced: bool) -> Vec<KeyEntry> {
             group: HelpGroup::Navigation,
         },
         KeyEntry {
-            keys: "Ctrl-PgUp",
-            action: "older history page (projection reports not-ready)",
-            group: HelpGroup::Navigation,
-        },
-        KeyEntry {
             keys: "Ctrl-End",
             action: "jump to latest output",
             group: HelpGroup::Navigation,
@@ -222,7 +217,7 @@ pub(crate) fn key_bindings_for(enhanced: bool) -> Vec<KeyEntry> {
         },
         KeyEntry {
             keys: "Ctrl-W or /thinking",
-            action: "expand or collapse all Thinking summaries",
+            action: "toggle all reasoning cards. Alt-W toggles the nearest",
             group: HelpGroup::Session,
         },
         KeyEntry {
@@ -310,7 +305,7 @@ pub(crate) fn command_entries() -> &'static [CommandEntry] {
         },
         CommandEntry {
             name: "/thinking",
-            description: "expand or collapse all Thinking summaries",
+            description: "expand or collapse all reasoning cards",
             availability: Availability::Local,
         },
         CommandEntry {
@@ -391,6 +386,11 @@ pub(crate) fn command_entries() -> &'static [CommandEntry] {
         CommandEntry {
             name: "/model",
             description: "choose the session model (/models alias)",
+            availability: Availability::Daemon,
+        },
+        CommandEntry {
+            name: "/effort",
+            description: "choose reasoning effort for this session",
             availability: Availability::Daemon,
         },
         CommandEntry {
@@ -1781,5 +1781,16 @@ mod tests {
                 entry.keys
             );
         }
+    }
+
+    #[test]
+    fn help_only_lists_keys_that_do_something() {
+        let rows = paint_with(140, 200, &build_rows(""), "", 0, GlyphTier::Ascii);
+        let text = full_text(&rows, 140, 200);
+        assert!(text.contains("PgUp / PgDn"), "{text}");
+        assert!(
+            !text.contains("Ctrl-PgUp") && !text.contains("projection"),
+            "{text}"
+        );
     }
 }

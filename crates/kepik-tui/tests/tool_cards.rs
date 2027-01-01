@@ -75,7 +75,10 @@ fn tool_card_keeps_the_tool_label_after_the_result_and_states_the_outcome_in_wor
         &theme,
     );
     let running = rows(&view);
-    assert!(running[0].starts_with("exec cargo test"), "{running:#?}");
+    assert!(
+        running[0].starts_with("Command · cargo test"),
+        "{running:#?}"
+    );
     assert!(running[0].trim_end().ends_with("running"), "{running:#?}");
 
     view.update_activity_result_with_projection(
@@ -88,7 +91,7 @@ fn tool_card_keeps_the_tool_label_after_the_result_and_states_the_outcome_in_wor
         &theme,
     );
     let failed = rows(&view);
-    assert!(failed[0].starts_with("exec cargo test"), "{failed:#?}");
+    assert!(failed[0].starts_with("Command · cargo test"), "{failed:#?}");
     assert!(failed[0].trim_end().ends_with("failed"), "{failed:#?}");
     assert!(
         failed.iter().any(|row| row.contains("test result: FAILED")),
@@ -118,7 +121,7 @@ fn collapsed_routine_success_keeps_label_outcome_diff_header_and_folded_count() 
     );
     let rows = rows(&view);
     let joined = rows.join("\n");
-    assert!(rows[0].starts_with("edit src/lib.rs"), "{joined}");
+    assert!(rows[0].starts_with("Edit src/lib.rs"), "{joined}");
     assert!(joined.contains("succeeded"), "{joined}");
     assert!(joined.contains("2 lines folded"), "{joined}");
     assert!(joined.contains("+2 -1"), "{joined}");

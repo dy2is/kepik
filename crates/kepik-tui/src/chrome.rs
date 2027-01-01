@@ -93,19 +93,26 @@ fn turn_status(
         class,
         crate::wait::WaitClass::Streaming | crate::wait::WaitClass::Thinking
     ) {
-        if let Some((attempt, delay_ms)) = view.provider_retry {
+        if let Some(retry) = view.provider_retry {
             return (
-                format!(
-                    "  {} HTTP 524 retry #{attempt} ({}s wait)",
-                    live_glyph(),
-                    delay_ms.div_ceil(1000)
-                ),
+                format!("  {} {}", live_glyph(), retry.label()),
                 tinted(theme.warning),
             );
         }
     }
     match class {
-        crate::wait::WaitClass::Gate => ("  approval needed".to_owned(), tinted(theme.warning)),
+        crate::wait::WaitClass::Gate => {
+            let question = view
+                .gate_modal
+                .as_ref()
+                .is_some_and(|modal| modal.gate.kind == kepik_types::GateKind::Ask);
+            let words = if question {
+                "  answer needed"
+            } else {
+                "  approval needed"
+            };
+            (words.to_owned(), tinted(theme.warning))
+        }
         crate::wait::WaitClass::GateAck => (
             // M3 Expressive rank 4: pending is a state, not an action.
             format!(
@@ -302,6 +309,10 @@ pub(crate) fn slim_status_runs(
         value => value.to_owned(),
     };
     let context_width = "ctx ".width() + context.width();
+    // The words of a wait matter more than its count when the lane is narrow.
+    if status.width() + separator.width() + context_width > available {
+        status = status.split(" (attempt").next().unwrap_or(status);
+    }
     if available < context_width + separator.width() + 1 {
         return vec![Run::new(
             ellipsize_glyph(&format!("ctx {context}"), available, glyph),
@@ -865,6 +876,33 @@ mod tests {
             .find(|run| run.text.contains("approval needed"))
             .expect("approval state missing");
         assert_eq!(turn.style.fg, theme().warning);
+    }
+
+    #[test]
+    fn the_status_lane_asks_for_an_answer_or_an_approval() {
+        use kepik_types::GateKind;
+        for (kind, words, other) in [
+            (GateKind::Ask, "answer needed", "approval"),
+            (GateKind::Approval, "approval needed", "answer"),
+        ] {
+            let mut view = view();
+            view.gate_modal = Some(crate::gate_modal::GateModal::new(
+                kepik_types::PendingGate {
+                    gate_id: "1".into(),
+                    session_id: "s".into(),
+                    kind,
+                    description: "Which format?".into(),
+                    call_id: None,
+                    fingerprint: None,
+                    preview: None,
+                    options: Vec::new(),
+                    multiple: false,
+                },
+            ));
+            let facts = crate::wait::WaitFacts::default();
+            let (text, _) = turn_status(&view, &theme(), GlyphTier::Ascii, 0, true, &facts);
+            assert!(text.contains(words) && !text.contains(other), "{text}");
+        }
     }
 
     /// M3 Expressive rank 4: a sent decision awaiting acknowledgement is a
@@ -1452,7 +1490,11 @@ mod tests {
     fn retry_label_yields_to_offline_and_tool_status() {
         let mut view = view();
         view.set_generation(crate::state::GenerationState::Waiting);
-        view.provider_retry = Some((7, 16_000));
+        view.provider_retry = Some(crate::service::ProviderRetry {
+            class: crate::service::RetryClass::Server,
+            attempt: 7,
+            delay_ms: 16_000,
+        });
         let label = |connected, tools| {
             turn_status(
                 &view,
@@ -1464,9 +1506,36 @@ mod tests {
             )
             .0
         };
-        assert!(label(true, 0).contains("HTTP 524 retry #7 (16s wait)"));
+        assert!(label(true, 0).contains("Service busy, trying again in 16 s (attempt 7)"));
         assert!(label(false, 0).contains("link down"));
         assert!(label(true, 1).contains("running tool"));
+        // A narrow lane still says when the next attempt starts.
+        view.provider_retry.as_mut().unwrap().class = crate::service::RetryClass::Timeout;
+        let wait = facts(0, false, None, None);
+        let ascii = GlyphTier::Ascii;
+        let lane = |width| {
+            let theme = theme();
+            text_of(&slim_status_runs(
+                &view,
+                "connected",
+                &theme,
+                ascii,
+                0,
+                band(),
+                width,
+                &wait,
+            ))
+        };
+        assert!(
+            lane(71).contains("trying again in 16 s | ctx"),
+            "{}",
+            lane(71)
+        );
+        assert!(
+            lane(110).contains("in 16 s (attempt 7) | ctx"),
+            "{}",
+            lane(110)
+        );
     }
 
     fn facts(

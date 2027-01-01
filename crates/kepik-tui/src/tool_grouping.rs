@@ -81,6 +81,8 @@ impl Outcome {
     }
 }
 
+pub(crate) const UNCERTAIN_TIMEOUT: &str = "timeout (uncertain)";
+
 pub(crate) fn classify_status(status: Option<&str>) -> Outcome {
     let Some(status) = status else {
         return Outcome::Uncertain;
@@ -113,19 +115,16 @@ pub(crate) fn classify_status(status: Option<&str>) -> Outcome {
         | "not_started"
         | "interrupted"
         | "interrupted before receipt" => Outcome::Stopped,
-        "timeout" | "timed_out" | "timed out" => Outcome::Timeout,
+        "timeout" | "timed_out" | "timed out" | UNCERTAIN_TIMEOUT => Outcome::Timeout,
         _ => Outcome::Uncertain,
     }
 }
 
 pub(crate) fn tool_noun(name: &str) -> String {
     match name.to_ascii_lowercase().as_str() {
-        "read" => "read".into(),
-        "grep" => "grep".into(),
-        "glob" => "glob".into(),
-        "fetch" => "fetch".into(),
-        "list" | "list_dir" => "list".into(),
-        "search" => "search".into(),
+        "grep" => "search".into(),
+        "glob" => "file search".into(),
+        "list_dir" => "list".into(),
         other => other.into(),
     }
 }
@@ -135,8 +134,7 @@ pub(crate) fn tool_plural(noun: &str, count: usize) -> String {
         return noun.into();
     }
     match noun {
-        "search" => "searches".into(),
-        "fetch" => "fetches".into(),
+        "search" | "file search" | "fetch" => format!("{noun}es"),
         _ => format!("{noun}s"),
     }
 }
@@ -167,6 +165,43 @@ pub(crate) fn tool_and_target(label: &str) -> (&str, &str) {
         }
         None => (label, ""),
     }
+}
+
+/// The words for built-in tools. An external tool keeps its own name.
+pub(crate) fn tool_word(tool: &str) -> &str {
+    match tool {
+        "spawn" => "Sub-agent",
+        "wait_agent" => "Wait for reports",
+        "send_message" => "Message between agents",
+        "mcp_call" => "External tool",
+        "mcp_search" => "Search external tools",
+        "read" => "Read",
+        "write" => "Write",
+        "edit" => "Edit",
+        "list" | "list_dir" => "List files",
+        "glob" => "Find files",
+        "search" | "grep" => "Search",
+        "exec" => "Command",
+        "proc" => "Background command",
+        "fetch" => "Fetch",
+        "computer" => "Use the computer",
+        "ask" => "Question",
+        "update_plan" => "Update plan",
+        "load_skill" => "Load skill",
+        other => other,
+    }
+}
+
+/// The headline of a card. The ledger keeps the exact tool name, which also
+/// decides grouping.
+pub(crate) fn headline(label: &str, glyph: GlyphTier) -> String {
+    let (tool, target) = tool_and_target(label);
+    let word = tool_word(tool);
+    if word.eq_ignore_ascii_case(tool) || target.is_empty() {
+        return format!("{word} {target}").trim_end().to_owned();
+    }
+    let separator = crate::surface::structural_glyph(glyph, '·', '|');
+    format!("{word} {separator} {target}")
 }
 
 #[cfg(test)]
@@ -205,7 +240,7 @@ pub(crate) fn run_summary_with_glyph(entries: &[(&str, &str)], glyph: GlyphTier)
         .map(|noun| format!("{} {}", counts[noun], tool_plural(noun, counts[noun])))
         .collect::<Vec<_>>()
         .join(tally_separator);
-    // §6.3: a mixed run names what it explored first, so "2 reads · 1 grep"
+    // §6.3: a mixed run names what it explored first, so "2 reads · 1 search"
     // still says which target the run opened with. A single-kind run keeps
     // its existing summary shape.
     if order.len() > 1 {
@@ -356,7 +391,7 @@ mod tests {
         ];
         assert_eq!(
             run_summary(&mixed),
-            "Explored 2 reads · 1 grep — src/lib.rs"
+            "Explored 2 reads · 1 search — src/lib.rs"
         );
         // A single-kind run keeps the existing summary shape.
         assert_eq!(
@@ -367,8 +402,40 @@ mod tests {
         // An empty first target must not paint a dangling dash.
         assert_eq!(
             run_summary(&[("read", "  "), ("grep", "pattern")]),
-            "Explored 1 read · 1 grep"
+            "Explored 1 read · 1 search"
         );
+        // Two tools with the same word share one count.
+        assert_eq!(
+            run_summary(&[
+                ("grep", "a"),
+                ("search", "b"),
+                ("glob", "*.rs"),
+                ("list_dir", "src")
+            ]),
+            "Explored 2 searches · 1 file search · 1 list — a"
+        );
+    }
+
+    #[test]
+    fn headlines_use_words_and_leave_external_names_alone() {
+        for (label, unicode, ascii) in [
+            (
+                "exec cargo test",
+                "Command · cargo test",
+                "Command | cargo test",
+            ),
+            ("grep needle", "Search · needle", "Search | needle"),
+            ("read src/lib.rs", "Read src/lib.rs", "Read src/lib.rs"),
+            ("list_dir", "List files", "List files"),
+            (
+                "my_server__find x",
+                "my_server__find x",
+                "my_server__find x",
+            ),
+        ] {
+            assert_eq!(headline(label, GlyphTier::UnicodeSafe), unicode);
+            assert_eq!(headline(label, GlyphTier::Ascii), ascii);
+        }
     }
 
     /// §6.3: the marker kind is authoritative — any `$` exec or `<`
@@ -420,7 +487,7 @@ mod tests {
         let wide = group_summary_row("▸", &entries, 80, GlyphTier::UnicodeSafe);
         assert_eq!(
             wide,
-            "▸ Explored 2 reads · 1 grep — src/lib.rs  [Ctrl-E expand]"
+            "▸ Explored 2 reads · 1 search — src/lib.rs  [Ctrl-E expand]"
         );
         let narrow = group_summary_row("▸", &entries, 34, GlyphTier::UnicodeSafe);
         assert!(narrow.ends_with("[Ctrl-E expand]"), "{narrow:?}");
@@ -438,11 +505,11 @@ mod tests {
     fn ascii_run_summaries_use_ascii_punctuation() {
         let entries = [("read", "a.rs"), ("grep", "needle")];
         let ascii = run_summary_with_glyph(&entries, GlyphTier::Ascii);
-        assert_eq!(ascii, "Explored 1 read | 1 grep - a.rs");
+        assert_eq!(ascii, "Explored 1 read | 1 search - a.rs");
         assert!(ascii.is_ascii(), "{ascii:?}");
         assert_eq!(
             run_summary_with_glyph(&entries, GlyphTier::UnicodeSafe),
-            "Explored 1 read · 1 grep — a.rs"
+            "Explored 1 read · 1 search — a.rs"
         );
         // Single-entry summaries carry no separators at all.
         let single = [("fetch", "docs")];

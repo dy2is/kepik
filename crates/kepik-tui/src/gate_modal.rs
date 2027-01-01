@@ -19,6 +19,7 @@
 use crate::capability::GlyphTier;
 use crate::diff_view::{clip_cells, looks_like_unified_diff, parse_unified_diff, wrap_cells};
 use crate::input::GateAction;
+use crate::markdown::wrap_prose_text;
 use crate::picker::{island_frame, island_styles, island_width, layout_tier, IslandRung};
 use crate::surface::{
     centered_island, layout_text, paint_row, structural_glyph, CellContent, CellState, CellStyle,
@@ -592,7 +593,11 @@ fn preview_view(preview: &str, width: usize, glyph: GlyphTier) -> PreviewView {
     let capped = kept_lines < total_lines;
     let mut rows = Vec::new();
     for line in lines {
-        let wrapped = wrap_cells(&line.text, width);
+        let wrapped = if line.tone == Tone::Plain {
+            wrap_prose_text(&line.text, width, true)
+        } else {
+            wrap_cells(&line.text, width)
+        };
         // The tinted-stats headline exists only while the header occupies
         // one row; a wrapped header still paints whole, as plain text.
         let stats = line.stats.filter(|_| wrapped.len() == 1);
@@ -669,7 +674,7 @@ fn ask_layout(modal: &GateModal, width: usize, glyph: GlyphTier) -> Vec<AskVisua
         let keycap_start = 2 + check.width();
         let keycap_len = (index + 1).to_string().len();
         let label_width = width.saturating_sub(head.width()).max(1);
-        let mut lines = wrap_cells(option, label_width);
+        let mut lines = wrap_prose_text(option, label_width, false);
         let more = lines.len().saturating_sub(MAX_ASK_LABEL_ROWS);
         lines.truncate(MAX_ASK_LABEL_ROWS);
         for (offset, line) in lines.into_iter().enumerate() {
@@ -1085,8 +1090,12 @@ fn styles(theme: &Theme, kind: &GateKind, presentation: &GatePresentation) -> St
     }
 }
 
-fn wrap_rows(text: &str, width: usize, style: CellStyle) -> Vec<Vec<CellState>> {
-    let mut rows = layout_text([(text.trim(), style)], width, true, None).rows;
+/// Rows of a description, broken between words. With `exact` every character
+/// stays, because an approval can quote the command itself.
+fn wrap_rows(text: &str, width: usize, style: CellStyle, exact: bool) -> Vec<Vec<CellState>> {
+    let text = if exact { text } else { text.trim() };
+    let text = wrap_prose_text(text, width, exact).join("\n");
+    let mut rows = layout_text([(text.as_str(), style)], width, true, None).rows;
     while rows.len() > 1 && rows.last().is_some_and(Vec::is_empty) {
         rows.pop();
     }
@@ -1311,6 +1320,7 @@ pub(crate) fn gate_layout(
         &modal.gate.description,
         interior_width,
         CellStyle::default(),
+        modal.gate.kind == GateKind::Approval,
     )
     .len();
     // Approval: the description flows inside the scrollable body, ahead of
@@ -1368,7 +1378,12 @@ pub(crate) fn paint_gate_presented(
         .map_or(panel_width(cols).saturating_sub(2), |probe| {
             probe.w.saturating_sub(2)
         });
-    let description = wrap_rows(&modal.gate.description, interior_width, style.base);
+    let description = wrap_rows(
+        &modal.gate.description,
+        interior_width,
+        style.base,
+        modal.gate.kind == GateKind::Approval,
+    );
     let view = modal
         .gate
         .preview
@@ -1745,7 +1760,7 @@ pub(crate) fn paint_gate_exit(
     y += 1;
     // The gate's first description line, retained at full contrast.
     if let Some(line) = exit.description.lines().next() {
-        let cells = wrap_rows(line, interior.w, base);
+        let cells = wrap_rows(line, interior.w, base, true);
         if let Some(first) = cells.first() {
             paint_cells(surface, interior.x, y, interior.w, first);
         }
@@ -2671,7 +2686,7 @@ mod tests {
         let painted = text(&paint(40, 30, &modal, GlyphTier::Ascii));
         // The label wraps across rows; the rows held back by the per-option
         // budget are counted, never dropped.
-        assert!(painted.contains("+5 more"), "{painted}");
+        assert!(painted.contains("+4 more"), "{painted}");
         assert!(painted.contains("word"), "{painted}");
         for line in painted.lines() {
             assert!(line.chars().count() <= 40, "{line:?}");
@@ -3646,5 +3661,42 @@ mod tests {
             handle_key(&mut key_only, key(KeyCode::Char('a'))),
             GateKey::Send(GateAction::AllowSimilar)
         );
+    }
+
+    #[test]
+    fn a_question_breaks_between_words_and_an_approval_keeps_every_character() {
+        let long = "Garder l'ancien format et ajouter seulement un point de reprise facultatif à la fin de chaque tour de conversation";
+        let mut question = gate(GateKind::Ask, None, &[long], false);
+        question.description = long.into();
+        let buffer = paint(80, 30, &GateModal::new(question), GlyphTier::Ascii);
+        let rows = crate::picker::surface_text(&buffer, Rect::new(0, 0, 80, 30));
+        let read = rows.join(" ").replace('|', " ");
+        let shown: Vec<_> = read.split_whitespace().collect();
+        for word in long.split(' ') {
+            let count = long.split(' ').filter(|other| *other == word).count();
+            let seen = shown.iter().filter(|other| **other == word).count();
+            assert!(seen >= 2 * count, "{word}: {rows:#?}");
+        }
+
+        let command =
+            "  git  push   origin main --force-with-lease  --follow-tags && printf '%s   %s' a b ";
+        for width in [10, 17, 40, 74] {
+            let rows = wrap_rows(command, width, CellStyle::default(), true);
+            let text: String = rows
+                .iter()
+                .flatten()
+                .map(|cell| match &cell.content {
+                    CellContent::Grapheme(text) => text.as_str(),
+                    _ => "",
+                })
+                .collect();
+            assert_eq!(text, command, "at {width}");
+        }
+        let preview = preview_view(command, 32, GlyphTier::UnicodeSafe);
+        let rows: Vec<_> = preview.rows.iter().map(|row| row.text.as_str()).collect();
+        assert_eq!(rows.concat(), command);
+        for option in ["--force-with-lease", "--follow-tags"] {
+            assert!(rows.iter().any(|row| row.contains(option)), "{rows:?}");
+        }
     }
 }

@@ -39,7 +39,7 @@ use unicode_width::UnicodeWidthChar;
 const COLS: u16 = 100;
 const ROWS: u16 = 30;
 const CALL_ID: &str = "w29-call";
-const INTENT: &str = "edit fixture-target.txt";
+const INTENT: &str = "Edit fixture-target.txt";
 
 // ───────────────────────── layer 1: injected clock ─────────────────────────
 

@@ -212,6 +212,7 @@ pub(crate) fn format_tools_notice(result: &Value) -> String {
             items
                 .iter()
                 .filter_map(Value::as_str)
+                .map(crate::tool_grouping::tool_word)
                 .collect::<Vec<_>>()
                 .join(", ")
         })

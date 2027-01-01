@@ -82,7 +82,6 @@ const DOCK_EDGE_MIN_HEIGHT: usize = 24;
 /// User lanes are rail-first: their marker slot is empty and the rail glyph
 /// is painted at column 0, with the two gap cells after the rail.
 pub(crate) const LEDGER_GUTTER: usize = 3;
-pub(crate) const THINKING_LABEL: &str = "Thinking";
 pub(crate) const FIELD_TOP: usize = HEADER_ROWS;
 
 /// Reserve the panel and, where there is room, a row for its bottom edge.
@@ -124,10 +123,13 @@ pub(crate) fn field_panel_top(rows: usize, height: usize, preferred: usize) -> O
     Some(preferred.clamp(FIELD_TOP, last_top))
 }
 
+/// The input box gets no wider than this.
+pub(crate) const DOCK_MAX_WIDTH: usize = 112;
+
 /// Horizontal bounds shared by the composer and its command palette.
 pub(crate) fn dock_bounds(cols: usize) -> (usize, usize) {
     let gutter = if cols < 60 { 1 } else { 2 };
-    let width = 112.min(cols.saturating_sub(2 * gutter));
+    let width = DOCK_MAX_WIDTH.min(cols.saturating_sub(2 * gutter));
     ((cols - width) / 2, width)
 }
 /// Maximum daemon tool-result text retained in the in-memory ledger. Full
@@ -206,9 +208,11 @@ pub struct SwarmReportView {
 
 /// Bounded projection of one Sub-Agents vNext child in the swarm tree.
 /// Depth is bounded by `kepik_types::MAX_SWARM_DEPTH` (2).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SwarmAgentView {
     pub handle: String,
+    /// The engine gives each child a first name. `None` for a vNext child.
+    pub name: Option<String>,
     pub parent_handle: Option<String>,
     pub depth: u8,
     pub task: String,
@@ -256,6 +260,15 @@ pub struct SwarmView {
 impl SwarmView {
     pub fn is_empty(&self) -> bool {
         self.agents.is_empty()
+    }
+
+    /// The name to show for a handle. A handle can come back in a later turn,
+    /// and its newest agent replaces the older one.
+    pub(crate) fn agent_name<'a>(&'a self, handle: &'a str) -> &'a str {
+        let agent = self.agents.iter().find(|agent| agent.handle == handle);
+        agent
+            .and_then(|agent| agent.name.as_deref())
+            .unwrap_or(handle)
     }
 
     pub fn active_agent_count(&self) -> usize {
@@ -595,7 +608,7 @@ pub struct LedgerEntry {
 }
 
 impl LedgerEntry {
-    fn is_thinking(&self) -> bool {
+    pub(crate) fn is_thinking(&self) -> bool {
         matches!(self.kind, EntryKind::Activity { marker: '~' })
             && self.status.as_deref() == Some("thinking")
     }
@@ -923,9 +936,45 @@ pub enum ComposerEffectsPosture {
 /// Discrete effort planned for the next main request, not a send receipt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComposerEffort {
+    None,
+    Minimal,
     Low,
     Medium,
     High,
+    Xhigh,
+    Max,
+    On,
+}
+
+impl ComposerEffort {
+    /// Exact wire names only; anything else is not a level.
+    pub(crate) fn from_wire(name: &str) -> Option<Self> {
+        Some(match name {
+            "none" => Self::None,
+            "minimal" => Self::Minimal,
+            "low" => Self::Low,
+            "medium" => Self::Medium,
+            "high" => Self::High,
+            "xhigh" => Self::Xhigh,
+            "max" => Self::Max,
+            "on" => Self::On,
+            _ => return None,
+        })
+    }
+
+    /// The word beside the model name.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::None => "no reasoning",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "very high",
+            Self::Max => "maximum",
+            Self::On => "reasoning on",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -933,6 +982,27 @@ pub struct ComposerMetadata {
     pub model_revision: u64,
     pub effects_posture: ComposerEffectsPosture,
     pub planned_effort: Option<ComposerEffort>,
+    /// What the selected model accepts, when the daemon says so.
+    pub inputs: Option<ComposerInputs>,
+}
+
+/// Whether the model accepts one kind of file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InputFact {
+    /// `None`: nobody says.
+    pub accepted: Option<bool>,
+    /// The person set `accepted`; otherwise the service reported it.
+    pub by_person: bool,
+    /// Kepik can transmit this kind on the current connection.
+    pub sendable: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ComposerInputs {
+    pub images: InputFact,
+    pub video: InputFact,
+    pub audio: InputFact,
+    pub files: InputFact,
 }
 
 pub struct ViewState {
@@ -978,6 +1048,8 @@ pub struct ViewState {
     sampled_cards: usize,
     #[cfg(test)]
     built_cards: usize,
+    #[cfg(test)]
+    reflows: usize,
     entry_line_starts: Vec<usize>,
     layout_width: u16,
     layout_theme: Option<Theme>,
@@ -1005,8 +1077,8 @@ pub struct ViewState {
     pub terminal_width: u16,
     pub terminal_height: u16,
     pub generation: GenerationState,
-    /// Ephemeral HTTP 524 backoff, scoped to the current provider attempt.
-    pub(crate) provider_retry: Option<(u32, u64)>,
+    /// The wait before a new attempt, scoped to the current provider request.
+    pub(crate) provider_retry: Option<crate::service::ProviderRetry>,
     pub spinner_phase: usize,
     pub queue_depth: usize,
     /// Latest complete daemon TODO snapshot. It is replaced atomically; the
@@ -1067,8 +1139,22 @@ pub struct ViewState {
     pub focus_mode: bool,
     /// Default thinking-body visibility. Collapsed entries keep only a heading.
     pub show_thinking: bool,
-    /// Local exceptions to `show_thinking`, keyed by the reducer's ledger ID.
-    thinking_card_overrides: HashSet<String>,
+    /// Automatic: open the card whose text is still arriving. Without effect
+    /// while `show_thinking` opens them all.
+    follow_thinking: bool,
+    /// Explicit states that win over the default, keyed by the reducer's
+    /// ledger ID.
+    thinking_choices: HashMap<String, bool>,
+    /// The person's earlier choices in this session, by response ID.
+    saved_thinking: HashMap<String, bool>,
+    /// A choice made since the last `take_thinking_choice`.
+    new_thinking_choice: Option<(String, bool)>,
+    /// Ledger ID of the reasoning that is still arriving.
+    live_thinking: Option<String>,
+    deferred_thinking: Option<usize>,
+    reasoning: HashMap<String, crate::reasoning::ReasoningCard>,
+    /// Off in deterministic captures, whose bytes must not depend on a clock.
+    show_reasoning_time: bool,
     /// Locally collapses activity bodies while preserving each activity row's
     /// marker, status, receipt, and diff counts. It never changes source
     /// ledger entries, daemon projections, or the focus surface.
@@ -1177,7 +1263,16 @@ impl ViewState {
             stop_reason: None,
             focus_mode: false,
             show_thinking: false,
-            thinking_card_overrides: HashSet::new(),
+            follow_thinking: false,
+            thinking_choices: HashMap::new(),
+            saved_thinking: HashMap::new(),
+            new_thinking_choice: None,
+            live_thinking: None,
+            deferred_thinking: None,
+            reasoning: HashMap::new(),
+            show_reasoning_time: true,
+            #[cfg(test)]
+            reflows: 0,
             show_activity_details: false,
             toggled_activity_ids: BTreeSet::new(),
             line_click_targets: Vec::new(),
@@ -1294,6 +1389,36 @@ impl ViewState {
         self.reflow_from(self.entries.len() - 1, theme, true);
     }
 
+    /// Keep a dispatch note separate from the user's words and copied text.
+    pub(crate) fn mark_omitted_images(
+        &mut self,
+        index: usize,
+        detail: Option<kepik_types::InputImageOmission>,
+        theme: &Theme,
+    ) {
+        let Some(entry) = self.entries.get_mut(index) else {
+            return;
+        };
+        if matches!(entry.kind, EntryKind::Speech { is_user: true }) {
+            entry.status = Some(match detail.map(|d| (d.omitted, d.total)) {
+                None => "Some images did not fit. Send fewer at once.".into(),
+                Some((1, 1)) => {
+                    "This image did not fit. Try a model with a larger context window.".into()
+                }
+                Some((omitted, total)) if omitted == total => {
+                    format!("None of the {total} images were sent. Send them separately.")
+                }
+                Some((1, total)) => {
+                    format!("The first of {total} images was not sent. Send it separately.")
+                }
+                Some((omitted, total)) => format!(
+                    "The first {omitted} of {total} images were not sent. Send them separately."
+                ),
+            });
+            self.reflow_from(index, theme, true);
+        }
+    }
+
     pub fn replace_last_assistant(&mut self, text: String, theme: &Theme) {
         if let Some(id) = self
             .entries
@@ -1335,6 +1460,35 @@ impl ViewState {
         true
     }
 
+    /// A cumulative correction can replace more than one streamed part.
+    /// Retain the tool receipts and user messages between the affected rows.
+    pub(crate) fn correct_assistant_suffix(&mut self, first: usize, text: &str, theme: &Theme) {
+        let mut speech =
+            self.entries.iter().enumerate().filter_map(|(i, entry)| {
+                matches!(entry.kind, EntryKind::Speech { .. }).then_some(i)
+            });
+        let keep = |i: usize, body: &mut String| {
+            if i == first && !text.is_empty() {
+                *body = text.to_owned();
+                return true;
+            }
+            i < first
+        };
+        self.turns.retain_mut(|turn| {
+            speech
+                .next()
+                .is_none_or(|i| turn.is_user || keep(i, &mut turn.text))
+        });
+        let mut index = 0;
+        self.entries.retain_mut(|entry| {
+            let retain = !matches!(entry.kind, EntryKind::Speech { is_user: false })
+                || keep(index, &mut entry.raw_text);
+            index += 1;
+            retain
+        });
+        self.recompute_layout(theme);
+    }
+
     pub fn push_activity(
         &mut self,
         id: impl Into<String>,
@@ -1346,20 +1500,107 @@ impl ViewState {
         self.push_activity_with_receipt(id, marker, text, status, None, theme);
     }
 
-    pub(crate) fn append_thinking_summary(&mut self, id: String, text: &str, theme: &Theme) {
-        if let Some(index) = self
+    /// Extend a reasoning card, or replace its whole text.
+    pub(crate) fn apply_reasoning(
+        &mut self,
+        delta: crate::reasoning::ReasoningDelta<'_>,
+        replace: bool,
+        theme: &Theme,
+    ) {
+        let index = self
+            .entries
+            .iter()
+            .rposition(|entry| entry.id == delta.id && entry.is_thinking());
+        if index.is_none() && delta.text.trim().is_empty() {
+            return;
+        }
+        let was_live = self.live_thinking.as_deref() == Some(delta.id.as_str());
+        if !was_live {
+            self.finish_thinking(theme);
+            self.live_thinking = Some(delta.id.clone());
+        }
+        let card = self.reasoning.entry(delta.id.clone()).or_default();
+        if card.response_id.is_empty() {
+            card.response_id = delta.response_id.to_owned();
+            if let Some(&open) = self.saved_thinking.get(delta.response_id) {
+                self.thinking_choices.insert(delta.id.clone(), open);
+            }
+        }
+        card.raw = delta.raw;
+        card.elapsed_ms = card.elapsed_ms.max(delta.elapsed_ms);
+        let Some(index) = index else {
+            self.push_activity(delta.id, '~', delta.text.to_owned(), "thinking", theme);
+            return;
+        };
+        if replace {
+            card.body.clear();
+            self.entries[index].raw_text = delta.text.to_owned();
+        } else {
+            self.entries[index].raw_text.push_str(delta.text);
+        }
+        // The text of a folded card owns no painted rows.
+        if !was_live || self.thinking_open(&delta.id) {
+            if was_live && !self.sticky_scroll && !self.entry_in_view(index) {
+                self.deferred_thinking = Some(index);
+                return;
+            }
+            self.reflow_from(index, theme, true);
+        }
+    }
+
+    /// Keep incoming text in the ledger while its live card is off screen.
+    pub(crate) fn show_pending_reasoning(&mut self, theme: &Theme) -> bool {
+        let Some(index) = self.deferred_thinking else {
+            return false;
+        };
+        if !self.sticky_scroll && !self.entry_in_view(index) {
+            return false;
+        }
+        self.deferred_thinking = None;
+        self.reflow_from(index, theme, true);
+        true
+    }
+
+    /// The answer, a tool or the end of the turn has arrived.
+    pub(crate) fn finish_thinking(&mut self, theme: &Theme) {
+        let Some(id) = self.live_thinking.take() else {
+            return;
+        };
+        let Some(index) = self
             .entries
             .iter()
             .rposition(|entry| entry.id == id && entry.is_thinking())
-        {
-            self.entries[index].raw_text.push_str(text);
-            // The text of a collapsed summary owns no painted or findable rows.
-            if self.show_thinking ^ self.thinking_card_overrides.contains(&id) {
-                self.reflow_from(index, theme, true);
-            }
-        } else if !text.trim().is_empty() {
-            self.push_activity(id, '~', text.to_owned(), "thinking", theme);
+        else {
+            return;
+        };
+        // Do not fold a card away from someone who scrolled up to read it.
+        if self.follow_thinking && !self.sticky_scroll && self.entry_in_view(index) {
+            self.thinking_choices.entry(id).or_insert(true);
         }
+        self.reflow_from(index, theme, false);
+    }
+
+    fn entry_in_view(&self, index: usize) -> bool {
+        self.entry_rows(index).is_some_and(|rows| {
+            rows.start < self.scroll_offset + self.viewport_height && rows.end > self.scroll_offset
+        })
+    }
+
+    fn entry_rows(&self, index: usize) -> Option<std::ops::Range<usize>> {
+        let start = *self.entry_line_starts.get(index)?;
+        let end = self
+            .entry_line_starts
+            .get(index + 1)
+            .copied()
+            .unwrap_or(self.wrapped_lines.len());
+        Some(start..end)
+    }
+
+    fn thinking_open(&self, id: &str) -> bool {
+        self.thinking_choices.get(id).copied().unwrap_or(
+            self.show_thinking
+                || (self.follow_thinking && self.live_thinking.as_deref() == Some(id)),
+        )
     }
 
     /// Insert or reconcile an activity row with optional daemon receipt
@@ -1404,6 +1645,9 @@ impl ViewState {
                 self.entries[index].label = Some(text.clone());
             }
             self.entries[index].raw_text = text;
+            if let Some(card) = self.reasoning.get_mut(&id) {
+                card.body.clear();
+            }
             self.entries[index].output_omitted_chars = output_omitted_chars;
             self.entries[index].kind = EntryKind::Activity { marker };
             self.entries[index].status = Some(status);
@@ -1540,6 +1784,24 @@ impl ViewState {
         true
     }
 
+    /// Put the name of a started child in the headline of its call. The caller
+    /// updates the row next, which lays it out again.
+    pub(crate) fn name_launch(&mut self, call_id: &str, handle: &str) {
+        let name = self.swarm.agent_name(handle);
+        let id = format!("activity:{call_id}");
+        if let Some(entry) = self.entries.iter_mut().rfind(|entry| entry.id == id) {
+            let label = entry.label.as_deref().unwrap_or_default();
+            let (tool, target) = crate::tool_grouping::tool_and_target(label);
+            if tool == "spawn" && !target.starts_with(name) {
+                let label = format!("{tool} {name}: {target}");
+                if entry.raw_text.trim() == entry.label.as_deref().unwrap_or_default() {
+                    entry.raw_text.clone_from(&label);
+                }
+                entry.label = Some(label);
+            }
+        }
+    }
+
     pub fn update_gate(&mut self, id: &str, status: impl Into<String>, theme: &Theme) {
         if let Some(index) = self
             .entries
@@ -1662,7 +1924,10 @@ impl ViewState {
         self.next_tool_change = None;
         self.running_tools.clear();
         self.dirty_tools.clear();
-        self.thinking_card_overrides.clear();
+        self.thinking_choices.clear();
+        self.live_thinking = None;
+        self.deferred_thinking = None;
+        self.reasoning.clear();
         self.toggled_activity_ids.clear();
         self.entry_line_starts.clear();
         self.line_markers.clear();
@@ -1711,8 +1976,88 @@ impl ViewState {
     /// Set all thinking cards to the opposite default, clearing local exceptions.
     pub fn toggle_thinking(&mut self, theme: &Theme) {
         self.show_thinking = !self.show_thinking;
-        self.thinking_card_overrides.clear();
+        self.follow_thinking = false;
+        self.thinking_choices.clear();
+        self.saved_thinking.clear();
+        self.new_thinking_choice = None;
         self.reflow_from(0, theme, false);
+    }
+
+    pub fn reasoning_view(&self) -> crate::prefs::ReasoningView {
+        use crate::prefs::ReasoningView;
+        match (self.show_thinking, self.follow_thinking) {
+            (true, _) => ReasoningView::Open,
+            (false, true) => ReasoningView::Auto,
+            (false, false) => ReasoningView::Folded,
+        }
+    }
+
+    /// Change the default. Cards the person set one by one keep their state.
+    pub fn set_reasoning_view(&mut self, view: crate::prefs::ReasoningView, theme: &Theme) {
+        use crate::prefs::ReasoningView;
+        if view != self.reasoning_view() {
+            self.show_thinking = view == ReasoningView::Open;
+            self.follow_thinking = view == ReasoningView::Auto;
+            self.reflow_from(0, theme, false);
+        }
+    }
+
+    /// Apply the choices remembered for this session, now and to later cards.
+    pub(crate) fn restore_thinking_choices(
+        &mut self,
+        choices: HashMap<String, bool>,
+        theme: &Theme,
+    ) {
+        for (id, card) in &self.reasoning {
+            if let Some(&open) = choices.get(&card.response_id) {
+                self.thinking_choices.insert(id.clone(), open);
+            }
+        }
+        self.saved_thinking = choices;
+        self.reflow_from(0, theme, false);
+    }
+
+    /// The choice to remember after a click or key: response ID and state.
+    pub(crate) fn take_thinking_choice(&mut self) -> Option<(String, bool)> {
+        self.new_thinking_choice.take()
+    }
+
+    pub(crate) fn set_reasoning_time(&mut self, shown: bool, theme: &Theme) {
+        if self.show_reasoning_time != shown {
+            self.show_reasoning_time = shown;
+            self.reflow_from(0, theme, false);
+        }
+    }
+
+    /// The reasoning card nearest the viewport. On screen the lowest one wins,
+    /// because it is the one next to the newest text.
+    pub(crate) fn nearest_thinking_card(&self) -> Option<&str> {
+        let top = self.scroll_offset;
+        let bottom = top + self.viewport_height;
+        self.entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.has_thinking_summary())
+            .filter_map(|(index, entry)| Some((entry, self.entry_rows(index)?)))
+            .min_by_key(|(_, rows)| {
+                let distance = if rows.end <= top {
+                    top + 1 - rows.end
+                } else {
+                    (rows.start + 1).saturating_sub(bottom)
+                };
+                (distance, std::cmp::Reverse(rows.start))
+            })
+            .map(|(entry, _)| entry.id.as_str())
+    }
+
+    /// Painted width of the heading at `row`, for pointer hits.
+    pub(crate) fn thinking_heading_width(&self, row: usize) -> usize {
+        self.wrapped_lines.get(row).map_or(0, |line| {
+            line.spans
+                .iter()
+                .map(|span| unicode_width::UnicodeWidthStr::width(span.text.as_str()))
+                .sum()
+        })
     }
 
     /// Resolve an absolute wrapped transcript row to a thinking heading's
@@ -1744,8 +2089,13 @@ impl ViewState {
         else {
             return false;
         };
-        if !self.thinking_card_overrides.remove(id) {
-            self.thinking_card_overrides.insert(id.to_owned());
+        let open = !self.thinking_open(id);
+        self.thinking_choices.insert(id.to_owned(), open);
+        if let Some(card) = self.reasoning.get(id) {
+            if !card.response_id.is_empty() {
+                self.saved_thinking.insert(card.response_id.clone(), open);
+                self.new_thinking_choice = Some((card.response_id.clone(), open));
+            }
         }
         self.reflow_from(index, theme, false);
         true
@@ -1817,6 +2167,7 @@ impl ViewState {
         if self.glyph_tier != glyph {
             self.glyph_tier = glyph;
             self.reindex_tool_cards();
+            self.clear_reasoning_rows();
             self.reflow_from(0, theme, false);
         }
     }
@@ -2005,15 +2356,19 @@ impl ViewState {
     pub fn recompute_layout(&mut self, theme: &Theme) {
         self.last_assistant_edit = None;
         self.reindex_tool_cards();
-        if !self.thinking_card_overrides.is_empty() {
+        if !self.reasoning.is_empty() || !self.thinking_choices.is_empty() {
             let thinking_ids: HashSet<_> = self
                 .entries
                 .iter()
                 .filter(|entry| entry.is_thinking())
                 .map(|entry| entry.id.as_str())
                 .collect();
-            self.thinking_card_overrides
-                .retain(|id| thinking_ids.contains(id.as_str()));
+            self.thinking_choices
+                .retain(|id, _| thinking_ids.contains(id.as_str()));
+            self.reasoning
+                .retain(|id, _| thinking_ids.contains(id.as_str()));
+            // Callers can have edited the source text.
+            self.clear_reasoning_rows();
         }
         if !self.toggled_activity_ids.is_empty() {
             let activity_ids: HashSet<_> = self
@@ -2030,6 +2385,12 @@ impl ViewState {
             });
         }
         self.reflow_from(0, theme, false);
+    }
+
+    fn clear_reasoning_rows(&mut self) {
+        for card in self.reasoning.values_mut() {
+            card.body.clear();
+        }
     }
 
     /// Wrap width of a tool card, excluding the two ledger gutters and the
@@ -2219,6 +2580,10 @@ impl ViewState {
             self.deferred_content_changed |= content_changed;
             return;
         }
+        #[cfg(test)]
+        {
+            self.reflows += 1;
+        }
         let previous_total_lines = self.total_lines;
         let was_sticky = self.sticky_scroll;
         let old_anchor = (!was_sticky)
@@ -2232,6 +2597,7 @@ impl ViewState {
             self.layout_width != self.terminal_width || self.layout_theme.as_ref() != Some(theme);
         if layout_invalidated {
             self.reindex_tool_cards();
+            self.clear_reasoning_rows();
         }
         let mut first = if layout_invalidated
             || first > self.entry_line_starts.len()
@@ -2264,6 +2630,24 @@ impl ViewState {
             .copied()
             .unwrap_or(self.wrapped_lines.len());
         let line_start = if first == 0 { 0 } else { line_start };
+        if self.deferred_thinking.is_some_and(|index| first <= index) {
+            self.deferred_thinking = None;
+        }
+        // Keep the live heading and complete rows in place. Otherwise even a
+        // one-word update would drop and clone every span in a long card.
+        let retained = self
+            .entries
+            .get(first)
+            .filter(|entry| {
+                content_changed
+                    && self.live_thinking.as_ref() == Some(&entry.id)
+                    && self.thinking_open(&entry.id)
+            })
+            .and_then(|entry| self.reasoning.get(&entry.id))
+            .map(|card| card.body.sealed_rows())
+            .filter(|&n| n > 0 && line_start + n < self.wrapped_lines.len())
+            .map_or(0, |n| n + 1);
+        let suffix = line_start + retained;
         let max_width = self
             .terminal_width
             .saturating_sub((LEDGER_GUTTER * 2) as u16) as usize;
@@ -2275,16 +2659,21 @@ impl ViewState {
         let mut rail_inks = std::mem::take(&mut self.line_rail_inks);
         let mut click_targets = std::mem::take(&mut self.line_click_targets);
         let mut starts = std::mem::take(&mut self.entry_line_starts);
-        lines.truncate(line_start);
-        markers.truncate(line_start);
-        rails.truncate(line_start);
-        rail_inks.truncate(line_start);
-        click_targets.truncate(line_start);
+        let mut reasoning = std::mem::take(&mut self.reasoning);
+        lines.truncate(suffix);
+        markers.truncate(suffix);
+        rails.truncate(suffix);
+        rail_inks.truncate(suffix);
+        click_targets.truncate(suffix);
         starts.truncate(first);
         let mut index = first;
         while index < self.entries.len() {
             let entry = &self.entries[index];
-            let before = lines.len();
+            let before = if index == first {
+                line_start
+            } else {
+                lines.len()
+            };
             // Keep one start slot per ledger entry; grouped members resolve to
             // their stable IDs even though only one summary row is painted.
             starts.push(before);
@@ -2293,8 +2682,7 @@ impl ViewState {
                 index += 1;
                 continue;
             }
-            let thinking_expanded =
-                thinking && (self.show_thinking ^ self.thinking_card_overrides.contains(&entry.id));
+            let thinking_expanded = thinking && self.thinking_open(&entry.id);
 
             let groupable = !self.tool_groups_expanded
                 && self.verbosity != crate::prefs::Verbosity::Chatty
@@ -2471,6 +2859,23 @@ impl ViewState {
                         );
                     }
                     if is_user {
+                        if let Some(status) = &entry.status {
+                            for text in crate::diff_view::wrap_words(status, max_width) {
+                                lines.push(RenderLine {
+                                    spans: vec![StyledSpan {
+                                        text,
+                                        fg: theme.on_primary_container,
+                                        bg,
+                                        bold: false,
+                                        italic: true,
+                                        underline: false,
+                                        strike: false,
+                                    }],
+                                    is_user: true,
+                                    bg,
+                                });
+                            }
+                        }
                         lines.push(RenderLine {
                             spans: Vec::new(),
                             is_user: true,
@@ -2479,9 +2884,19 @@ impl ViewState {
                     }
                 }
                 EntryKind::Activity { .. } if thinking => {
+                    // A first frame can already contain the whole thought.
+                    let defer = thinking_expanded
+                        && !self.sticky_scroll
+                        && before >= self.scroll_offset + self.viewport_height
+                        && before == lines.len()
+                        && self.live_thinking.as_ref() == Some(&entry.id);
+                    if defer {
+                        self.deferred_thinking = Some(index);
+                    }
                     self.render_thinking_card(
                         entry,
-                        thinking_expanded,
+                        reasoning.entry(entry.id.clone()).or_default(),
+                        (thinking_expanded && !defer).then_some(before),
                         theme,
                         max_width,
                         &mut lines,
@@ -2503,7 +2918,8 @@ impl ViewState {
                     );
                 }
             }
-            let added = lines.len().saturating_sub(before);
+            let fresh_start = markers.len();
+            let added = lines.len().saturating_sub(fresh_start);
             if added > 0 {
                 markers.extend(std::iter::repeat_n(None, added));
                 rails.extend(std::iter::repeat_n(false, added));
@@ -2554,10 +2970,10 @@ impl ViewState {
                         }),
                         _ => None,
                     };
-                    for rail in &mut rails[before..] {
+                    for rail in &mut rails[fresh_start..] {
                         *rail = true;
                     }
-                    for slot in &mut rail_inks[before..] {
+                    for slot in &mut rail_inks[fresh_start..] {
                         *slot = ink;
                     }
                 }
@@ -2593,6 +3009,7 @@ impl ViewState {
         self.line_rail_inks = rail_inks;
         self.line_click_targets = click_targets;
         self.entry_line_starts = starts;
+        self.reasoning = reasoning;
         self.layout_width = self.terminal_width;
         if self.layout_theme.as_ref() != Some(theme) {
             self.layout_theme = Some(theme.clone());
@@ -2657,7 +3074,8 @@ impl ViewState {
     }
 
     /// Set the transcript find query. Matching is case-insensitive and uses
-    /// only text in the already-rendered visible spans.
+    /// only text in the already-rendered visible spans. Reasoning is not part
+    /// of the conversation and is never searched.
     pub fn set_find_query(&mut self, query: &str) {
         if query.is_empty() {
             self.clear_find();
@@ -2725,10 +3143,25 @@ impl ViewState {
         // same rendered text, including when a tool group reflows its tail.
         self.find_hits
             .truncate(self.find_hits.partition_point(|&line| line < line_start));
+        let mut reasoning = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.is_thinking())
+            .filter_map(|(index, _)| self.entry_rows(index))
+            .filter(|rows| rows.end > line_start)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .peekable();
         self.find_hits.extend(
             self.wrapped_lines[line_start..]
                 .iter()
                 .enumerate()
+                .filter(|(line, _)| {
+                    let line = line_start + line;
+                    while reasoning.next_if(|rows| rows.end <= line).is_some() {}
+                    reasoning.peek().is_none_or(|rows| line < rows.start)
+                })
                 .filter_map(|(line, render_line)| {
                     let visible = render_line
                         .spans
@@ -2757,15 +3190,17 @@ impl ViewState {
     fn render_thinking_card(
         &self,
         entry: &LedgerEntry,
-        expanded: bool,
+        card: &mut crate::reasoning::ReasoningCard,
+        open_start: Option<usize>,
         theme: &Theme,
         max_width: usize,
         lines: &mut Vec<RenderLine>,
     ) {
         let bg = Some(theme.surface_container_low);
-        lines.push(RenderLine {
+        let live = self.live_thinking.as_deref() == Some(entry.id.as_str());
+        let heading = RenderLine {
             spans: vec![StyledSpan {
-                text: THINKING_LABEL.into(),
+                text: card.title(live, self.show_reasoning_time, self.glyph_tier),
                 fg: theme.on_surface_variant,
                 bg,
                 bold: false,
@@ -2775,22 +3210,32 @@ impl ViewState {
             }],
             is_user: false,
             bg,
-        });
-        if expanded {
-            let body_start = lines.len();
-            for block in crate::markdown::parse_markdown(&entry.raw_text) {
-                crate::markdown::render_markdown_block_with_glyph(
-                    &block,
-                    max_width.saturating_sub(2),
-                    theme,
-                    false,
-                    lines,
-                    self.glyph_tier,
-                );
-            }
-            for line in &mut lines[body_start..] {
-                line.bg = bg;
-            }
+        };
+        let retained = if let Some(start) = open_start.filter(|&start| start < lines.len()) {
+            lines[start] = heading;
+            lines.len() - start - 1
+        } else {
+            lines.push(heading);
+            0
+        };
+        if open_start.is_some() {
+            card.body
+                .render(retained, &entry.raw_text, lines, |block, rows| {
+                    let start = rows.len();
+                    crate::markdown::render_markdown_block_with_glyph(
+                        block,
+                        max_width.saturating_sub(2),
+                        theme,
+                        false,
+                        rows,
+                        self.glyph_tier,
+                    );
+                    for row in &mut rows[start..] {
+                        row.bg = bg;
+                    }
+                });
+        } else {
+            card.body.clear();
         }
     }
 
@@ -3098,9 +3543,10 @@ impl ViewState {
 
 #[cfg(test)]
 mod tests {
-    use super::{HelpView, ScrollbarGeometry, ViewState};
+    use super::{HelpView, RenderLine, ScrollbarGeometry, ViewState, LEDGER_GUTTER};
     use crate::Theme;
     use crossterm::style::Color;
+    use std::collections::HashMap;
 
     fn state() -> (ViewState, Theme) {
         (ViewState::new(120, 30), Theme::load())
@@ -3292,18 +3738,20 @@ mod tests {
         assert!(!view.show_thinking);
         assert_eq!(view.entry_line_starts[2], heading_row + 1);
         assert_eq!(view.wrapped_lines[heading_row].spans.len(), 1);
-        assert_eq!(view.wrapped_lines[heading_row].spans[0].text, "Thinking");
+        assert_eq!(
+            view.wrapped_lines[heading_row].spans[0].text,
+            "Reasoning summary"
+        );
         assert_eq!(view.thinking_card_at_row(heading_row), Some("thinking-1"));
-        view.set_find_query("bluebird summary");
-        assert_eq!(view.find_hit_count(), 0);
+        assert_eq!(painted_rows_with(&view, "bluebird summary"), 0);
 
         view.toggle_thinking(&theme);
         assert!(view.show_thinking);
-        assert_eq!(view.find_hit_count(), 1);
+        assert_eq!(painted_rows_with(&view, "bluebird summary"), 1);
         assert_eq!(view.thinking_card_at_row(heading_row + 1), None);
         view.toggle_thinking(&theme);
         assert!(!view.show_thinking);
-        assert_eq!(view.find_hit_count(), 0);
+        assert_eq!(painted_rows_with(&view, "bluebird summary"), 0);
         assert_eq!(
             view.entries
                 .iter()
@@ -3347,7 +3795,7 @@ mod tests {
         let second = "thinking:session-a:turn:response-b";
         view.push_activity(first, '~', "bluebird".into(), "thinking", &theme);
         view.push_activity(second, '~', "robin".into(), "thinking", &theme);
-        view.push_turn("Thinking\n".repeat(40), false, &theme);
+        view.push_turn("Reasoning summary\n".repeat(40), false, &theme);
         assert_eq!(view.thinking_card_at_row(2), None);
 
         view.scroll_up(view.max_scroll_offset - view.entry_line_starts[1]);
@@ -3355,10 +3803,8 @@ mod tests {
         assert!(!view.show_thinking);
         assert_eq!(view.scroll_offset, view.entry_line_starts[1]);
         assert_eq!(view.pending_new_content, 0);
-        view.set_find_query("bluebird");
-        assert_eq!(view.find_hit_count(), 1);
-        view.set_find_query("robin");
-        assert_eq!(view.find_hit_count(), 0);
+        assert_eq!(painted_rows_with(&view, "bluebird"), 1);
+        assert_eq!(painted_rows_with(&view, "robin"), 0);
 
         view.push_activity(
             first,
@@ -3369,8 +3815,7 @@ mod tests {
         );
         view.resize(24, 16, &theme);
         view.set_glyph_tier(crate::capability::GlyphTier::Ascii, &theme);
-        view.set_find_query("bluebird");
-        assert_eq!(view.find_hit_count(), 1);
+        assert_eq!(painted_rows_with(&view, "bluebird"), 1);
         assert_eq!(view.entries.len(), 3);
         let second_row = view.entry_line_starts[1];
         assert!(second_row > 3);
@@ -3380,13 +3825,377 @@ mod tests {
         assert_eq!(view.thinking_card_at_row(second_row), Some(second));
 
         view.toggle_thinking(&theme);
-        view.set_find_query("robin");
-        assert_eq!(view.find_hit_count(), 1);
+        assert_eq!(painted_rows_with(&view, "robin"), 1);
         assert!(view.toggle_thinking_card(second, &theme));
+        assert_eq!(painted_rows_with(&view, "robin"), 0);
+        view.toggle_thinking(&theme);
+        view.toggle_thinking(&theme);
+        assert_eq!(painted_rows_with(&view, "robin"), 1);
+    }
+
+    fn row_text(line: &RenderLine) -> String {
+        line.spans.iter().map(|span| span.text.as_str()).collect()
+    }
+
+    fn painted_rows_with(view: &ViewState, text: &str) -> usize {
+        view.wrapped_lines
+            .iter()
+            .filter(|line| row_text(line).contains(text))
+            .count()
+    }
+
+    fn reason(view: &mut ViewState, response: &str, text: &str, elapsed_ms: u64, theme: &Theme) {
+        view.apply_reasoning(
+            crate::reasoning::ReasoningDelta {
+                id: format!("thinking:s:t:{response}"),
+                response_id: response,
+                text,
+                raw: true,
+                elapsed_ms: Some(elapsed_ms),
+            },
+            false,
+            theme,
+        );
+    }
+
+    #[test]
+    fn automatic_reasoning_is_open_while_it_arrives_and_folds_when_it_is_over() {
+        use crate::prefs::ReasoningView;
+        let (mut view, theme) = state();
+        view.set_reasoning_view(ReasoningView::Auto, &theme);
+        reason(&mut view, "r1", "bluebird", 400, &theme);
+        assert_eq!(row_text(&view.wrapped_lines[0]), "Reasoning");
+        assert_eq!(view.line_markers[0], Some('▾'));
+        reason(&mut view, "r1", " song", 12_400, &theme);
+        assert_eq!(painted_rows_with(&view, "bluebird song"), 1);
+
+        view.finish_thinking(&theme);
+        assert_eq!(row_text(&view.wrapped_lines[0]), "Reasoned for 12 s");
+        assert_eq!(view.line_markers[0], Some('▸'));
+        assert_eq!(view.total_lines, 1);
+
+        // A second request folds the first card by itself.
+        reason(&mut view, "r2", "robin", 0, &theme);
+        reason(&mut view, "r3", "wren", 0, &theme);
+        assert_eq!(painted_rows_with(&view, "robin"), 0);
+        assert_eq!(painted_rows_with(&view, "wren"), 1);
+
+        for (mode, rows) in [(ReasoningView::Open, 3), (ReasoningView::Folded, 0)] {
+            view.set_reasoning_view(mode, &theme);
+            assert_eq!(view.reasoning_view(), mode);
+            let shown = ["bluebird", "robin", "wren"].map(|text| painted_rows_with(&view, text));
+            assert_eq!(shown.iter().sum::<usize>(), rows, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn a_choice_on_one_card_wins_over_every_default() {
+        use crate::prefs::ReasoningView;
+        let (mut view, theme) = state();
+        view.set_reasoning_view(ReasoningView::Auto, &theme);
+        reason(&mut view, "r1", "bluebird", 0, &theme);
+        reason(&mut view, "r2", "robin", 0, &theme);
+        // Folded by hand while it is still arriving.
+        assert!(view.toggle_thinking_card("thinking:s:t:r2", &theme));
+        assert_eq!(view.take_thinking_choice(), Some(("r2".into(), false)));
+        assert_eq!(view.take_thinking_choice(), None);
+        reason(&mut view, "r2", " again", 0, &theme);
+        assert_eq!(painted_rows_with(&view, "robin"), 0);
+        assert!(view.toggle_thinking_card("thinking:s:t:r1", &theme));
+        view.finish_thinking(&theme);
+        for mode in [
+            ReasoningView::Open,
+            ReasoningView::Folded,
+            ReasoningView::Auto,
+        ] {
+            view.set_reasoning_view(mode, &theme);
+            assert_eq!(painted_rows_with(&view, "bluebird"), 1, "{mode:?}");
+            assert_eq!(painted_rows_with(&view, "robin"), 0, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn restored_choices_apply_to_present_and_later_cards_of_the_same_response() {
+        let (mut view, theme) = state();
+        reason(&mut view, "r1", "bluebird", 0, &theme);
+        reason(&mut view, "r2", "robin", 0, &theme);
+        let choices = HashMap::from([("r1".to_owned(), true), ("r3".to_owned(), true)]);
+        view.restore_thinking_choices(choices, &theme);
+        reason(&mut view, "r3", "wren", 0, &theme);
+        reason(&mut view, "r4", "finch", 0, &theme);
+        let shown =
+            ["bluebird", "robin", "wren", "finch"].map(|text| painted_rows_with(&view, text));
+        assert_eq!(shown, [1, 0, 1, 0]);
+        assert_eq!(
+            view.take_thinking_choice(),
+            None,
+            "restoring is not a choice"
+        );
+    }
+
+    #[test]
+    fn many_reasoning_deltas_cost_one_layout_and_a_folded_card_costs_none() {
+        use crate::prefs::ReasoningView;
+        let (mut view, theme) = state();
+        view.set_reasoning_view(ReasoningView::Auto, &theme);
+        reason(&mut view, "r1", "start", 0, &theme);
+        let before = view.reflows;
+        view.begin_layout_batch();
+        for _ in 0..500 {
+            reason(&mut view, "r1", " word", 0, &theme);
+        }
+        view.end_layout_batch(&theme);
+        assert_eq!(view.reflows, before + 1);
+        assert_eq!(view.entries[0].raw_text.len(), 5 + 500 * 5);
+
+        assert!(view.toggle_thinking_card("thinking:s:t:r1", &theme));
+        let (before, cost) = (view.reflows, parsed(&view, "r1"));
+        for _ in 0..500 {
+            reason(&mut view, "r1", " word", 0, &theme);
+        }
+        assert_eq!(view.reflows, before);
+        view.recompute_layout(&theme);
+        assert_eq!(parsed(&view, "r1"), cost);
+    }
+
+    fn parsed(view: &ViewState, response: &str) -> usize {
+        view.reasoning[&format!("thinking:s:t:{response}")]
+            .body
+            .parsed_bytes
+    }
+
+    #[test]
+    fn even_a_large_first_reasoning_frame_below_the_viewport_defers_parsing() {
+        let (mut view, theme) = state();
+        view.set_reasoning_view(crate::prefs::ReasoningView::Auto, &theme);
+        view.push_turn("older line\n".repeat(60), false, &theme);
+        view.jump_home();
+        let body = "A thought with **emphasis**.\n\n".repeat(8000);
+        reason(&mut view, "r1", &body, 0, &theme);
+        assert_eq!(parsed(&view, "r1"), 0);
+        assert!(!view.show_pending_reasoning(&theme));
+        assert_eq!(view.scroll_offset, 0);
+        view.jump_end();
+        assert!(view.show_pending_reasoning(&theme));
+        assert!(parsed(&view, "r1") >= body.len());
+        assert_eq!(painted_rows_with(&view, "emphasis"), 8000);
+        assert_eq!(view.scroll_offset, view.max_scroll_offset);
+    }
+
+    #[test]
+    fn reasoning_below_the_viewport_waits_until_the_reader_returns() {
+        let (mut view, theme) = state();
+        view.set_reasoning_view(crate::prefs::ReasoningView::Auto, &theme);
+        view.push_turn("older line\n".repeat(60), false, &theme);
+        reason(&mut view, "r1", "start", 0, &theme);
+        view.jump_home();
+        let before = (view.reflows, parsed(&view, "r1"));
+        for _ in 0..500 {
+            reason(&mut view, "r1", " more", 0, &theme);
+            assert!(!view.show_pending_reasoning(&theme));
+        }
+        assert_eq!((view.reflows, parsed(&view, "r1")), before);
+        assert!(view.entries.last().unwrap().raw_text.ends_with(" more"));
+        view.jump_end();
+        assert!(view.show_pending_reasoning(&theme));
+        assert_eq!(view.reflows, before.0 + 1);
+        assert!(painted_rows_with(&view, "more") > 1);
+        assert_eq!(view.scroll_offset, view.max_scroll_offset);
+    }
+
+    #[test]
+    fn a_delta_on_long_reasoning_parses_only_the_tail_and_paints_the_same_rows() {
+        use crate::prefs::ReasoningView;
+        let (mut view, theme) = state();
+        view.set_reasoning_view(ReasoningView::Open, &theme);
+        let part = "A thought with *stress* and `code`.\n\n- one\n- two\n\n```rust\nlet a = 1;\n\nlet b = 2;\n```\n\n";
+        let long = part.repeat(200 * 1024 / part.len() + 1);
+        reason(&mut view, "r1", &long, 0, &theme);
+        let sealed = view.wrapped_lines[1].spans.as_ptr();
+        assert!(!view.wrapped_lines[1].spans.is_empty());
+        for delta in [
+            "Last",
+            " words",
+            ".\n\n",
+            "| a | b |\n",
+            "|---|---|\n| 1 | 2 |",
+        ] {
+            let before = parsed(&view, "r1");
+            reason(&mut view, "r1", delta, 0, &theme);
+            assert_eq!(
+                view.wrapped_lines[1].spans.as_ptr(),
+                sealed,
+                "recloned a sealed row"
+            );
+            assert_eq!(view.line_markers.len(), view.wrapped_lines.len());
+            let cost = parsed(&view, "r1") - before;
+            assert!(cost < 200, "{cost} bytes parsed for {delta:?}");
+        }
+        let grown = view.wrapped_lines.iter().map(row_text).collect::<Vec<_>>();
+        view.recompute_layout(&theme);
+        assert!(parsed(&view, "r1") > 2 * long.len());
+        let whole = view.wrapped_lines.iter().map(row_text).collect::<Vec<_>>();
+        assert!(grown == whole && whole.len() > 5000);
+
+        // A new width, palette or glyph set must not reuse old rows.
+        view.resize(40, 24, &theme);
+        let narrow = |line: &RenderLine| {
+            unicode_width::UnicodeWidthStr::width(row_text(line).as_str()) <= 40 - 2 * LEDGER_GUTTER
+        };
+        assert!(view.wrapped_lines.iter().all(narrow));
+        view.set_glyph_tier(crate::capability::GlyphTier::Ascii, &theme);
+        assert_eq!(painted_rows_with(&view, "│"), 0);
+    }
+
+    #[test]
+    fn a_long_code_block_without_an_end_stays_cheap_and_reads_as_one_block() {
+        let (mut view, theme) = state();
+        view.set_reasoning_view(crate::prefs::ReasoningView::Open, &theme);
+        let code: String = (0..16_000).map(|n| format!("let a{n} = {n};\n")).collect();
+        reason(&mut view, "r1", &format!("```rust\n{code}"), 0, &theme);
+        for delta in ["let last", " = 1;\n", "```\n\n", "**After** the code."] {
+            let before = parsed(&view, "r1");
+            reason(&mut view, "r1", delta, 0, &theme);
+            let cost = parsed(&view, "r1") - before;
+            assert!(cost < 17 * 1024, "{cost} bytes parsed for {delta:?}");
+        }
+        let rows = view.wrapped_lines.iter().map(row_text).collect::<Vec<_>>();
+        assert_eq!(
+            rows.iter().filter(|row| row.contains("let a")).count(),
+            16_000
+        );
+        assert_eq!(rows.iter().filter(|row| row.contains("rust")).count(), 1);
+        assert!(!rows.iter().any(|row| row.contains("```")));
+        let first = rows.iter().position(|row| row.contains("let a0 ")).unwrap();
+        assert!(rows[first + 15_999].contains("let a15999 "), "a gap");
+        assert!(rows[first + 16_000].contains("let last = 1;"));
+        let after = &rows[first + 16_001..];
+        assert!(after.iter().any(|row| row.contains("After the code.")));
+    }
+
+    #[test]
+    fn a_long_fence_in_a_list_resumes_with_its_indent() {
+        let (mut view, theme) = state();
+        view.set_reasoning_view(crate::prefs::ReasoningView::Open, &theme);
+        let code = "    fn work() {\r\n      nested();\r\n    }\r\n".repeat(900);
+        let start = format!("1. Example\r\n\r\n    ```rust\r\n{code}");
+        reason(&mut view, "r1", &start, 0, &theme);
+        for delta in [
+            "    fn last()",
+            " {\n      end();\n    }\n",
+            "    ``",
+            "`\n\n2. Next\n",
+        ] {
+            let before = parsed(&view, "r1");
+            reason(&mut view, "r1", delta, 0, &theme);
+            assert!(parsed(&view, "r1") - before < 200, "reparsed the list");
+        }
+        let rows = view.wrapped_lines.iter().map(row_text).collect::<Vec<_>>();
+        let indent = |word: &str| rows.iter().find_map(|row| row.find(word)).unwrap();
+        assert_eq!(indent("fn work"), indent("fn last"));
+        assert_eq!(indent("fn work") + 2, indent("end();"));
+        assert_eq!(
+            rows.iter().filter(|row| row.contains("nested();")).count(),
+            900
+        );
+        assert_eq!(rows.iter().filter(|row| row.contains("rust")).count(), 1);
+        assert!(!rows.iter().any(|row| row.contains("```")));
+        assert!(rows.iter().any(|row| row.contains("2. Next")));
+        view.recompute_layout(&theme);
+        assert!(view.wrapped_lines.iter().map(row_text).eq(rows));
+    }
+
+    #[test]
+    fn a_reader_who_scrolled_up_is_not_moved_when_reasoning_folds() {
+        use crate::prefs::ReasoningView;
+        let (mut view, theme) = state();
+        view.set_reasoning_view(ReasoningView::Auto, &theme);
+        view.push_turn("older line\n".repeat(60), false, &theme);
+        let body = |from: usize| {
+            (from..from + 60)
+                .map(|n| format!("thought {n}\n"))
+                .collect::<String>()
+        };
+        reason(&mut view, "r1", &body(0), 0, &theme);
+        // Reading the reasoning itself: it stays, on the same row.
+        view.scroll_up(10);
+        let top = row_text(&view.wrapped_lines[view.scroll_offset]);
+        assert!(top.starts_with("thought"), "{top}");
+        reason(&mut view, "r1", &body(60), 0, &theme);
+        assert_eq!(row_text(&view.wrapped_lines[view.scroll_offset]), top);
+        view.finish_thinking(&theme);
+        view.push_turn("answer".into(), false, &theme);
+        assert_eq!(row_text(&view.wrapped_lines[view.scroll_offset]), top);
+        assert_eq!(view.take_thinking_choice(), None, "not a choice to save");
+
+        // Reading something older: the card folds below, the reader stays.
+        reason(&mut view, "r2", &body(0), 0, &theme);
+        view.scroll_up(view.scroll_offset);
+        let top = view.scroll_offset;
+        view.finish_thinking(&theme);
+        assert_eq!(view.scroll_offset, top);
+        assert!(!view.thinking_open("thinking:s:t:r2"));
+
+        // Following the newest text keeps working across a fold.
+        view.jump_end();
+        reason(&mut view, "r3", &body(0), 0, &theme);
+        view.finish_thinking(&theme);
+        assert!(view.sticky_scroll);
+        assert_eq!(view.scroll_offset, view.max_scroll_offset);
+    }
+
+    #[test]
+    fn reasoning_is_never_a_find_result_but_the_text_around_it_is() {
+        let (mut view, theme) = state();
+        view.push_turn("bluebird before".into(), false, &theme);
+        reason(
+            &mut view,
+            "r1",
+            "bluebird secret\n\nbluebird again",
+            0,
+            &theme,
+        );
+        view.push_turn("bluebird after".into(), false, &theme);
+        view.toggle_thinking(&theme);
+        assert_eq!(painted_rows_with(&view, "bluebird"), 4);
+        view.set_find_query("bluebird");
+        assert_eq!(view.find_hit_count(), 2);
+        // An incremental layout keeps the same rule.
+        reason(&mut view, "r2", "bluebird third", 0, &theme);
+        view.push_turn("bluebird last".into(), false, &theme);
+        assert_eq!(view.find_hit_count(), 3);
+        view.set_find_query("reason");
         assert_eq!(view.find_hit_count(), 0);
-        view.toggle_thinking(&theme);
-        view.toggle_thinking(&theme);
-        assert_eq!(view.find_hit_count(), 1);
+    }
+
+    #[test]
+    fn the_nearest_card_is_the_lowest_on_screen_then_the_closest_one() {
+        let (mut view, theme) = state();
+        assert_eq!(view.nearest_thinking_card(), None);
+        reason(&mut view, "r1", "one", 0, &theme);
+        reason(&mut view, "r2", "two", 0, &theme);
+        assert_eq!(view.nearest_thinking_card(), Some("thinking:s:t:r2"));
+        view.push_turn("line\n".repeat(80), false, &theme);
+        assert_eq!(view.nearest_thinking_card(), Some("thinking:s:t:r2"));
+        reason(&mut view, "r3", "three", 0, &theme);
+        assert_eq!(view.nearest_thinking_card(), Some("thinking:s:t:r3"));
+        view.scroll_up(view.scroll_offset - 10);
+        assert_eq!(view.nearest_thinking_card(), Some("thinking:s:t:r2"));
+    }
+
+    #[test]
+    fn deterministic_captures_never_show_reasoning_time() {
+        let (mut view, theme) = state();
+        reason(&mut view, "r1", "one", 12_000, &theme);
+        view.finish_thinking(&theme);
+        assert_eq!(row_text(&view.wrapped_lines[0]), "Reasoned for 12 s");
+        view.set_reasoning_time(false, &theme);
+        assert_eq!(row_text(&view.wrapped_lines[0]), "Reasoned");
+        let before = view.wrapped_lines.iter().map(row_text).collect::<Vec<_>>();
+        reason(&mut view, "r1", "", 45_000, &theme);
+        view.finish_thinking(&theme);
+        let after = view.wrapped_lines.iter().map(row_text).collect::<Vec<_>>();
+        assert_eq!(before, after);
     }
 
     #[test]
@@ -3593,8 +4402,8 @@ mod tests {
         view.toggle_activity_details(&theme);
         let expanded = rendered(&view);
         assert!(!expanded.contains("Explored 2 reads"));
-        assert!(expanded.contains("read src/lib.rs"));
-        assert!(expanded.contains("read src/main.rs"));
+        assert!(expanded.contains("Read src/lib.rs"));
+        assert!(expanded.contains("Read src/main.rs"));
 
         // Toggle details again collapses them back:
         view.toggle_activity_details(&theme);
@@ -3605,8 +4414,8 @@ mod tests {
         view.set_verbosity(crate::prefs::Verbosity::Chatty, &theme);
         let chatty = rendered(&view);
         assert!(!chatty.contains("Explored 2 reads"));
-        assert!(chatty.contains("read src/lib.rs"));
-        assert!(chatty.contains("read src/main.rs"));
+        assert!(chatty.contains("Read src/lib.rs"));
+        assert!(chatty.contains("Read src/main.rs"));
     }
 
     #[test]
@@ -3738,6 +4547,30 @@ mod tests {
         assert_eq!(view.find_query(), Some("nEeDlE"));
         assert_eq!(view.find_hit_count(), 3);
         assert_eq!(view.find_current_line(), None);
+    }
+
+    #[test]
+    fn find_selects_a_word_moved_to_the_next_row() {
+        let (mut view, theme) = state();
+        for width in [80, 120, 200] {
+            view.resize(width, 24, &theme);
+            let prefix = "a".repeat(match width {
+                80 => 68,
+                120 => 108,
+                _ => 106,
+            });
+            view.clear_visible_transcript();
+            view.push_turn(format!("{prefix} conversation suivante"), false, &theme);
+            view.set_find_query("conversation");
+            let line = view.find_next().unwrap();
+            assert_eq!(view.find_current_line(), Some(line));
+            let visible: String = view.wrapped_lines[line]
+                .spans
+                .iter()
+                .map(|s| s.text.as_str())
+                .collect();
+            assert_eq!(visible.trim(), "conversation suivante");
+        }
     }
 
     #[test]

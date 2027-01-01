@@ -151,6 +151,7 @@ mod tests {
                 let request: kepik_types::RpcRequest =
                     serde_json::from_str(request.to_text().unwrap()).unwrap();
                 assert_eq!(request.method, "history");
+                assert_eq!(request.params["reply_parts"], true);
                 assert_eq!(request.params["start"], offset);
                 let Some(result) = result else {
                     let _ = socket.close(None).await;

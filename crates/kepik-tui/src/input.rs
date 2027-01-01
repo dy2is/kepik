@@ -250,6 +250,7 @@ pub(crate) enum InputAction {
     Review,
     Report,
     ToggleThinking,
+    ToggleNearestThinking,
     ToggleActivityDetails,
     Debug,
     Undo,
@@ -297,6 +298,7 @@ pub(crate) fn route_key(key: KeyEvent, finding: bool, pending_gate: bool) -> Inp
         match key.code {
             KeyCode::Char('m') => return InputAction::Models,
             KeyCode::Char('i') => return InputAction::Context,
+            KeyCode::Char('w') => return InputAction::ToggleNearestThinking,
             _ => {}
         }
     }
@@ -722,6 +724,21 @@ mod key_boundary_tests {
             InputAction::EndFind { clear: true }
         );
         assert_eq!(route_key(escape, true, true), InputAction::Key(escape));
+    }
+
+    #[test]
+    fn alt_w_toggles_the_nearest_reasoning_and_never_types_a_letter() {
+        let key = KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT);
+        for (finding, gate) in [(false, false), (true, false), (false, true), (true, true)] {
+            assert_eq!(
+                route_key(key, finding, gate),
+                InputAction::ToggleNearestThinking
+            );
+        }
+        let other = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT);
+        assert_eq!(route_key(other, false, false), InputAction::Ignore);
+        let all = KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL);
+        assert_eq!(route_key(all, false, false), InputAction::ToggleThinking);
     }
 
     #[test]

@@ -213,14 +213,13 @@ fn toggle_thinking_at_pointer(
     (column, row): (u16, u16),
     gate_exit_active: bool,
 ) -> bool {
-    use crate::state::{field_end_for_height, LEDGER_GUTTER, THINKING_LABEL};
+    use crate::state::{field_end_for_height, LEDGER_GUTTER};
 
     if view.focus_mode
         || view.modal_open()
         || gate_exit_active
         || crate::capability::LayoutBand::live(cols, rows)
             == crate::capability::LayoutBand::Recovery
-        || usize::from(column) >= LEDGER_GUTTER + THINKING_LABEL.len()
     {
         return false;
     }
@@ -234,19 +233,70 @@ fn toggle_thinking_at_pointer(
         return false;
     }
     let offset = view.scroll_offset;
+    if usize::from(column) >= LEDGER_GUTTER + view.thinking_heading_width(offset + visual_row) {
+        return false;
+    }
     let Some(id) = view.thinking_card_at_row(offset + visual_row) else {
         return false;
     };
     let id = id.to_owned();
-    if !view.toggle_thinking_card(&id, theme) {
+    toggle_thinking_card_in_place(view, theme, &id)
+}
+
+fn toggle_thinking_card_in_place(view: &mut crate::ViewState, theme: &Theme, id: &str) -> bool {
+    let offset = view.scroll_offset;
+    if !view.toggle_thinking_card(id, theme) {
         return false;
     }
     // A long expansion at the tail must not scroll away the heading that
-    // was just clicked. The user can resume following with Ctrl-End.
+    // was just used. The user can resume following with Ctrl-End.
     if view.scroll_offset > offset {
         view.scroll_up(view.scroll_offset - offset);
     }
     true
+}
+
+/// A new projection starts with the defaults: give it the preference and the
+/// choices this person made earlier in the session.
+fn restore_reasoning_display(
+    view: &mut crate::ViewState,
+    theme: &Theme,
+    preference: crate::prefs::ReasoningView,
+    show_time: bool,
+    folds: &std::path::Path,
+) {
+    view.set_reasoning_time(show_time, theme);
+    view.set_reasoning_view(preference, theme);
+    let session = view.session_id.clone().unwrap_or_default();
+    let choices = crate::reasoning::load_folds(folds, &session);
+    view.restore_thinking_choices(choices, theme);
+}
+
+/// Remember a fold made by click or key. Nothing is written otherwise.
+fn remember_thinking_choice(
+    view: &mut crate::ViewState,
+    folds: &std::path::Path,
+) -> Option<String> {
+    let (response, open) = view.take_thinking_choice()?;
+    let session = view.session_id.as_deref().unwrap_or_default();
+    crate::reasoning::save_fold(folds, session, &response, open)
+        .err()
+        .map(|_| "Changed for this session only. The choice could not be saved.".into())
+}
+
+fn toggle_nearest_thinking(
+    view: &mut crate::ViewState,
+    theme: &Theme,
+    folds: &std::path::Path,
+) -> Option<String> {
+    if view.focus_mode {
+        return Some("/focus restores the transcript first".into());
+    }
+    let Some(id) = view.nearest_thinking_card().map(str::to_owned) else {
+        return Some("No reasoning in this conversation yet".into());
+    };
+    toggle_thinking_card_in_place(view, theme, &id);
+    remember_thinking_choice(view, folds)
 }
 
 /// Toggle a single clickable tool card header or quiet-group summary row under
@@ -300,11 +350,14 @@ fn toggle_thinking(
     view: &mut crate::ViewState,
     theme: &Theme,
     prefs: &mut crate::prefs::Prefs,
+    folds: &std::path::Path,
 ) -> String {
     view.toggle_thinking(theme);
-    prefs.thinking_shown = view.show_thinking;
-    if crate::prefs::save(prefs).is_err() {
-        return "Thinking visibility changed for this session only. Could not save preferences."
+    prefs.set_reasoning(view.reasoning_view());
+    let session = view.session_id.as_deref().unwrap_or_default();
+    let folds = crate::reasoning::clear_folds(folds, session);
+    if crate::prefs::save(prefs).is_err() || folds.is_err() {
+        return "Reasoning visibility changed for this session only. Could not save preferences."
             .into();
     }
     thinking_notice(view)
@@ -312,13 +365,13 @@ fn toggle_thinking(
 
 fn thinking_notice(view: &crate::ViewState) -> String {
     if view.show_thinking && !view.entries.iter().any(|e| e.has_thinking_summary()) {
-        "Thinking expanded · no public summary received from the provider yet"
+        "Reasoning always open · nothing received from this model yet"
     } else if view.show_thinking && view.focus_mode {
-        "Thinking expanded · /focus restores the transcript"
+        "Reasoning always open · /focus restores the transcript"
     } else if view.show_thinking {
-        "Thinking summaries expanded · Ctrl-W collapses all"
+        "Reasoning always open · Ctrl-W folds all"
     } else {
-        "Thinking summaries collapsed · click a heading or Ctrl-W expands all"
+        "Reasoning always folded · Alt-W opens the nearest · F2 for automatic"
     }
     .into()
 }
@@ -1129,9 +1182,6 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
         &mut stdout,
     )?;
     let mut prefs = prefs;
-    if prefs.thinking_shown {
-        view_state.toggle_thinking(&theme);
-    }
     if prefs.details_shown {
         view_state.toggle_activity_details(&theme);
     }
@@ -1157,6 +1207,14 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
     // KEPIK_TUI_REDUCED_MOTION). It never touches the projection reducer or
     // daemon state.
     let mut motion = crate::motion::MotionPolicy::resolve(prefs.reduced_motion);
+    let folds_path = crate::reasoning::folds_path(&crate::prefs::prefs_path());
+    restore_reasoning_display(
+        &mut view_state,
+        &theme,
+        prefs.reasoning(),
+        !motion.deterministic(),
+        &folds_path,
+    );
     // M3 Expressive rank 2: the motion kernel, adaptive clock, and frame
     // budget are CLIENT presentation state only.
     let mut springs = crate::motion::SpringRegistry::new(motion);
@@ -1257,6 +1315,7 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
     let mut pending_interrupt_request: Option<Value> = None;
     let mut pending_gate_request: Option<PendingGateSend> = None;
     let mut pending_settings: Option<Value> = None;
+    let mut pending_preference_change: Option<Value> = None;
     let mut pending_models_request: Option<Value> = None;
     let mut pending_model_request: Option<Value> = None;
     let mut pending_context_request: Option<Value> = None;
@@ -1269,8 +1328,7 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
     let mut pending_recovery_request: Option<Value> = None;
     let mut pending_steer_request: Option<PendingSteer> = None;
     let mut pending_theme_reload = None;
-    const HISTORY_MORE_NOTICE: &str =
-        "older history paging requires prepend-capable projection; no rows changed";
+    const HISTORY_MORE_NOTICE: &str = "Loading older messages is not possible here yet.";
     let mut reconnect_attempt = 0_u32;
     let mut reconnecting: Option<ReconnectAttempt> = None;
     let mut next_reconnect = std::time::Instant::now();
@@ -1341,7 +1399,9 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
             match frame {
                 crate::daemon_client::ClientFrame::TransportNotice(notice) => {
                     pending_settings = None;
-                    view_state.settings = None;
+                    pending_preference_change = None;
+                    view_state.settings =
+                        crate::settings::Settings::connection_lost(view_state.settings.take());
                     daemon_notice = Some(notice);
                     pending_interrupt_request = None;
                     mark_link_disconnected(&mut reducer);
@@ -1369,15 +1429,48 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
                         }
                     }
                     kepik_types::ServerFrame::Response { response } => {
-                        if pending_settings.as_ref().is_some_and(|id| {
+                        let matches_reply = |id: &Value| {
                             response.req_id.as_ref() == Some(id) || response.id.as_ref() == Some(id)
-                        }) {
+                        };
+                        let current = pending_settings.as_ref().is_some_and(matches_reply);
+                        if pending_preference_change
+                            .as_ref()
+                            .is_some_and(matches_reply)
+                        {
+                            pending_preference_change = None;
+                            if !current {
+                                if let Some(result) = response.result.as_ref() {
+                                    crate::settings::Settings::update_composer(
+                                        result,
+                                        &session_id,
+                                        view_state.model.as_deref().unwrap_or_default(),
+                                        &mut view_state.composer,
+                                    );
+                                } else {
+                                    daemon_notice = Some(
+                                        "Model settings not confirmed. Reopen to check.".into(),
+                                    );
+                                }
+                                needs_render = true;
+                                continue;
+                            }
+                        }
+                        if current {
                             pending_settings = None;
                             if let Some(settings) = view_state.settings.as_mut() {
                                 settings.waiting = false;
                                 if let Some(result) = response.result.as_ref() {
                                     if let Some(steps) = result["steps"].as_u64() {
                                         view_state.turn_steps = steps as u32;
+                                    }
+                                    if settings.receive_reasoning(
+                                        result,
+                                        &session_id,
+                                        view_state.model.as_deref(),
+                                        &mut view_state.composer,
+                                    ) {
+                                        needs_render = true;
+                                        continue;
                                     }
                                     if let Some(id) = settings.update(result) {
                                         pending_switch = Some(
@@ -1386,11 +1479,13 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
                                         view_state.settings = None;
                                     }
                                 } else {
-                                    settings.message = response
-                                        .error
-                                        .as_ref()
-                                        .map(|e| e.message.clone())
-                                        .unwrap_or_else(|| "Settings unavailable".into());
+                                    settings.refused(
+                                        response
+                                            .error
+                                            .as_ref()
+                                            .map(|e| e.message.clone())
+                                            .unwrap_or_else(|| "Settings unavailable".into()),
+                                    );
                                 }
                                 needs_render = true;
                             }
@@ -1905,7 +2000,7 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
                 Ok((next_id, attached)) => {
                     // Local presentation toggles survive; every daemon
                     // projection comes from the new attach.
-                    let show_thinking = view_state.show_thinking;
+                    let reasoning_view = view_state.reasoning_view();
                     let show_details = view_state.show_activity_details;
                     let verbosity = prefs.verbosity;
                     session_id = next_id;
@@ -1914,9 +2009,13 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
                     view_state.set_glyph_tier(capability_profile.glyph, &theme);
                     view_state.session_id = Some(session_id.clone());
                     view_state.set_verbosity(verbosity, &theme);
-                    if view_state.show_thinking != show_thinking {
-                        view_state.toggle_thinking(&theme);
-                    }
+                    restore_reasoning_display(
+                        &mut view_state,
+                        &theme,
+                        reasoning_view,
+                        !motion.deterministic(),
+                        &folds_path,
+                    );
                     if view_state.show_activity_details != show_details {
                         view_state.toggle_activity_details(&theme);
                     }
@@ -2436,6 +2535,9 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
         // timing at all, keeping captures byte-identical; reduced motion and
         // motion-off freeze the glyph while the whole-second fact (not motion)
         // keeps advancing.
+        if view_state.show_pending_reasoning(&theme) {
+            needs_render = true;
+        }
         if view_state.sync_timed_tool_cards(
             &reducer,
             &theme,
@@ -2651,9 +2753,7 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
                                     theme.mode,
                                 );
                             }
-                            if next.thinking_shown != view_state.show_thinking {
-                                view_state.toggle_thinking(&theme);
-                            }
+                            view_state.set_reasoning_view(next.reasoning(), &theme);
                             if next.details_shown != view_state.show_activity_details {
                                 view_state.toggle_activity_details(&theme);
                             }
@@ -2668,7 +2768,20 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
                             settings.message = "Saved".into();
                         }
                     }
-                    Action::Request(request) => {
+                    Action::Effort(level) => {
+                        pending_settings = settings.send_effort(
+                            &mut client,
+                            &session_id,
+                            view_state.model.as_deref(),
+                            Some(level),
+                        );
+                        pending_preference_change.clone_from(&pending_settings);
+                    }
+                    Action::Request(mut request) => {
+                        let preference = request["op"] == "set_model_override";
+                        if preference {
+                            request["session_id"] = json!(session_id);
+                        }
                         if request["op"] == "start"
                             && (can_interrupt_turn(view_state.generation)
                                 || pending_chat_request.is_some()
@@ -2678,6 +2791,9 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
                                 "Finish this turn and clear the draft before switching.".into();
                         } else {
                             pending_settings = settings.send(&mut client, request, &cwd_text);
+                            if preference {
+                                pending_preference_change.clone_from(&pending_settings);
+                            }
                         }
                     }
                     Action::None => {}
@@ -2759,8 +2875,22 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
                     // are silently swallowed by a hidden modal.
                     view_state.model_picker = None;
                     // Presentation-only; no gate, find, or transport state changes.
-                    daemon_notice = Some(toggle_thinking(&mut view_state, &theme, &mut prefs));
+                    daemon_notice = Some(toggle_thinking(
+                        &mut view_state,
+                        &theme,
+                        &mut prefs,
+                        &folds_path,
+                    ));
                     needs_render = true;
+                }
+                (InputAction::ToggleNearestThinking, _) => {
+                    // Behind an open surface the card would change unseen.
+                    if !view_state.modal_open() {
+                        daemon_notice =
+                            toggle_nearest_thinking(&mut view_state, &theme, &folds_path)
+                                .or(daemon_notice);
+                        needs_render = true;
+                    }
                 }
                 (InputAction::ToggleActivityDetails, _) => {
                     // Presentation-only; retain the full ledger and do not
@@ -3461,7 +3591,7 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
                                 continue;
                             }
                             ClearDispatch::Clear => {
-                                view_state.clear_visible_transcript();
+                                reducer.clear_visible_transcript(&mut view_state, &theme);
                                 edit_history.clear_draft(&mut input_buffer);
                                 prompt_history.editing();
                                 daemon_notice = Some(CLEAR_NOTICE.into());
@@ -3495,8 +3625,12 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
                             continue;
                         }
                         if is_thinking_command(input_buffer.as_str()) {
-                            daemon_notice =
-                                Some(toggle_thinking(&mut view_state, &theme, &mut prefs));
+                            daemon_notice = Some(toggle_thinking(
+                                &mut view_state,
+                                &theme,
+                                &mut prefs,
+                                &folds_path,
+                            ));
                             input_buffer.clear();
                             needs_render = true;
                             continue;
@@ -3648,7 +3782,8 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
                             needs_render = true;
                             continue;
                         }
-                        if matches!(input_buffer.as_str(), "/settings" | "/connect") {
+                        if matches!(input_buffer.as_str(), "/settings" | "/connect" | "/effort") {
+                            let effort = input_buffer.as_str() == "/effort";
                             let accounts = input_buffer.as_str() == "/connect";
                             input_buffer.clear();
                             if reducer.pending_gate.is_none() {
@@ -3656,9 +3791,17 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
                                 let mut settings = crate::settings::Settings::from_view(
                                     &prefs,
                                     &view_state,
-                                    accounts,
+                                    accounts || effort,
                                 );
-                                if std::env::var_os("KEPIK_UI_CONTROL").is_some() {
+                                if effort {
+                                    settings.open_effort();
+                                    pending_settings = settings.send_effort(
+                                        &mut client,
+                                        &session_id,
+                                        view_state.model.as_deref(),
+                                        None,
+                                    );
+                                } else if std::env::var_os("KEPIK_UI_CONTROL").is_some() {
                                     pending_settings = settings.send(
                                         &mut client,
                                         json!({"op":"status"}),
@@ -4293,6 +4436,11 @@ pub async fn run_with_alt_screen(use_alt_screen: bool) -> io::Result<()> {
                                 (mouse.column, mouse.row),
                                 gate_exit.is_some(),
                             ) {
+                                if let Some(notice) =
+                                    remember_thinking_choice(&mut view_state, &folds_path)
+                                {
+                                    daemon_notice = Some(notice);
+                                }
                                 press_hit = None;
                             } else {
                                 // Rank 5: the press state layer rides the row
@@ -4591,11 +4739,86 @@ mod tests {
         let theme = Theme::load();
         let mut view = crate::ViewState::new(80, 24);
         view.toggle_thinking(&theme);
-        assert!(super::thinking_notice(&view).contains("no public summary"));
+        assert!(super::thinking_notice(&view).contains("nothing received"));
         view.push_activity("summary", '~', "Check".into(), "thinking", &theme);
-        assert!(!super::thinking_notice(&view).contains("no public summary"));
+        assert!(!super::thinking_notice(&view).contains("nothing received"));
         view.toggle_focus();
         assert!(super::thinking_notice(&view).contains("/focus"));
+    }
+
+    fn raw_reasoning(view: &mut crate::ViewState, response: &str, theme: &Theme) {
+        view.apply_reasoning(
+            crate::reasoning::ReasoningDelta {
+                id: format!("thinking:s:t:{response}"),
+                response_id: response,
+                text: &format!("secret of {response}"),
+                raw: true,
+                elapsed_ms: Some(2000),
+            },
+            false,
+            theme,
+        );
+    }
+
+    #[test]
+    fn a_card_folded_by_key_or_click_stays_so_after_a_restart() {
+        use crate::prefs::ReasoningView;
+        let theme = Theme::load();
+        let dir = tempfile::tempdir().unwrap();
+        let folds = crate::reasoning::folds_path(&dir.path().join("tui.json"));
+        let open = |session: &str| {
+            let mut view = crate::ViewState::new(80, 24);
+            view.session_id = Some(session.into());
+            for response in ["r1", "r2"] {
+                raw_reasoning(&mut view, response, &theme);
+            }
+            view.finish_thinking(&theme);
+            super::restore_reasoning_display(&mut view, &theme, ReasoningView::Auto, true, &folds);
+            view
+        };
+        let shows = |view: &crate::ViewState| {
+            ["r1", "r2"].map(|response| {
+                view.wrapped_lines.iter().any(|line| {
+                    line.spans
+                        .iter()
+                        .any(|span| span.text.contains(&format!("secret of {response}")))
+                })
+            })
+        };
+        let mut view = open("s");
+        assert_eq!(shows(&view), [false, false]);
+        assert!(!folds.exists(), "only an action of the person writes");
+        assert_eq!(
+            super::toggle_nearest_thinking(&mut view, &theme, &folds),
+            None
+        );
+        assert_eq!(shows(&view), [false, true]);
+        let heading = view.field_top() as u16;
+        assert!(toggle_thinking_at_pointer(
+            &mut view,
+            &theme,
+            (80, 24),
+            (4, heading),
+            false
+        ));
+        assert_eq!(super::remember_thinking_choice(&mut view, &folds), None);
+
+        assert_eq!(shows(&open("s")), [true, true]);
+        assert_eq!(shows(&open("another")), [false, false]);
+        let mut view = open("s");
+        super::toggle_nearest_thinking(&mut view, &theme, &folds);
+        assert_eq!(shows(&open("s")), [true, false]);
+
+        // A store that cannot be written is said, and the fold still works.
+        let blocked = dir.path().join("tui.json").join("folds.json");
+        std::fs::write(dir.path().join("tui.json"), "{}").unwrap();
+        let notice = super::toggle_nearest_thinking(&mut view, &theme, &blocked);
+        assert!(notice.unwrap().contains("could not be saved"));
+        assert_eq!(shows(&view), [true, true]);
+
+        let mut empty = crate::ViewState::new(80, 24);
+        let notice = super::toggle_nearest_thinking(&mut empty, &theme, &folds);
+        assert!(notice.unwrap().contains("No reasoning"));
     }
 
     #[test]
@@ -4736,7 +4959,7 @@ mod tests {
         assert!(visible_text(&view).contains("▸ Explored 1 list · 1 read"));
 
         // Clicking right gutter or while modal open does nothing.
-        let m1_row = row_of(&view, "mcp_search docs");
+        let m1_row = row_of(&view, "Search external tools · docs");
         assert!(!toggle_activity_at_pointer(
             &mut view,
             &theme,
@@ -4794,12 +5017,12 @@ mod tests {
             false
         ));
         assert!(visible_text(&view).contains("▾ Explored 1 list · 1 read"));
-        assert!(visible_text(&view).contains("list_dir src"));
-        assert!(visible_text(&view).contains("read src/a.rs"));
+        assert!(visible_text(&view).contains("List files · src"));
+        assert!(visible_text(&view).contains("Read src/a.rs"));
         assert!(!visible_text(&view).contains("fn a() {}"));
 
         // Click member card inside expanded group -> expands ONLY that member.
-        let q2_row = row_of(&view, "read src/a.rs");
+        let q2_row = row_of(&view, "Read src/a.rs");
         assert!(toggle_activity_at_pointer(
             &mut view,
             &theme,

@@ -46,7 +46,9 @@ fn forty_column_card_keeps_the_outcome_word_the_label_and_the_receipt() {
     let rows = rows(&view);
     let joined = rows.join("\n");
     assert!(rows[0].trim_end().ends_with("succeeded"), "{rows:#?}");
-    assert!(joined.contains("exec cargo test"), "{rows:#?}");
+    for part in ["Command · cargo", "test --workspace", "--all-features"] {
+        assert!(joined.contains(part), "{rows:#?}");
+    }
     assert!(joined.contains("rc-40"), "{rows:#?}");
     for (index, row) in rows.iter().enumerate() {
         assert!(
@@ -229,7 +231,7 @@ fn grouped_reads_keep_first_appearance_order_and_the_expand_hint() {
         .expect("quiet-run summary row");
     assert_eq!(
         summary.trim_end(),
-        "▸ Explored 2 reads · 1 grep — src/lib.rs  [Ctrl-E expand]",
+        "▸ Explored 2 reads · 1 search — src/lib.rs  [Ctrl-E expand]",
         "{rows:#?}"
     );
 }

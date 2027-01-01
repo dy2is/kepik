@@ -56,7 +56,7 @@ fn surface_left_rail(tier: GlyphTier, style: CellStyle) -> CellState {
 }
 
 fn paint_composer_footer(row: &mut [CellState], view: &ViewState, theme: &Theme, glyph: GlyphTier) {
-    use crate::state::{ComposerEffectsPosture, ComposerEffort};
+    use crate::state::ComposerEffectsPosture;
 
     let Some(model) = view.model.as_deref() else {
         return;
@@ -101,11 +101,7 @@ fn paint_composer_footer(row: &mut [CellState], view: &ViewState, theme: &Theme,
     let effort = view
         .composer_metadata()
         .and_then(|metadata| metadata.planned_effort)
-        .map(|effort| match effort {
-            ComposerEffort::Low => "low",
-            ComposerEffort::Medium => "medium",
-            ComposerEffort::High => "high",
-        })
+        .map(crate::state::ComposerEffort::label)
         .filter(|effort| {
             start_width + model.width() + separator.width() + effort.width() <= row.len()
         });
@@ -1156,7 +1152,7 @@ impl TerminalRenderer {
                 "Using ChatGPT plan"
             } else if crate::settings::Settings::show_shortcut(
                 cols,
-                view_state.pending_new_content > 0,
+                view_state.pending_new_content > 0 || view_state.provider_retry.is_some(),
             ) {
                 expanded = format!("F2 settings   {hint}");
                 &expanded
@@ -2934,7 +2930,7 @@ mod tests {
             bytes.contains("\x1b[9m"),
             "cancelled intent carries no strikethrough attribute: {bytes:?}"
         );
-        let (row, start, end) = find_row_range(&renderer, "exec cargo publish");
+        let (row, start, end) = find_row_range(&renderer, "Command · cargo publish");
         for cell in &row[start..end] {
             assert!(cell.style.strike, "cancelled intent cell struck through");
         }
@@ -4187,12 +4183,12 @@ mod tests {
                         .position(|line| {
                             line.spans
                                 .iter()
-                                .any(|span| span.text.contains("read 界.md"))
+                                .any(|span| span.text.contains("Read 界.md"))
                         })
                         .expect("wide-glyph tool header must remain visible");
                     assert_grapheme(&renderer, 0, top + header, rail);
                     assert_grapheme(&renderer, 1, top + header, ">");
-                    assert_grapheme(&renderer, 3, top + header, "r");
+                    assert_grapheme(&renderer, 3, top + header, "R");
                     assert_grapheme(&renderer, 8, top + header, "界");
                     assert_eq!(
                         renderer.front_buffer[top + header][9].content,
@@ -4319,6 +4315,7 @@ mod tests {
             model_revision: 1,
             effects_posture: ComposerEffectsPosture::Off,
             planned_effort: None,
+            inputs: None,
         });
         assert!(footer(&view)
             .trim_end()
@@ -4331,6 +4328,7 @@ mod tests {
             model_revision: 2,
             effects_posture: ComposerEffectsPosture::Staged,
             planned_effort: Some(ComposerEffort::High),
+            inputs: None,
         });
         assert!(!footer(&view).contains("high"));
         view.resize(80, 24, &theme);
@@ -4342,6 +4340,7 @@ mod tests {
             model_revision: 3,
             effects_posture: ComposerEffectsPosture::Project,
             planned_effort: None,
+            inputs: None,
         });
         assert!(footer(&view).trim_end().ends_with("Auto · fixture-model"));
 
@@ -4349,6 +4348,7 @@ mod tests {
             model_revision: 4,
             effects_posture: ComposerEffectsPosture::Machine,
             planned_effort: Some(ComposerEffort::Medium),
+            inputs: None,
         });
         assert!(footer(&view)
             .trim_end()
@@ -4518,7 +4518,7 @@ mod tests {
             .flat_map(|line| &line.spans)
             .map(|span| span.text.as_str())
             .collect::<String>();
-        assert!(collapsed.contains("Thinking"));
+        assert!(collapsed.contains("Reasoning summary"));
         assert!(collapsed.contains("private reasoning"));
         view.toggle_activity_details(&theme);
         let expanded = view
@@ -4547,7 +4547,7 @@ mod tests {
         let mut hidden_renderer = TerminalRenderer::new(80, 24);
         let hidden = render_frame(&mut hidden_renderer, &view, &draft, "daemon");
         let hidden = String::from_utf8(hidden).unwrap();
-        assert!(hidden.contains("Thinking"));
+        assert!(hidden.contains("Reasoning summary"));
         assert!(!hidden.contains("bluebird summary"));
         assert_eq!(
             view.entries.len(),
@@ -5803,6 +5803,59 @@ mod tests {
         (0..usize::from(rows)).map(|y| screen.row_text(y)).collect()
     }
 
+    #[test]
+    fn a_reasoning_card_paints_its_states_at_80x24_and_120x40() {
+        use crate::prefs::ReasoningView;
+        let theme = Theme::load();
+        for (cols, rows) in [(80u16, 24u16), (120, 40)] {
+            let mut view = ViewState::new(cols, rows);
+            view.set_reasoning_view(ReasoningView::Auto, &theme);
+            view.push_turn("question".into(), true, &theme);
+            let delta = |text| crate::reasoning::ReasoningDelta {
+                id: "thinking:s:t:r".into(),
+                response_id: "r",
+                text,
+                raw: true,
+                elapsed_ms: Some(12_000),
+            };
+            view.apply_reasoning(delta("Compare **both** files.\n\n- first\n"), false, &theme);
+            let draft = ComposerDraft::new();
+            let live = live_screen(&view, &draft, cols, rows);
+            let row = live
+                .iter()
+                .position(|line| line.starts_with("▐▾ Reasoning  "))
+                .unwrap_or_else(|| panic!("{cols}x{rows}\n{}", live.join("\n")));
+            assert!(live[row + 1].starts_with("▐  Compare both files."));
+            assert!(live[row + 3].contains("first"), "{}", live.join("\n"));
+            assert!(!live.join("\n").contains("12 s"));
+
+            view.push_turn("The answer".into(), false, &theme);
+            view.finish_thinking(&theme);
+            let mut renderer = TerminalRenderer::new(cols, rows);
+            render_frame(&mut renderer, &view, &draft, "connected");
+            let done = live_screen(&view, &draft, cols, rows);
+            assert!(
+                done[row].starts_with("▐▸ Reasoned for 12 s  "),
+                "{}",
+                done.join("\n")
+            );
+            assert!(!done.join("\n").contains("Compare"));
+            assert!(done[row + 1].contains("The answer"));
+            let heading = &renderer.front_buffer[row][3].style;
+            assert_eq!(heading.fg, theme.on_surface_variant);
+            assert_eq!(heading.bg, theme.surface_container_low);
+            assert!(view.toggle_thinking_card("thinking:s:t:r", &theme));
+            let reopened = live_screen(&view, &draft, cols, rows);
+            assert!(reopened[row + 1].contains("Compare both files."));
+            println!(
+                "{cols}x{rows}\n{}\n{}\n{}",
+                live.join("\n"),
+                done.join("\n"),
+                reopened.join("\n")
+            );
+        }
+    }
+
     /// Regression for the real-PTY capture of `/` showing only the composer:
     /// the palette must stay visible at every terminal height that is not
     /// the "too small" recovery frame, not just the roomy 24-row case.
@@ -5836,7 +5889,7 @@ mod tests {
         view.palette = Some(palette);
         let text = live_screen(&view, &ComposerDraft::from("/m"), 80, 9).join("\n");
         assert!(text.contains("▸ /model"), "{text}");
-        assert!(text.contains("6/36"), "{text}");
+        assert!(text.contains("6/37"), "{text}");
 
         let mut palette = crate::palette::Palette::new();
         palette.sync("/und");
@@ -5902,7 +5955,7 @@ mod tests {
             });
         assert!(strip.contains("> /help"), "{strip}");
         let all = (1..5).map(|y| screen.row_text(y)).collect::<String>();
-        assert!(all.contains("36/36"), "{all}");
+        assert!(all.contains("37/37"), "{all}");
         assert!(strip.is_ascii(), "{strip}");
         assert!(UnicodeWidthStr::width(strip.as_str()) <= 40, "{strip}");
     }
