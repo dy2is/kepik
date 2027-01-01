@@ -31,7 +31,6 @@
     <string name="onboarding_use_local">Utiliser le démon local de l\'émulateur</string>
     <string name="onboarding_privacy_note">Vos sessions restent sur votre machine.</string>
     <string name="onboarding_connected_title">Appairé</string>
-    <string name="onboarding_error_invalid_url">Saisissez une adresse ws:// ou wss:// valide.</string>
     <string name="onboarding_error_unreachable">Impossible de joindre le démon.</string>
 
     <!-- Sessions -->
@@ -106,8 +105,8 @@
     <string name="session_options_reasoning">Niveau de réflexion</string>
     <string name="session_options_permissions">Mode d\'autorisation</string>
     <string name="reasoning_low">Faible</string>
-    <string name="reasoning_medium">Moyen</string>
-    <string name="reasoning_high">Élevé</string>
+    <string name="reasoning_medium">Moyenne</string>
+    <string name="reasoning_high">Élevée</string>
     <string name="reasoning_max">Max</string>
     <string name="permission_ask">Demander à chaque fois</string>
     <string name="permission_auto_edit">Édition automatique</string>
@@ -145,8 +144,12 @@
     <string name="settings_reading_pc_theme">Lecture du thème du PC…</string>
     <string name="settings_accent_label">Accent</string>
     <string name="settings_section_notifications">Notifications</string>
-    <string name="settings_notifications_title">Notifications de fin de tour</string>
-    <string name="settings_notifications_desc">M\'avertir lorsqu\'un tour se termine en arrière-plan.</string>
+    <string name="settings_notifications_title">Notifications des conversations</string>
+    <string name="settings_notifications_desc">M\u2019avertir en arrière-plan lorsqu\u2019un tour se termine ou que Kepik attend une autorisation ou une réponse. Cela concerne la dernière conversation ouverte, tant qu\u2019Android laisse Kepik connecté.</string>
+    <string name="notification_finished_channel">Tour terminé</string>
+    <string name="notification_finished_channel_desc">Kepik a terminé un tour sur votre PC.</string>
+    <string name="notification_waiting_channel">Réponse attendue</string>
+    <string name="notification_waiting_channel_desc">Kepik a besoin d\u2019une autorisation ou d\u2019une réponse pour continuer.</string>
     <string name="settings_section_server">Serveur</string>
     <string name="settings_server_label">Serveur Kepik</string>
     <string name="settings_version_reading">Lecture…</string>
@@ -158,7 +161,7 @@
     <string name="connection_idle">Inactif</string>
     <string name="connection_connecting">Connexion</string>
     <string name="connection_connected">En ligne</string>
-    <string name="connection_reconnecting">Reprise</string>
+    <string name="connection_reconnecting">Reconnexion</string>
     <string name="connection_failed">Hors ligne</string>
     <string name="connection_sheet_title">Connexion</string>
     <string name="connection_diagnostics_latency">Latence</string>
@@ -210,6 +213,15 @@
     <string name="tool_verb_exec">Exécuter</string>
     <string name="tool_verb_plan">Mettre à jour le plan</string>
     <string name="tool_verb_skill">Charger une compétence</string>
+    <string name="tool_verb_ask">Question</string>
+    <string name="tool_verb_spawn">Sous-agent</string>
+    <string name="tool_verb_wait">Attendre les rapports</string>
+    <string name="tool_verb_mcp">Outil externe</string>
+    <string name="tool_verb_mcp_install">Installer un outil externe</string>
+    <string name="tool_verb_fetch">Lire une page web</string>
+    <string name="tool_verb_computer">Utiliser l\'ordinateur</string>
+    <string name="tool_verb_mcp_search">Rechercher des outils externes</string>
+    <string name="tool_verb_message">Message entre agents</string>
     <string name="tool_status_running">En cours</string>
     <string name="tool_status_ok">Terminé</string>
     <string name="tool_status_failed">Échec</string>
@@ -217,6 +229,8 @@
     <string name="tool_status_stopped">Interrompu</string>
     <string name="tool_status_timeout">Délai dépassé</string>
     <string name="subagent_badge">Sous-agent</string>
+    <string name="subagent_last_tool">Dernier outil : %1$s</string>
+    <string name="subagent_status_unknown">État inconnu</string>
     <string name="gate_allow_once">Autoriser</string>
     <string name="gate_always_allow_scope">Toujours autoriser (%1$s)</string>
     <string name="context_usage_label">Contexte</string>
@@ -225,14 +239,14 @@
     <string name="onboarding_v2_subtitle">Saisissez l\u2019adresse Tailscale ou locale de votre PC pour retrouver vos conversations et vos projets.</string>
     <string name="onboarding_use_local_short">Utiliser le démon local (USB / émulateur)</string>
 
-    <!-- Sélecteur multi-providers et connexions -->
+    <!-- Sélecteur de fournisseurs et connexions -->
     <string name="providers_title">Connexions et modèles</string>
     <string name="providers_add_connection">Ajouter une connexion</string>
-    <string name="providers_add_custom">Ajouter un provider personnalisé</string>
+    <string name="providers_add_custom">Ajouter un fournisseur personnalisé</string>
     <string name="providers_default_connection">Connexion par défaut</string>
     <string name="providers_connected_section">Connectés</string>
-    <string name="providers_available_section">Providers disponibles</string>
-    <string name="providers_custom_section">Providers personnalisés</string>
+    <string name="providers_available_section">Fournisseurs disponibles</string>
+    <string name="providers_custom_section">Fournisseurs personnalisés</string>
     <string name="providers_add_key">Ajouter une clé API</string>
     <string name="providers_change_key">Changer la clé API</string>
     <string name="providers_save_key">Enregistrer la clé</string>
@@ -240,19 +254,20 @@
     <string name="providers_forget_key">Retirer la clé</string>
     <string name="providers_accounts_section">Comptes enregistrés</string>
     <string name="providers_auto_switch">Basculer automatiquement si limite atteinte</string>
-    <string name="providers_remove_provider">Supprimer le provider</string>
-    <string name="providers_custom_name_label">Nom du provider</string>
+    <string name="providers_remove_provider">Supprimer le fournisseur</string>
+    <string name="providers_custom_name_label">Nom du fournisseur</string>
     <string name="providers_custom_url_label">URL de base API</string>
     <string name="providers_custom_url_placeholder">https://api.exemple.com/v1</string>
     <string name="providers_custom_format_label">Format du catalogue</string>
+    <string name="providers_custom_key_label">Clé API (facultative)</string>
     <string name="providers_custom_manual_label">IDs de modèles manuels (optionnel, séparés par virgules)</string>
     <string name="providers_custom_preview">Aperçu des modèles</string>
-    <string name="providers_custom_save">Enregistrer le provider</string>
+    <string name="providers_custom_save">Enregistrer le fournisseur</string>
     <string name="providers_no_connections">Ajoutez une connexion pour choisir un modèle.</string>
     <string name="providers_reload">Actualiser les modèles</string>
-    <string name="providers_search_hint">Rechercher un provider ou un modèle…</string>
-    <string name="providers_mobile_opt_in_hint">Activez KEPIK_MOBILE_PROVIDERS=1 sur votre démon PC pour gérer tous les providers.</string>
-    <string name="reasoning_off">Désactivé</string>
+    <string name="providers_search_hint">Rechercher un fournisseur ou un modèle…</string>
+    <string name="providers_mobile_opt_in_hint">Activez KEPIK_MOBILE_PROVIDERS=1 sur votre démon PC pour gérer tous les fournisseurs.</string>
+    <string name="reasoning_off">Au choix du modèle</string>
 
     <!-- Pièces jointes et menu + identique au PC -->
     <string name="plus_menu_title">Ajouter à la conversation</string>
@@ -300,4 +315,76 @@
     <string name="settings_reduce_motion_desc">Remplace les ressorts par des transitions instantanées.</string>
     <string name="settings_tools_section">Outils et MCP</string>
     <string name="settings_mcp_none">Aucun serveur MCP actif</string>
+
+    <!-- Affichage de la réflexion -->
+    <string name="reasoning_done_timed">A réfléchi %1$s</string>
+    <string name="reasoning_summary">Résumé de la réflexion</string>
+    <string name="reasoning_summary_timed">Résumé de la réflexion · %1$s</string>
+    <string name="reasoning_unfold">Afficher la réflexion</string>
+    <string name="reasoning_fold">Replier la réflexion</string>
+    <string name="state_expanded">Déplié</string>
+    <string name="state_collapsed">Replié</string>
+    <string name="settings_reasoning_view">Réflexion dans les conversations</string>
+    <string name="settings_reasoning_auto">Automatique</string>
+    <string name="settings_reasoning_open">Toujours ouverte</string>
+    <string name="settings_reasoning_folded">Toujours repliée</string>
+    <string name="settings_reasoning_auto_desc">Ouverte pendant que le modèle réfléchit, repliée dès que la réponse ou un outil commence.</string>
+    <string name="settings_reasoning_open_desc">Reste ouverte après la réponse.</string>
+    <string name="settings_reasoning_folded_desc">Touchez le titre pour la lire.</string>
+
+    <!-- Niveaux de réflexion -->
+    <string name="reasoning_none">Sans réflexion</string>
+    <string name="reasoning_minimal">Minimale</string>
+    <string name="reasoning_xhigh">Très élevée</string>
+    <string name="reasoning_on">Activée</string>
+    <string name="reasoning_auto_help">Auto n\'envoie aucun niveau : le modèle décide.</string>
+    <string name="reasoning_auto_help_default">Auto n\'envoie aucun niveau : ce modèle utilise « %1$s ».</string>
+    <string name="reasoning_auto_help_sent">Sur Auto, Kepik demande « %1$s ».</string>
+    <string name="reasoning_origin_verified">Niveaux vérifiés pour ce modèle.</string>
+    <string name="reasoning_origin_reported">Niveaux indiqués par le service.</string>
+    <string name="reasoning_origin_standard">Le service dit que ce modèle réfléchit, mais n\'indique aucun niveau. Voici les niveaux habituels.</string>
+    <string name="reasoning_origin_manual">Niveaux définis par vous.</string>
+    <string name="reasoning_unknown_levels">Le service ne dit pas quels niveaux de réflexion ce modèle accepte.</string>
+    <string name="reasoning_no_levels">Ce modèle n\'a pas de niveau de réflexion à choisir.</string>
+    <string name="reasoning_set_levels">Définir les niveaux de réflexion…</string>
+
+    <!-- Détails du modèle -->
+    <string name="model_details_title">Détails du modèle</string>
+    <string name="model_details_open">Détails de %1$s</string>
+    <string name="model_details_note">Choisir « Oui » ne peut pas forcer un service à accepter ce qu\'il ne prend pas en charge.</string>
+    <string name="model_details_missing">Ce modèle n\'est pas dans la liste du service. Vos choix sont quand même enregistrés.</string>
+    <string name="model_details_inputs">Ce qu\'il accepte</string>
+    <string name="model_details_abilities">Ce qu\'il sait faire</string>
+    <string name="model_fact_images">Images</string>
+    <string name="model_fact_video">Vidéo</string>
+    <string name="model_fact_audio">Audio</string>
+    <string name="model_fact_files">Fichiers PDF</string>
+    <string name="model_fact_tools">Outils</string>
+    <string name="model_fact_reasoning">Réflexion</string>
+    <string name="model_fact_auto">Auto</string>
+    <string name="model_fact_auto_service">Auto (service : %1$s)</string>
+    <string name="model_fact_auto_field">Auto (%1$s)</string>
+    <string name="model_fact_yes">Oui</string>
+    <string name="model_fact_no">Non</string>
+    <string name="model_fact_word_yes">oui</string>
+    <string name="model_fact_word_no">non</string>
+    <string name="model_fact_choice">%1$s : %2$s</string>
+    <string name="model_fact_set_by_you">Défini par vous</string>
+    <string name="model_fact_reported">Indiqué par le service</string>
+    <string name="model_fact_not_reported">Non indiqué</string>
+    <string name="model_fact_usual_levels">Niveaux habituels, non indiqués par le service</string>
+    <string name="model_native_reasoning">Ce service fixe les niveaux de réflexion disponibles.</string>
+    <string name="model_levels_title">Niveaux de réflexion</string>
+    <string name="model_advanced">Avancé</string>
+    <string name="model_field_help">À modifier seulement si la documentation du service indique un autre champ.</string>
+    <string name="model_field_resets">Si un champ ne peut pas transmettre vos niveaux, le choisir les remet sur Auto.</string>
+    <string name="model_field_title">Champ de la requête pour le niveau</string>
+
+    <!-- Pièces jointes que le modèle actuel ne peut pas utiliser -->
+    <string name="notice_images_refused">Vous avez indiqué que ce modèle ne lit pas les images. Kepik refusera ce message. Changez ce choix dans les détails du modèle ou retirez l\'image.</string>
+    <string name="notice_images_unsupported">Le service dit que ce modèle ne lit pas les images.</string>
+    <string name="notice_images_not_sendable">Cette connexion ne permet pas d\'envoyer des images.</string>
+    <string name="notice_video_name_only">Seuls le nom et la taille de la vidéo seront envoyés.</string>
+    <string name="notice_audio_name_only">Seuls le nom et la taille de l\'audio seront envoyés.</string>
+    <string name="notice_file_name_only">Seuls le nom et la taille du fichier seront envoyés.</string>
 </resources>

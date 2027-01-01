@@ -15,7 +15,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -49,6 +48,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.kepik.mobile.R
 import dev.kepik.mobile.data.AttachmentItem
+import dev.kepik.mobile.data.ComposerInputs
+import dev.kepik.mobile.data.attachmentNotices
 import dev.kepik.mobile.ui.components.KepikIcons
 import dev.kepik.mobile.ui.components.KepikSymbol
 import dev.kepik.mobile.ui.components.ProviderMark
@@ -89,6 +90,7 @@ fun KepikComposer(
   onResumeTurn: () -> Unit = {},
   operatorNoteArmed: Boolean = false,
   onCancelOperatorNote: () -> Unit = {},
+  inputs: ComposerInputs? = null,
 ) {
   val colors = MaterialTheme.colorScheme
   var focused by remember { mutableStateOf(false) }
@@ -106,14 +108,8 @@ fun KepikComposer(
   val hasFolder =
     !selectedFolder.isNullOrBlank() && !isManagedConversationPath(selectedFolder)
   val draftAndAttachmentsEmpty = draft.isBlank() && attachments.isEmpty()
-  val showStop = running && draftAndAttachmentsEmpty
   val showPlay = !running && canResumeTurn && draftAndAttachmentsEmpty
-  val canSend =
-    connected &&
-      !sending &&
-      !loading &&
-      !uploadingAttachments &&
-      (draft.isNotBlank() || attachments.isNotEmpty())
+  val canSubmit = connected && !sending && !loading && !uploadingAttachments
 
   Surface(
     shape = RoundedCornerShape(26.dp),
@@ -175,11 +171,19 @@ fun KepikComposer(
         ComposerAttachmentStrip(
           attachments = attachments,
           uploading = uploadingAttachments,
-          onRemove = onRemoveAttachment,
+          onRemove = if (sending) null else onRemoveAttachment,
           onPreview = onPreviewAttachment,
           modifier =
             Modifier.fillMaxWidth()
               .padding(top = 10.dp),
+        )
+      }
+
+      val notices = remember(attachments, inputs) { attachmentNotices(attachments, inputs) }
+      if (notices.isNotEmpty()) {
+        AttachmentNotices(
+          notices = notices,
+          modifier = Modifier.fillMaxWidth().padding(start = 18.dp, end = 18.dp, top = 8.dp),
         )
       }
 
@@ -221,34 +225,45 @@ fun KepikComposer(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
       ) {
-        FolderAndPermissionsPill(
-          selectedFolder = selectedFolder,
-          hasFolder = hasFolder,
-          permissionMode = permissionMode,
-          onClick = onOpenPlusSheet,
-        )
+        // Reserve both action targets before measuring long project and model names.
+        Row(
+          modifier = Modifier.weight(1f),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          Box(if (hasFolder) Modifier.weight(1f, fill = false) else Modifier) {
+            FolderAndPermissionsPill(
+              selectedFolder = selectedFolder,
+              hasFolder = hasFolder,
+              permissionMode = permissionMode,
+              onClick = onOpenPlusSheet,
+            )
+          }
+          Box(Modifier.weight(1.2f, fill = false)) {
+            ModelSelectorPill(model = selectedModel, onClick = onOpenModelSheet)
+          }
+        }
 
-        ModelSelectorPill(
-          model = selectedModel,
-          onClick = onOpenModelSheet,
-        )
-
-        Spacer(modifier = Modifier.weight(1f))
-
-        ComposerActionButton(
-          showStop = showStop,
-          showPlay = showPlay,
-          canSend = canSend,
-          sending = sending,
-          interrupting = interrupting,
-          connected = connected,
-          loading = loading,
-          uploadingAttachments = uploadingAttachments,
-          reducedMotion = reducedMotion,
-          onSend = onSend,
-          onResumeTurn = onResumeTurn,
-          onStop = onStop,
-        )
+        if (running) {
+          ComposerActionButton(
+            showStop = true,
+            showPlay = false,
+            enabled = connected && !interrupting,
+            busy = interrupting,
+            reducedMotion = reducedMotion,
+            onClick = onStop,
+          )
+        }
+        if (!running || !draftAndAttachmentsEmpty) {
+          ComposerActionButton(
+            showStop = false,
+            showPlay = showPlay,
+            enabled = canSubmit && (showPlay || !draftAndAttachmentsEmpty),
+            busy = sending,
+            reducedMotion = reducedMotion,
+            onClick = if (showPlay) onResumeTurn else onSend,
+          )
+        }
       }
     }
   }
@@ -327,7 +342,7 @@ private fun FolderAndPermissionsPill(
         color = contentColor,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
-        modifier = Modifier.widthIn(max = 118.dp),
+        modifier = Modifier.weight(1f, fill = false).widthIn(max = 118.dp),
       )
       if (permDotColor != null) {
         Box(
@@ -379,7 +394,7 @@ private fun ModelSelectorPill(
         color = contentColor,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
-        modifier = Modifier.widthIn(max = 136.dp),
+        modifier = Modifier.weight(1f, fill = false).widthIn(max = 136.dp),
       )
       KepikSymbol(
         glyph = KepikIcons.CARET_DOWN,
@@ -395,16 +410,10 @@ private fun ModelSelectorPill(
 private fun ComposerActionButton(
   showStop: Boolean,
   showPlay: Boolean,
-  canSend: Boolean,
-  sending: Boolean,
-  interrupting: Boolean,
-  connected: Boolean,
-  loading: Boolean,
-  uploadingAttachments: Boolean,
+  enabled: Boolean,
+  busy: Boolean,
   reducedMotion: Boolean,
-  onSend: () -> Unit,
-  onResumeTurn: () -> Unit,
-  onStop: () -> Unit,
+  onClick: () -> Unit,
 ) {
   val colors = MaterialTheme.colorScheme
   val cornerRadius by
@@ -414,25 +423,16 @@ private fun ComposerActionButton(
       label = "composer-action-corner",
     )
 
-  val playEnabled = connected && !sending && !loading && !uploadingAttachments
-  val enabled =
-    when {
-      showStop -> connected && !interrupting
-      showPlay -> playEnabled
-      else -> canSend
-    }
-
   val containerColor =
     when {
       showStop -> colors.secondaryContainer
-      showPlay && playEnabled -> colors.primary
-      canSend -> colors.primary
+      enabled -> colors.primary
       else -> colors.surfaceContainerHighest
     }
   val contentColor =
     when {
       showStop -> colors.onSecondaryContainer
-      (showPlay && playEnabled) || canSend -> colors.onPrimary
+      enabled -> colors.onPrimary
       else -> colors.onSurfaceVariant.copy(alpha = 0.5f)
     }
   val description =
@@ -443,24 +443,18 @@ private fun ComposerActionButton(
     }
 
   Surface(
-    onClick = {
-      when {
-        showStop -> onStop()
-        showPlay -> onResumeTurn()
-        else -> onSend()
-      }
-    },
+    onClick = onClick,
     enabled = enabled,
     shape = RoundedCornerShape(cornerRadius),
     color = containerColor,
     contentColor = contentColor,
     modifier =
-      Modifier.size(40.dp)
+      Modifier.size(48.dp)
         .semantics { contentDescription = description },
   ) {
     Box(contentAlignment = Alignment.Center) {
       when {
-        (showStop && interrupting) || (!showStop && sending) -> {
+        busy -> {
           CircularProgressIndicator(
             modifier = Modifier.size(18.dp),
             strokeWidth = 2.dp,

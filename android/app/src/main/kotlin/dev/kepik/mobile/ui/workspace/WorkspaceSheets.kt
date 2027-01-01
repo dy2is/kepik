@@ -329,7 +329,7 @@ fun WorkspacePlusSheetContent(
                 onClick = {
                   scope.launch {
                     clipboard.setClipEntry(
-                      ClipEntry(ClipData.newPlainText("Folder path", selectedFolder)),
+                      ClipEntry(ClipData.newPlainText(workspaceLocalizedText("Folder path", "Chemin du dossier"), selectedFolder)),
                     )
                   }
                 },
@@ -1029,82 +1029,16 @@ fun ModelReasoningSheetContent(
       }
     }
 
-    if (reasoning != null && (reasoning.supported || reasoning.levels.isNotEmpty())) {
+    if (reasoning != null && showsReasoning(reasoning)) {
       HorizontalDivider(color = KepikTheme.colors.hairline)
-
-      Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Text(
-          text = stringResource(R.string.session_options_reasoning),
-          style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-          color = colors.primary,
-        )
-
-        val levels =
-          remember(reasoning.levels) {
-            buildList {
-              add("default")
-              reasoning.levels.forEach { level ->
-                if (!level.equals("default", ignoreCase = true) && !level.equals("off", ignoreCase = true)) {
-                  add(level)
-                }
-              }
-            }
-          }
-        val activeEffort =
-          reasoning.effort?.takeIf {
-            it.isNotBlank() && !it.equals("default", ignoreCase = true)
-          } ?: "default"
-
-        Surface(
-          shape = RoundedCornerShape(18.dp),
-          color = colors.surfaceContainerHigh,
-          modifier = Modifier.fillMaxWidth(),
-        ) {
-          Row(
-            modifier = Modifier.fillMaxWidth().padding(4.dp),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-          ) {
-            levels.forEach { level ->
-              val selected = activeEffort.equals(level, ignoreCase = true)
-              val pillColor by
-                animateColorAsState(
-                  targetValue = if (selected) colors.secondaryContainer else colors.surfaceContainerHigh,
-                  animationSpec = KepikMotion.fastEffects(),
-                  label = "reasoning-bg-$level",
-                )
-              val textColor by
-                animateColorAsState(
-                  targetValue = if (selected) colors.onSecondaryContainer else colors.onSurfaceVariant,
-                  animationSpec = KepikMotion.fastEffects(),
-                  label = "reasoning-fg-$level",
-                )
-              Box(
-                modifier =
-                  Modifier.weight(1f)
-                    .height(38.dp)
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(pillColor)
-                    .clickable(enabled = connected && !busy) { onSelectReasoning(level) },
-                contentAlignment = Alignment.Center,
-              ) {
-                Text(
-                  text = reasoningOptionLabel(level),
-                  style = MaterialTheme.typography.labelMedium.copy(
-                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                  ),
-                  color = textColor,
-                  maxLines = 1,
-                  overflow = TextOverflow.Ellipsis,
-                )
-              }
-            }
-          }
-        }
-      }
+      ReasoningEffortSelector(
+        reasoning = reasoning,
+        enabled = connected && !busy,
+        onSelectReasoning = onSelectReasoning,
+      )
     }
   }
 }
-
 @Composable
 private fun ModelSheetRow(
   option: ModelOption,
@@ -1363,16 +1297,4 @@ private fun formatTokenCount(tokens: Long): String =
       else String.format(Locale.ROOT, "%.1fk", k)
     }
     else -> tokens.toString()
-  }
-
-@Composable
-private fun reasoningOptionLabel(level: String): String =
-  when (level.trim().lowercase()) {
-    "default",
-    "auto" -> stringResource(R.string.reasoning_auto)
-    "low" -> stringResource(R.string.reasoning_low)
-    "medium" -> stringResource(R.string.reasoning_medium)
-    "high" -> stringResource(R.string.reasoning_high)
-    "max" -> stringResource(R.string.reasoning_max)
-    else -> level.replaceFirstChar { it.uppercase() }
   }

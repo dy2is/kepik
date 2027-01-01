@@ -7,12 +7,13 @@ import android.graphics.Paint
 import android.graphics.Shader
 import android.util.Base64
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -23,9 +24,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.unit.dp
 import dev.kepik.mobile.data.AppSettings
 import dev.kepik.mobile.data.AttachmentItem
@@ -34,6 +38,9 @@ import dev.kepik.mobile.data.ConnectionState
 import dev.kepik.mobile.data.ContextUsageState
 import dev.kepik.mobile.data.DisplayThemeMode
 import dev.kepik.mobile.data.GateKind
+import dev.kepik.mobile.data.FakeKepikApi
+import dev.kepik.mobile.data.ModelFact
+import dev.kepik.mobile.data.ModelOverride
 import dev.kepik.mobile.data.ModelOption
 import dev.kepik.mobile.data.ModelsCatalog
 import dev.kepik.mobile.data.PendingGate
@@ -53,6 +60,7 @@ import dev.kepik.mobile.data.ThemeMode
 import dev.kepik.mobile.data.WorkingNote
 import dev.kepik.mobile.ui.session.SessionTranscript
 import dev.kepik.mobile.ui.session.SessionUiState
+import dev.kepik.mobile.ui.session.TranscriptEntry
 import dev.kepik.mobile.ui.session.TranscriptItem
 import dev.kepik.mobile.ui.sessions.OnboardingScreenContent
 import dev.kepik.mobile.ui.sessions.OnboardingUiState
@@ -63,6 +71,7 @@ import dev.kepik.mobile.ui.theme.KepikTheme
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.Locale
+import org.junit.After
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -279,9 +288,16 @@ class AndroidUiScreenshotTest {
       onReconnect = {},
     )
 
+  private val locale = Locale.getDefault()
+
   @Before
   fun setFrenchLocale() {
     Locale.setDefault(Locale.FRANCE)
+  }
+
+  @After
+  fun restoreLocale() {
+    Locale.setDefault(locale)
   }
 
   private fun captureScreen(
@@ -300,6 +316,10 @@ class AndroidUiScreenshotTest {
         }
       }
     }
+    saveScreen(filename)
+  }
+
+  private fun saveScreen(filename: String) {
     composeRule.waitForIdle()
     val bitmap = composeRule.onRoot().captureToImage().asAndroidBitmap()
     File(outputDir, filename).outputStream().use { out ->
@@ -549,6 +569,52 @@ class AndroidUiScreenshotTest {
         actions = WorkspaceSessionActions(),
       )
     }
+  }
+
+  @Composable
+  private fun AgentRows() {
+    val reports = "**Joy** · `sub_1`\n\nTrois relais sont configurés. **Un seul** répond.\n\nEncore au travail : **Clara** · `sub_2`"
+    fun tool(name: String, target: String, status: String, output: String? = null) =
+      TranscriptItem.Tool("tool:$name", name, name, target, status, output)
+    Column(
+      modifier = Modifier.padding(16.dp),
+      verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+      ToolActivityRow(tool("spawn", "Clara", "running", "sub_2"), reducedMotion = true)
+      ToolActivityRow(tool("wait_agent", "Joy, Clara", "succeeded", reports), reducedMotion = true)
+      ToolActivityRow(tool("mcp_call", "github/list_issues", "succeeded", "[]"), reducedMotion = true)
+      ToolBurstCard(
+        TranscriptEntry.ToolBurst(
+          "burst",
+          listOf(tool("spawn", "Joy", "succeeded"), tool("send_message", "Joy", "succeeded")),
+        ),
+        reducedMotion = true,
+      )
+      SubagentSegmentedStack(
+        "s",
+        listOf(
+          SubagentItem("sub_1", name = "Joy", status = "completed", summary = "Vérifier les relais"),
+          SubagentItem("sub_2", name = "Clara", status = "running", summary = "Lire les tickets", lastTool = "mcp_call"),
+        ),
+      )
+      NoticeRow(TranscriptItem.Notice("n", "Rapports reçus : Joy, Clara", error = false))
+    }
+  }
+
+  @Test
+  fun capture14_agentRows() {
+    captureScreen("14_agent_rows_dark.png") { AgentRows() }
+    composeRule.onNodeWithText("Attendre les rapports").performClick()
+    composeRule.onNodeWithText("Trois relais sont configurés. Un seul répond.").assertIsDisplayed()
+    composeRule.onNodeWithText("Outil externe").assertIsDisplayed()
+    composeRule.onNodeWithText("2 étapes · Sous-agent, Message entre agents").assertIsDisplayed()
+    composeRule.onNodeWithText("Dernier outil : Outil externe").assertIsDisplayed()
+    saveScreen("14_agent_rows_dark.png")
+  }
+
+  @Test
+  fun capture15_agentRowsLight() {
+    captureScreen("15_agent_rows_light.png", accent = KepikAccent.Lagoon, darkTheme = false) { AgentRows() }
   }
 
   @Test
@@ -836,6 +902,101 @@ class AndroidUiScreenshotTest {
           modifier = Modifier.verticalScroll(rememberScrollState()),
         )
       }
+    }
+  }
+
+  @Test
+  fun capture12_reasoningDarkIris() {
+    val items = listOf(
+      TranscriptItem.User("u", "Le train de 15 h arrive à 16 h 10. Quand faut-il partir du musée ?"),
+      TranscriptItem.Thinking("t1", "Lire les horaires.", summary = true, elapsedMs = 4_100),
+      TranscriptItem.Assistant("a", "Je vérifie le temps de marche jusqu’à la gare.", streaming = false),
+      TranscriptItem.Thinking("t2", "Vérifier le trajet.", summary = false, elapsedMs = 12_500),
+      TranscriptItem.Thinking(
+        "t3",
+        "Le trajet prend **18 minutes** à pied.\n\n- Départ du train à 15 h\n- Arrivée sur le quai à 14 h 50\n\nAvec une marge de dix minutes",
+        summary = false,
+        elapsedMs = 2_400,
+        live = true,
+      ),
+    )
+    captureScreen("12_reasoning_dark.png", accent = KepikAccent.Iris, darkTheme = true) {
+      ActiveSessionWorkspaceContent(
+        state = SessionUiState(
+          sessionId = "s_android",
+          connection = ConnectionState.Connected,
+          loading = false,
+          transcript = SessionTranscript(model = "flash", title = "Retour du musée", running = true, items = items),
+        ),
+        knownProjects = emptyList(),
+        hasBackgroundActivity = false,
+        topCallbacks = noopTop,
+        actions = WorkspaceSessionActions(),
+      )
+    }
+  }
+
+  @Test
+  fun capture16_longReplyDarkIris() {
+    val reply =
+      """
+      Ton site est lent pour trois raisons, et une seule compte vraiment : la page charge **14 Mo d’images**.
+
+      Commence par les images. Elles représentent 80 % du temps d’attente.
+
+      ## Dans quel ordre corriger
+
+      1. Convertis les images en WebP et limite leur largeur à 1200 pixels.
+      2. Supprime les deux polices inutiles.
+
+      | Correction | Durée | Gain attendu |
+      | --- | --- | --- |
+      | Images | 1 h | Environ 5 secondes sur mobile |
+      | Polices | 5 min | 0,3 s |
+      """
+        .trimIndent()
+    captureScreen("16_long_reply_dark.png", accent = KepikAccent.Iris, darkTheme = true) {
+      ActiveSessionWorkspaceContent(
+        state = SessionUiState(
+          sessionId = "s_android",
+          connection = ConnectionState.Connected,
+          loading = false,
+          transcript = SessionTranscript(
+            model = "flash",
+            title = "Site lent",
+            running = false,
+            items = listOf(
+              TranscriptItem.User("u", "Pourquoi mon site est lent ?"),
+              TranscriptItem.Assistant("a", reply, streaming = false),
+            ),
+          ),
+        ),
+        knownProjects = emptyList(),
+        hasBackgroundActivity = false,
+        topCallbacks = noopTop,
+        actions = WorkspaceSessionActions(),
+      )
+    }
+  }
+
+  @Test
+  fun capture13_overridesLightLagoon() {
+    val row = ProviderModelItem("org/flash", vision = false, video = true, reasoning = true, reasoningLevels = listOf("low", "max"))
+      .withOverride(ModelOverride(mapOf(ModelFact.Vision to true)))
+    val client = FakeKepikApi(latencyMillis = 0)
+    captureScreen("13_overrides_light.png", accent = KepikAccent.Lagoon, darkTheme = false) {
+      ModelDetailRoute(
+        client = client,
+        providerId = "custom-1",
+        modelId = row.id,
+        initialRow = row,
+        savedOverride = null,
+        connected = true,
+        onStatusUpdated = {},
+        onRowChanged = {},
+        onBack = {},
+        modifier = Modifier.verticalScroll(rememberScrollState()),
+      )
     }
   }
 

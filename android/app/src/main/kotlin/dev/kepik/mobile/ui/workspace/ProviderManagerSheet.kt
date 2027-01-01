@@ -4,7 +4,6 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
@@ -14,8 +13,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -59,6 +56,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -72,12 +70,17 @@ import androidx.compose.ui.unit.dp
 import dev.kepik.mobile.R
 import dev.kepik.mobile.data.CustomProviderPreview
 import dev.kepik.mobile.data.KepikApi
+import dev.kepik.mobile.data.ModelOverride
+import dev.kepik.mobile.data.ModelOverrideResult
 import dev.kepik.mobile.data.ModelsCatalog
 import dev.kepik.mobile.data.ProviderAccountInfo
 import dev.kepik.mobile.data.ProviderModelItem
 import dev.kepik.mobile.data.ProviderPresetInfo
 import dev.kepik.mobile.data.ProviderStatusSnapshot
 import dev.kepik.mobile.data.ReasoningState
+import dev.kepik.mobile.data.WireJson
+import dev.kepik.mobile.data.overrideSlot
+import dev.kepik.mobile.data.parseModelOverride
 import dev.kepik.mobile.ui.components.KepikIcons
 import dev.kepik.mobile.ui.components.KepikSymbol
 import dev.kepik.mobile.ui.components.ProviderMark
@@ -90,7 +93,10 @@ import dev.kepik.mobile.ui.theme.rememberReducedMotion
 import java.util.Locale
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonObject
 
 private sealed interface ProviderSheetRoute {
   data object Sources : ProviderSheetRoute
@@ -102,7 +108,22 @@ private sealed interface ProviderSheetRoute {
   data class ProviderDetail(val providerId: String) : ProviderSheetRoute
 
   data object CustomWizard : ProviderSheetRoute
+
+  /** [row] is null when the model was not picked from a loaded list. */
+  data class ModelDetail(
+    val providerId: String,
+    val modelId: String,
+    val row: ProviderModelItem?,
+    val back: ProviderSheetRoute,
+  ) : ProviderSheetRoute
 }
+
+/** A rotation keeps the person in the wizard, where a draft can be lost. Other pages reload. */
+private val RouteSaver =
+  Saver<ProviderSheetRoute, Boolean>(
+    save = { it is ProviderSheetRoute.CustomWizard },
+    restore = { if (it) ProviderSheetRoute.CustomWizard else ProviderSheetRoute.Sources },
+  )
 
 /**
  * Multi-provider model picker and connections manager modal bottom sheet mirroring Kepik Desktop's
@@ -127,6 +148,8 @@ fun ProviderModelPickerSheet(
   onDismiss: () -> Unit,
   modifier: Modifier = Modifier,
   onReloadLegacyModels: () -> Unit = {},
+  onModelFactsChanged: (ModelOverrideResult) -> Unit = {},
+  sessionId: String? = null,
 ) {
   val sheetState =
     rememberBottomSheetState(
@@ -137,7 +160,8 @@ fun ProviderModelPickerSheet(
   val reducedMotion = rememberReducedMotion()
 
   var status by remember { mutableStateOf(initialStatus) }
-  var route by remember { mutableStateOf<ProviderSheetRoute>(ProviderSheetRoute.Sources) }
+  var route by
+    rememberSaveable(stateSaver = RouteSaver) { mutableStateOf<ProviderSheetRoute>(ProviderSheetRoute.Sources) }
 
   var loadingStatus by remember { mutableStateOf(initialStatus == null && connected) }
   var statusError by remember { mutableStateOf<String?>(null) }
@@ -168,6 +192,21 @@ fun ProviderModelPickerSheet(
       loadingStatus = false
     }
   }
+
+  val detailModel = reasoning?.model?.takeIf { it.isNotBlank() } ?: currentModel
+  val openCurrentModel: (() -> Unit)? =
+    if (detailModel.isNullOrBlank()) null
+    else {
+      {
+        route =
+          ProviderSheetRoute.ModelDetail(
+            providerId = reasoning?.provider ?: currentProvider.orEmpty(),
+            modelId = detailModel,
+            row = reasoning?.row?.takeIf { it.id == detailModel },
+            back = route,
+          )
+      }
+    }
 
   ModalBottomSheet(
     onDismissRequest = onDismiss,
@@ -231,6 +270,7 @@ fun ProviderModelPickerSheet(
               route = ProviderSheetRoute.ConnectionsManager
             },
             onRetry = { statusAttempt++ },
+            onSetLevels = openCurrentModel,
             modifier =
               Modifier.verticalScroll(rememberScrollState()).navigationBarsPadding(),
           )
@@ -280,7 +320,7 @@ fun ProviderModelPickerSheet(
                 stringResource(R.string.providers_default_connection)
               },
             models = models,
-            currentModel = currentModel.takeIf { currentRoute.providerId == currentProvider.orEmpty() },
+            currentModel = currentModel.takeIf { overrideSlot(currentRoute.providerId) == overrideSlot(currentProvider) },
             query = modelsQuery,
             onQueryChange = { modelsQuery = it },
             reasoning = reasoning,
@@ -294,6 +334,10 @@ fun ProviderModelPickerSheet(
             },
             onSelectReasoning = onSelectReasoning,
             onReload = { reload++ },
+            onOpenModel = { row ->
+              route = ProviderSheetRoute.ModelDetail(currentRoute.providerId, row.id, row, currentRoute)
+            },
+            onSetLevels = openCurrentModel,
             onOpenConnections = {
               connectionsQuery = ""
               detailError = null
@@ -463,6 +507,29 @@ fun ProviderModelPickerSheet(
           }
         }
 
+        is ProviderSheetRoute.ModelDetail -> {
+          ModelDetailRoute(
+            client = client,
+            providerId = currentRoute.providerId,
+            modelId = currentRoute.modelId,
+            initialRow = currentRoute.row,
+            sessionProtocol = reasoning?.takeIf {
+              it.provider == currentRoute.providerId && it.model == currentRoute.modelId
+            }?.reasoningProtocol,
+            savedOverride = status?.overrides?.get(overrideSlot(currentRoute.providerId))?.get(currentRoute.modelId),
+            connected = connected,
+            onStatusUpdated = { updated ->
+              status = updated
+              onStatusUpdated(updated)
+            },
+            onRowChanged = onModelFactsChanged,
+            sessionId = sessionId,
+            onBack = { route = currentRoute.back },
+            modifier =
+              Modifier.verticalScroll(rememberScrollState()).navigationBarsPadding(),
+          )
+        }
+
         is ProviderSheetRoute.CustomWizard -> {
           CustomProviderWizardView(
             client = client,
@@ -500,6 +567,7 @@ fun ProviderPickerSourcesContent(
   onAddConnection: () -> Unit,
   onRetry: () -> Unit,
   modifier: Modifier = Modifier,
+  onSetLevels: (() -> Unit)? = null,
 ) {
   val colors = MaterialTheme.colorScheme
   val sources = status?.connectedSources().orEmpty()
@@ -688,12 +756,13 @@ fun ProviderPickerSourcesContent(
       }
     }
 
-    if (reasoning != null && (reasoning.supported || reasoning.levels.isNotEmpty())) {
+    if (reasoning != null && showsReasoning(reasoning)) {
       HorizontalDivider(color = KepikTheme.colors.hairline)
       ReasoningEffortSelector(
         reasoning = reasoning,
         enabled = connected && !busy,
         onSelectReasoning = onSelectReasoning,
+        onSetLevels = onSetLevels,
       )
     }
 
@@ -741,8 +810,14 @@ internal fun ProviderModelsView(
   onBack: () -> Unit,
   modifier: Modifier = Modifier,
   notice: String? = null,
+  onOpenModel: ((ProviderModelItem) -> Unit)? = null,
+  onSetLevels: (() -> Unit)? = null,
 ) {
   val colors = MaterialTheme.colorScheme
+  val selectedId =
+    remember(models, currentModel, providerId) {
+      currentModel?.let { findModelRow(models, it, providerId)?.id }
+    }
   val sortedModels =
     remember(models, query) {
       val needle = query.trim()
@@ -769,7 +844,7 @@ internal fun ProviderModelsView(
     Row(
       modifier = Modifier.fillMaxWidth(),
       verticalAlignment = Alignment.CenterVertically,
-      horizontalArrangement = Arrangement.spacedBy(8.dp),
+      horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
       IconButton(onClick = onBack, modifier = Modifier.size(36.dp)) {
         KepikSymbol(
@@ -791,10 +866,8 @@ internal fun ProviderModelsView(
       }
       Text(
         text = providerLabel,
-        style = MaterialTheme.typography.titleLarge,
+        style = MaterialTheme.typography.titleMedium,
         color = colors.onSurface,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
         modifier = Modifier.weight(1f),
       )
       IconButton(
@@ -885,9 +958,7 @@ internal fun ProviderModelsView(
       else -> {
         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
           sortedModels.forEachIndexed { index, option ->
-            val selected =
-              !currentModel.isNullOrBlank() &&
-                (option.id == currentModel || currentModel.substringAfter('/') == option.id)
+            val selected = selectedId == option.id
             val shape = segmentedRowShape(index, sortedModels.size)
 
             Surface(
@@ -922,7 +993,7 @@ internal fun ProviderModelsView(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                   )
-                  if (!option.chat || option.vision || option.contextLength != null) {
+                  if (!option.chat || option.vision == true || option.contextLength != null) {
                     Row(
                       horizontalArrangement = Arrangement.spacedBy(6.dp),
                       verticalAlignment = Alignment.CenterVertically,
@@ -933,7 +1004,7 @@ internal fun ProviderModelsView(
                           selected = selected,
                         )
                       }
-                      if (option.vision) {
+                      if (option.vision == true) {
                         CapabilityPill(text = "Vision", selected = selected)
                       }
                       option.contextLength?.let { ctx ->
@@ -953,6 +1024,13 @@ internal fun ProviderModelsView(
                     tint = colors.primary,
                   )
                 }
+                if (onOpenModel != null) {
+                  ModelDetailsButton(
+                    name = formatModelDisplayName(option.id, option.label),
+                    enabled = connected,
+                    onClick = { onOpenModel(option) },
+                  )
+                }
               }
             }
           }
@@ -960,12 +1038,13 @@ internal fun ProviderModelsView(
       }
     }
 
-    if (reasoning != null && (reasoning.supported || reasoning.levels.isNotEmpty())) {
+    if (reasoning != null && showsReasoning(reasoning)) {
       HorizontalDivider(color = KepikTheme.colors.hairline)
       ReasoningEffortSelector(
         reasoning = reasoning,
         enabled = connected && !busy,
         onSelectReasoning = onSelectReasoning,
+        onSetLevels = onSetLevels,
       )
     }
   }
@@ -1105,7 +1184,7 @@ fun ProviderConnectionsManagerContent(
 
     if (filtered.isEmpty() && !loading) {
       Text(
-        text = workspaceLocalizedText("No matching providers", "Aucun provider correspondant"),
+        text = workspaceLocalizedText("No matching providers", "Aucun fournisseur correspondant"),
         style = MaterialTheme.typography.bodyMedium,
         color = colors.onSurfaceVariant,
       )
@@ -1511,8 +1590,15 @@ private fun AccountPoolRow(
 // View 5: 2-Step Custom Provider Wizard
 // ---------------------------------------------------------------------------
 
+/** Choices per model, in the form the daemon takes them. */
+private val OverridesSaver =
+  Saver<Map<String, ModelOverride>, String>(
+    save = { choices -> JsonObject(choices.mapValues { it.value.toWire() }).toString() },
+    restore = { saved -> (WireJson.parseToJsonElement(saved) as JsonObject).mapValues { parseModelOverride(it.value) } },
+  )
+
 @Composable
-private fun CustomProviderWizardView(
+internal fun CustomProviderWizardView(
   client: KepikApi,
   connected: Boolean,
   onSaved: (ProviderStatusSnapshot) -> Unit,
@@ -1529,7 +1615,11 @@ private fun CustomProviderWizardView(
   var manualDraft by rememberSaveable { mutableStateOf("") }
 
   var preview by remember { mutableStateOf<CustomProviderPreview?>(null) }
-  var hiddenModels by remember { mutableStateOf<Set<String>>(emptySet()) }
+  // The choices belong to one address and format. They outlive a new preview and a rotation.
+  var choicesFor by rememberSaveable { mutableStateOf("") }
+  var shownModels by rememberSaveable { mutableStateOf<Map<String, Boolean>>(emptyMap()) }
+  var overrides by rememberSaveable(stateSaver = OverridesSaver) { mutableStateOf(emptyMap()) }
+  var editing by remember { mutableStateOf<String?>(null) }
   var busy by remember { mutableStateOf(false) }
   var error by remember { mutableStateOf<String?>(null) }
 
@@ -1548,7 +1638,9 @@ private fun CustomProviderWizardView(
     ) {
       IconButton(
         onClick = {
-          if (preview != null) {
+          if (editing != null) {
+            editing = null
+          } else if (preview != null) {
             preview = null
             error = null
           } else {
@@ -1584,7 +1676,19 @@ private fun CustomProviderWizardView(
     }
 
     val currentPreview = preview
-    if (currentPreview == null) {
+    val editedModel = currentPreview?.models?.firstOrNull { it.id == editing }
+    if (editedModel != null) {
+      Text(
+        text = formatModelDisplayName(editedModel.id, editedModel.label),
+        style = MaterialTheme.typography.titleMedium,
+        color = colors.onSurface,
+      )
+      ModelOverrideEditor(
+        row = overrides[editedModel.id]?.let(editedModel::withOverride) ?: editedModel,
+        enabled = !busy,
+        onChange = { overrides = overrides + (editedModel.id to it) },
+      )
+    } else if (currentPreview == null) {
       OutlinedTextField(
         value = nameDraft,
         onValueChange = { nameDraft = it },
@@ -1657,7 +1761,7 @@ private fun CustomProviderWizardView(
 
       OutlinedSecureTextField(
         state = keyState,
-        label = { Text(stringResource(R.string.providers_key_placeholder)) },
+        label = { Text(stringResource(R.string.providers_custom_key_label)) },
         shape = RoundedCornerShape(16.dp),
         enabled = !busy,
         modifier = Modifier.fillMaxWidth(),
@@ -1689,8 +1793,14 @@ private fun CustomProviderWizardView(
                   manual = manualIds,
                   key = keyState.text.toString().trim().takeIf { it.isNotEmpty() },
                 )
+              val source = "$formatSource ${urlDraft.trim()}"
+              if (choicesFor != source) {
+                shownModels = emptyMap()
+                overrides = emptyMap()
+                choicesFor = source
+              }
               preview = result
-              hiddenModels = result.hidden.toSet()
+              editing = null
             } catch (cancellation: CancellationException) {
               throw cancellation
             } catch (failure: Exception) {
@@ -1707,6 +1817,7 @@ private fun CustomProviderWizardView(
         Text(stringResource(R.string.providers_custom_preview))
       }
     } else {
+      val isShown = { id: String -> shownModels[id] ?: (id !in currentPreview.hidden) }
       currentPreview.origin?.takeIf { it.isNotBlank() }?.let { origin ->
         Text(
           text = origin,
@@ -1719,7 +1830,7 @@ private fun CustomProviderWizardView(
         verticalArrangement = Arrangement.spacedBy(2.dp),
       ) {
         currentPreview.models.forEachIndexed { index, model ->
-          val visible = model.id !in hiddenModels
+          val visible = isShown(model.id)
           val shape = segmentedRowShape(index, currentPreview.models.size)
           Surface(
             shape = shape,
@@ -1727,10 +1838,7 @@ private fun CustomProviderWizardView(
             modifier =
               Modifier.fillMaxWidth()
                 .clip(shape)
-                .clickable(enabled = !busy) {
-                  hiddenModels =
-                    if (visible) hiddenModels + model.id else hiddenModels - model.id
-                },
+                .clickable(enabled = !busy) { shownModels = shownModels + (model.id to !visible) },
           ) {
             Row(
               modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
@@ -1740,10 +1848,7 @@ private fun CustomProviderWizardView(
               Checkbox(
                 checked = visible,
                 enabled = !busy,
-                onCheckedChange = { checked ->
-                  hiddenModels =
-                    if (checked) hiddenModels - model.id else hiddenModels + model.id
-                },
+                onCheckedChange = { checked -> shownModels = shownModels + (model.id to checked) },
               )
               ProviderMark(modelId = model.id, size = 18.dp)
               Text(
@@ -1752,6 +1857,11 @@ private fun CustomProviderWizardView(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
+              )
+              ModelDetailsButton(
+                name = formatModelDisplayName(model.id, model.label),
+                enabled = !busy,
+                onClick = { editing = model.id },
               )
             }
           }
@@ -1768,8 +1878,9 @@ private fun CustomProviderWizardView(
                 client.providersSaveCustom(
                   previewId = currentPreview.previewId,
                   replace = currentPreview.replace,
-                  hidden = hiddenModels.toList(),
+                  hidden = (currentPreview.hidden + currentPreview.models.map { it.id }).filterNot(isShown),
                   key = keyState.text.toString().trim().takeIf { it.isNotEmpty() },
+                  overrides = overridePatches(currentPreview.models, overrides),
                 )
               onSaved(updated)
             } catch (cancellation: CancellationException) {
@@ -1871,94 +1982,197 @@ private fun CapabilityPill(text: String, selected: Boolean) {
   }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ReasoningEffortSelector(
-  reasoning: ReasoningState,
-  enabled: Boolean,
-  onSelectReasoning: (String) -> Unit,
-) {
-  val colors = MaterialTheme.colorScheme
-  val levels =
-    remember(reasoning.levels) {
-      buildList {
-        add("default")
-        add("off")
-        reasoning.levels.forEach { level ->
-          val norm = level.trim().lowercase(Locale.ROOT)
-          if (norm.isNotEmpty() && norm != "default" && norm != "auto" && norm != "off") {
-            add(level)
-          }
-        }
-      }
-    }
-  val activeEffort =
-    reasoning.effort?.takeIf { it.isNotBlank() }
-      ?: reasoning.`override`.takeIf { it.isNotBlank() }
-      ?: "default"
-
-  Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-    Text(
-      text = stringResource(R.string.session_options_reasoning),
-      style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-      color = colors.primary,
+private fun ModelDetailsButton(name: String, enabled: Boolean, onClick: () -> Unit) {
+  IconButton(onClick = onClick, enabled = enabled, modifier = Modifier.size(48.dp)) {
+    KepikSymbol(
+      glyph = KepikIcons.SLIDERS_HORIZONTAL,
+      contentDescription = stringResource(R.string.model_details_open, name),
+      size = 20.dp,
+      tint = MaterialTheme.colorScheme.onSurfaceVariant,
     )
-    FlowRow(
-      modifier = Modifier.fillMaxWidth(),
-      horizontalArrangement = Arrangement.spacedBy(6.dp),
-      verticalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-      levels.forEach { level ->
-        val selected =
-          activeEffort.equals(level, ignoreCase = true) ||
-            (level == "default" && activeEffort.equals("auto", ignoreCase = true))
-        val pillColor by
-          animateColorAsState(
-            targetValue = if (selected) colors.secondaryContainer else colors.surfaceContainerHigh,
-            animationSpec = KepikMotion.fastEffects(),
-            label = "provider-reasoning-bg-$level",
-          )
-        val textColor by
-          animateColorAsState(
-            targetValue = if (selected) colors.onSecondaryContainer else colors.onSurfaceVariant,
-            animationSpec = KepikMotion.fastEffects(),
-            label = "provider-reasoning-fg-$level",
-          )
-        Surface(
-          shape = CircleShape,
-          color = pillColor,
-          modifier =
-            Modifier.clip(CircleShape)
-              .clickable(enabled = enabled) { onSelectReasoning(level) },
-        ) {
-          Text(
-            text = reasoningEffortLabel(level),
-            style =
-              MaterialTheme.typography.labelMedium.copy(
-                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-              ),
-            color = textColor,
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-          )
-        }
-      }
-    }
   }
 }
 
+/** What to send with `save_provider`: only the models and keys the person changed. */
+internal fun overridePatches(
+  models: List<ProviderModelItem>,
+  edited: Map<String, ModelOverride>,
+): Map<String, JsonObject> =
+  models
+    .mapNotNull { row -> edited[row.id]?.let { row.id to row.overrides.patchTo(it) } }
+    .filter { (_, patch) -> patch.isNotEmpty() }
+    .toMap()
+
+/** The row of [modelId]. The session may name the model with a connection prefix. */
+internal fun findModelRow(
+  models: List<ProviderModelItem>,
+  modelId: String,
+  providerId: String,
+): ProviderModelItem? =
+  models.firstOrNull { it.id == modelId }
+    ?: models.firstOrNull { modelId == "$providerId/${it.id}" && !providerId.startsWith("custom-") }
+
+// ---------------------------------------------------------------------------
+// View 6: Model details
+// ---------------------------------------------------------------------------
+
 @Composable
-private fun reasoningEffortLabel(level: String): String =
-  when (level.trim().lowercase(Locale.ROOT)) {
-    "default",
-    "auto" -> stringResource(R.string.reasoning_auto)
-    "off" -> stringResource(R.string.reasoning_off)
-    "low" -> stringResource(R.string.reasoning_low)
-    "medium" -> stringResource(R.string.reasoning_medium)
-    "high" -> stringResource(R.string.reasoning_high)
-    "max" -> stringResource(R.string.reasoning_max)
-    else -> level.replaceFirstChar { it.uppercase() }
+internal fun ModelDetailRoute(
+  client: KepikApi,
+  providerId: String,
+  modelId: String,
+  initialRow: ProviderModelItem?,
+  savedOverride: ModelOverride?,
+  connected: Boolean,
+  onStatusUpdated: (ProviderStatusSnapshot) -> Unit,
+  onRowChanged: (ModelOverrideResult) -> Unit,
+  onBack: () -> Unit,
+  modifier: Modifier = Modifier,
+  sessionId: String? = null,
+  sessionProtocol: String? = null,
+) {
+  val colors = MaterialTheme.colorScheme
+  val scope = rememberCoroutineScope()
+  // What the daemon confirmed, and the choices it has not confirmed yet.
+  var saved by remember { mutableStateOf(initialRow) }
+  var waiting by remember { mutableStateOf(JsonObject(emptyMap())) }
+  var loaded by remember { mutableStateOf(initialRow != null) }
+  var missing by remember { mutableStateOf(false) }
+  var loading by remember { mutableStateOf(false) }
+  var saving by remember { mutableStateOf(false) }
+  var error by remember { mutableStateOf<String?>(null) }
+  var attempt by remember { mutableStateOf(0) }
+  val row = saved?.let { if (waiting.isEmpty()) it else it.withOverride(it.overrides.patched(waiting)) }
+
+  LaunchedEffect(client, connected, attempt) {
+    if (loaded || !connected) return@LaunchedEffect
+    fun known(choices: ModelOverride?) = ProviderModelItem(id = modelId).withOverride(choices ?: ModelOverride())
+    loading = true
+    error = null
+    try {
+      val result = client.providersConnect(providerId, refresh = false, manualReload = false)
+      onStatusUpdated(result.status)
+      val found = findModelRow(result.models, modelId, providerId)
+      missing = found == null
+      saved = found ?: known(result.status.overrides[overrideSlot(providerId)]?.get(modelId))
+      loaded = true
+    } catch (cancellation: CancellationException) {
+      throw cancellation
+    } catch (failure: Exception) {
+      error = failure.message ?: failure.toString()
+      if (saved == null) saved = known(savedOverride)
+    } finally {
+      loading = false
+    }
   }
 
+  // One request at a time, in the order of the taps. Taps made meanwhile wait for the next one.
+  fun save() {
+    if (saving) return
+    saving = true
+    scope.launch {
+      // Leaving the page must not drop a choice already shown as made.
+      withContext(NonCancellable) {
+        try {
+          while (waiting.isNotEmpty()) {
+            val current = saved ?: break
+            val sent = waiting
+            val result = client.providersSetModelOverride(providerId, current.id, sent, sessionId)
+            val updated = result.row?.let {
+              it.copy(reasoningConfigurable = it.reasoningConfigurable ?: current.reasoningConfigurable)
+            } ?: current.withOverride(current.overrides.patched(sent))
+            saved = updated
+            if (result.row != null) loaded = true
+            waiting = JsonObject(waiting.filter { (key, value) -> sent[key] != value })
+            onStatusUpdated(result.status)
+            onRowChanged(result.copy(row = updated))
+          }
+        } catch (failure: Exception) {
+          waiting = JsonObject(emptyMap())
+          error = failure.message ?: failure.toString()
+        } finally {
+          saving = false
+        }
+      }
+    }
+  }
+
+  Column(
+    modifier =
+      modifier
+        .fillMaxWidth()
+        .padding(horizontal = 24.dp)
+        .padding(top = 8.dp, bottom = 28.dp),
+    verticalArrangement = Arrangement.spacedBy(14.dp),
+  ) {
+    Row(
+      modifier = Modifier.fillMaxWidth(),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      IconButton(onClick = onBack, modifier = Modifier.size(48.dp)) {
+        KepikSymbol(
+          glyph = KepikIcons.ARROW_LEFT,
+          contentDescription = stringResource(R.string.action_back),
+          size = 20.dp,
+          tint = colors.onSurface,
+        )
+      }
+      Column(modifier = Modifier.weight(1f)) {
+        Text(
+          text = stringResource(R.string.model_details_title),
+          style = MaterialTheme.typography.titleLarge,
+          color = colors.onSurface,
+        )
+        val exactId = row?.id ?: modelId
+        val label = formatModelDisplayName(exactId, row?.label ?: exactId)
+        Text(
+          text = label,
+          style = MaterialTheme.typography.bodyMedium,
+          color = colors.onSurfaceVariant,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+        if (label != exactId) {
+          Text(text = exactId, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+        }
+      }
+      if (loading || saving) {
+        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+      }
+    }
+    if (!error.isNullOrBlank()) {
+      Text(
+        text = error.orEmpty(),
+        style = MaterialTheme.typography.bodySmall,
+        color = colors.error,
+      )
+    }
+    if (saved != null && !loaded && !loading && connected) {
+      TextButton(onClick = { attempt++ }) { Text(stringResource(R.string.action_retry)) }
+    }
+    if (missing) {
+      Text(
+        text = stringResource(R.string.model_details_missing),
+        style = MaterialTheme.typography.bodySmall,
+        color = colors.onSurfaceVariant,
+      )
+    }
+    row?.let { current ->
+      val protocol = current.reasoningProtocol ?: sessionProtocol ?: "gemini".takeIf { providerId == "google" }
+      ModelOverrideEditor(
+        row = current.copy(reasoningProtocol = protocol),
+        enabled = connected && !loading,
+        onChange = { next ->
+          error = null
+          waiting = JsonObject(waiting + current.overrides.patchTo(next))
+          save()
+        },
+      )
+    }
+  }
+}
 private fun formatTokenCountCompact(tokens: Long): String =
   when {
     tokens >= 1_000_000L -> {

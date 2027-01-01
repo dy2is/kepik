@@ -157,6 +157,7 @@ class ProtocolTest {
       )
 
     assertEquals("s_1", snapshot.session.sessionId)
+    assertEquals(42L, snapshot.journalEnd)
     assertTrue(snapshot.recoveryRequired)
     assertEquals(1, snapshot.replay.size)
     assertEquals(1, snapshot.liveTail.size)
@@ -178,6 +179,7 @@ class ProtocolTest {
       )
 
     assertEquals("s_9", snapshot.session.sessionId)
+    assertEquals(null, snapshot.journalEnd)
     assertEquals(false, snapshot.recoveryRequired)
     assertTrue(snapshot.replay.isEmpty())
     assertTrue(snapshot.liveTail.isEmpty())

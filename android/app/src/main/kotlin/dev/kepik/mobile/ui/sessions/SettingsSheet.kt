@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -66,7 +67,9 @@ import dev.kepik.mobile.data.CapabilitiesSnapshot
 import dev.kepik.mobile.data.ConnectionState
 import dev.kepik.mobile.data.DisplayThemeMode
 import dev.kepik.mobile.data.KepikApi
+import dev.kepik.mobile.data.ReasoningView
 import dev.kepik.mobile.data.ThemeMode
+import dev.kepik.mobile.ui.components.ChoicePill
 import dev.kepik.mobile.ui.components.KepikIcons
 import dev.kepik.mobile.ui.components.KepikSymbol
 import dev.kepik.mobile.ui.theme.KepikAccent
@@ -91,6 +94,7 @@ data class SettingsActions(
   val setDisplayMode: suspend (DisplayThemeMode) -> Unit = {},
   val setColorStyle: suspend (String) -> Unit = {},
   val setReduceMotion: suspend (Boolean) -> Unit = {},
+  val setReasoningView: suspend (ReasoningView) -> Unit = {},
   val setNotifications: suspend (Boolean) -> Unit,
   val reconnect: suspend (String) -> Unit,
   val disconnect: () -> Unit,
@@ -311,6 +315,9 @@ fun SettingsSheet(
       onToggleReduceMotion = { reduced ->
         scope.launch { actions.setReduceMotion(reduced) }
       },
+      onSelectReasoningView = { view ->
+        scope.launch { actions.setReasoningView(view) }
+      },
       capabilities = capabilities,
       modifier =
         Modifier.verticalScroll(rememberScrollState())
@@ -366,6 +373,7 @@ fun SettingsSheetContent(
   onSelectDisplayMode: (DisplayThemeMode) -> Unit = {},
   onSelectColorStyle: (String) -> Unit = {},
   onToggleReduceMotion: (Boolean) -> Unit = {},
+  onSelectReasoningView: (ReasoningView) -> Unit = {},
   capabilities: CapabilitiesSnapshot? = null,
 ) {
   val colors = MaterialTheme.colorScheme
@@ -469,10 +477,10 @@ fun SettingsSheetContent(
             )
           }
 
-          Row(
+          FlowRow(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
+            verticalArrangement = Arrangement.spacedBy(4.dp),
           ) {
             Button(
               onClick = onSaveAndReconnect,
@@ -794,6 +802,10 @@ fun SettingsSheetContent(
 
           HorizontalDivider(color = KepikTheme.colors.hairline, thickness = 0.5.dp)
 
+          ReasoningViewSetting(settings.reasoningView, onSelectReasoningView)
+
+          HorizontalDivider(color = KepikTheme.colors.hairline, thickness = 0.5.dp)
+
           // Réduire les animations
           Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1004,4 +1016,48 @@ private fun SettingsGroupHeader(title: String) {
     color = MaterialTheme.colorScheme.onSurfaceVariant,
     modifier = Modifier.padding(start = 8.dp),
   )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ReasoningViewSetting(current: ReasoningView, onSelect: (ReasoningView) -> Unit) {
+  val colors = MaterialTheme.colorScheme
+  Column {
+    Text(
+      text = stringResource(R.string.settings_reasoning_view),
+      style = MaterialTheme.typography.titleSmall,
+      color = colors.onSurface,
+    )
+    FlowRow(
+      modifier = Modifier.fillMaxWidth().selectableGroup(),
+      horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+      ReasoningView.entries.forEach { view ->
+        ChoicePill(
+          label =
+            stringResource(
+              when (view) {
+                ReasoningView.Auto -> R.string.settings_reasoning_auto
+                ReasoningView.Open -> R.string.settings_reasoning_open
+                ReasoningView.Folded -> R.string.settings_reasoning_folded
+              },
+            ),
+          selected = view == current,
+          onClick = { onSelect(view) },
+        )
+      }
+    }
+    Text(
+      text =
+        stringResource(
+          when (current) {
+            ReasoningView.Auto -> R.string.settings_reasoning_auto_desc
+            ReasoningView.Open -> R.string.settings_reasoning_open_desc
+            ReasoningView.Folded -> R.string.settings_reasoning_folded_desc
+          },
+        ),
+      style = MaterialTheme.typography.bodySmall,
+      color = colors.onSurfaceVariant,
+    )
+  }
 }

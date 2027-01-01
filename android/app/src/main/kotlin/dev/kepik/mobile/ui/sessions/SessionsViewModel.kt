@@ -6,6 +6,7 @@ import dev.kepik.mobile.data.ConnectionState
 import dev.kepik.mobile.data.KepikApi
 import dev.kepik.mobile.data.SessionSummary
 import dev.kepik.mobile.data.SettingsStore
+import dev.kepik.mobile.ui.session.sessionLocalized
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -105,14 +106,14 @@ class SessionsViewModel(
                 it.copy(
                   loading = false,
                   refreshing = false,
-                  error = lastError() ?: "Could not connect to the daemon.",
+                  error = lastError() ?: unreachableDaemon(null),
                 )
               }
             }
           }
           ConnectionState.Idle -> {
             if (_state.value.sessions.isEmpty() && !_state.value.loading) {
-              _state.update { it.copy(error = "Not connected to the daemon.") }
+              _state.update { it.copy(error = sessionLocalized("Not connected to the daemon.", "Non connecté au démon.")) }
             }
           }
           ConnectionState.Connecting,
@@ -192,7 +193,7 @@ class SessionsViewModel(
           it.copy(
             creatingSession = false,
             createSessionError =
-              failure.message ?: failure::class.simpleName ?: "Could not create session",
+              failure.message ?: failure::class.simpleName ?: sessionLocalized("Could not create session", "Impossible de créer la conversation"),
           )
         }
       }
@@ -238,7 +239,7 @@ class SessionsViewModel(
             it.copy(
               loading = false,
               refreshing = false,
-              error = failure.message ?: failure::class.simpleName ?: "Could not load sessions",
+              error = failure.message ?: failure::class.simpleName ?: sessionLocalized("Could not load sessions", "Impossible de charger les conversations"),
             )
           }
         }

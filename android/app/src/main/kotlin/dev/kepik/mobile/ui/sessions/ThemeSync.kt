@@ -1,5 +1,6 @@
 package dev.kepik.mobile.ui.sessions
 
+import dev.kepik.mobile.ui.session.sessionLocalized
 import dev.kepik.mobile.ui.theme.KepikAccent
 
 /**
@@ -13,7 +14,8 @@ import dev.kepik.mobile.ui.theme.KepikAccent
 /** Sentinel persisted in `seedColor` when a PC-synced theme means dynamic color. */
 const val PC_SYSTEM_SEED: Long = 0L
 
-const val PC_FALLBACK_NOTE: String = "PC theme unavailable, using Lagoon"
+private fun pcFallbackNote(): String =
+  sessionLocalized("PC theme unavailable, using Lagoon", "Thème du PC indisponible, Lagoon est utilisé")
 
 /** One of the six seed swatches in the settings sheet. */
 data class SeedPreset(val name: String, val argb: Long)
@@ -80,7 +82,7 @@ fun resolvePcTheme(
     return PcThemeResolution(
       seedColor = lagoon,
       usedFallback = true,
-      note = PC_FALLBACK_NOTE,
+      note = pcFallbackNote(),
       displayMode = resolvedDisplay,
       colorStyle = resolvedStyle,
     )

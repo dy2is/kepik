@@ -6,6 +6,7 @@ import dev.kepik.mobile.data.ConnectionState
 import dev.kepik.mobile.data.DEFAULT_SERVER_URL
 import dev.kepik.mobile.data.KepikApi
 import dev.kepik.mobile.data.SettingsStore
+import dev.kepik.mobile.ui.session.sessionLocalized
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -62,7 +63,7 @@ class OnboardingViewModel(
               _state.update {
                 it.copy(
                   connecting = false,
-                  error = lastError() ?: "The daemon URL is not usable.",
+                  error = lastError() ?: sessionLocalized("The daemon URL is not usable.", "L’adresse du démon n’est pas utilisable."),
                 )
               }
             }
@@ -109,7 +110,7 @@ class OnboardingViewModel(
         _state.update {
           it.copy(
             connecting = false,
-            error = failure.message ?: "Could not reach the daemon.",
+            error = unreachableDaemon(failure.message),
           )
         }
         return@launch
@@ -120,14 +121,14 @@ class OnboardingViewModel(
           _state.update {
             it.copy(
               connecting = false,
-              error = lastError() ?: "The daemon URL is not usable.",
+              error = lastError() ?: sessionLocalized("The daemon URL is not usable.", "L’adresse du démon n’est pas utilisable."),
             )
           }
         else ->
           _state.update {
             it.copy(
               connecting = false,
-              error = lastError() ?: "Could not reach the daemon at $raw.",
+              error = lastError() ?: sessionLocalized("Could not reach the daemon at $raw.", "Impossible de joindre le démon à l’adresse $raw."),
             )
           }
       }
@@ -148,7 +149,11 @@ class OnboardingViewModel(
         _state.update {
           it.copy(
             connecting = false,
-            error = "Connected, but the server URL could not be saved: ${failure.message ?: "unknown error"}",
+            error =
+              sessionLocalized(
+                "Connected, but the server URL could not be saved: ${failure.message ?: "unknown error"}",
+                "Connecté, mais l’adresse n’a pas pu être enregistrée : ${failure.message ?: "erreur inconnue"}",
+              ),
           )
         }
         return

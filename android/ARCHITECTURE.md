@@ -22,7 +22,7 @@ This is the contract for the parallel agents. The wire protocol is in
 | `ui/components/*` | theme agent | shared components: connection pill, section header, empty state, code block, avatar/monogram |
 | `ui/sessions/*` | sessions agent | sessions list, grouping, search, onboarding/pairing, settings sheet |
 | `ui/session/*` | session agent | transcript, streaming, tool cards, gate cards, composer |
-| `service/*` | service agent | foreground connection service + completion notification |
+| `service/*` | service agent | notifications for a finished turn and for a waiting approval or question (no foreground service) |
 | `Navigation.kt`, `MainActivity.kt` | sessions agent | app shell and routes |
 | `app/build.gradle.kts`, manifest | orchestrator | dependencies, permissions, service declaration |
 

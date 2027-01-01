@@ -21,11 +21,8 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.IntrinsicSize
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -69,8 +66,10 @@ import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
@@ -98,6 +97,8 @@ import dev.kepik.mobile.ui.components.isUnifiedDiff
 import dev.kepik.mobile.ui.session.MarkdownBlock
 import dev.kepik.mobile.ui.session.MarkdownParser
 import dev.kepik.mobile.ui.session.MarkdownText
+import dev.kepik.mobile.ui.session.ProviderRetry
+import dev.kepik.mobile.ui.session.SelectableMarkdown
 import dev.kepik.mobile.ui.session.ToolOutcome
 import dev.kepik.mobile.ui.session.TranscriptEntry
 import dev.kepik.mobile.ui.session.TranscriptItem
@@ -190,20 +191,11 @@ fun UserMessageRow(
   }
 }
 
-private class IncrementalMarkdownCache(
-  var lastText: String = "",
-  var lastBlocks: List<MarkdownBlock> = emptyList(),
-)
-
+/** A text still being written is read piece by piece. The finished one is read once, in one go. */
 @Composable
-private fun rememberIncrementalMarkdown(itemId: String, text: String): List<MarkdownBlock> {
-  val cache = remember(itemId) { IncrementalMarkdownCache() }
-  return remember(itemId, text) {
-    val updated = MarkdownParser.parseIncremental(text, cache.lastText, cache.lastBlocks)
-    cache.lastText = text
-    cache.lastBlocks = updated
-    updated
-  }
+internal fun rememberMarkdown(itemId: String, text: String, live: Boolean): List<MarkdownBlock> {
+  val parser = remember(itemId) { MarkdownParser.Streaming() }
+  return remember(parser, text, live) { if (live) parser.update(text) else MarkdownParser.parse(text) }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -218,7 +210,7 @@ fun AssistantMessageRow(
   modifier: Modifier = Modifier,
 ) {
   val colors = MaterialTheme.colorScheme
-  val blocks = rememberIncrementalMarkdown(item.id, item.text)
+  val blocks = rememberMarkdown(item.id, item.text, item.streaming)
   val clipboard = LocalClipboard.current
   val scope = rememberCoroutineScope()
   var copied by remember { mutableStateOf(false) }
@@ -245,7 +237,7 @@ fun AssistantMessageRow(
         StreamingCursor(modifier = Modifier.padding(start = 2.dp, top = 4.dp))
       }
     } else {
-      SelectionContainer {
+      SelectableMarkdown(blocks) {
         MarkdownText(
           blocks = blocks,
           color = colors.onSurface,
@@ -315,88 +307,6 @@ private fun QuietIconTap(
       size = 16.dp,
       tint = tint,
     )
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Thinking disclosure
-// ---------------------------------------------------------------------------
-
-@Composable
-fun ThinkingDisclosureRow(
-  item: TranscriptItem.Thinking,
-  reducedMotion: Boolean,
-  modifier: Modifier = Modifier,
-) {
-  var expanded by rememberSaveable(item.id) { mutableStateOf(false) }
-  val colors = MaterialTheme.colorScheme
-  val chevronRotation by
-    animateFloatAsState(
-      targetValue = if (expanded) 90f else 0f,
-      animationSpec = if (reducedMotion) snap() else KepikMotion.fastSpatial(),
-      label = "thinking-disclosure-chevron",
-    )
-
-  Column(modifier = modifier.fillMaxWidth()) {
-    Row(
-      modifier =
-        Modifier.clip(RoundedCornerShape(10.dp))
-          .clickable { expanded = !expanded }
-          .padding(horizontal = 4.dp, vertical = 6.dp),
-      verticalAlignment = Alignment.CenterVertically,
-      horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-      KepikSymbol(
-        glyph = KepikIcons.PATH,
-        contentDescription = null,
-        size = 18.dp,
-        tint = colors.tertiary,
-      )
-      Text(
-        text = stringResource(R.string.session_thinking_label),
-        style = MaterialTheme.typography.labelLarge,
-        color = colors.onSurfaceVariant,
-      )
-      KepikSymbol(
-        glyph = KepikIcons.CARET_RIGHT,
-        contentDescription = null,
-        size = 16.dp,
-        tint = colors.onSurfaceVariant,
-        modifier = Modifier.rotate(if (reducedMotion) (if (expanded) 90f else 0f) else chevronRotation),
-      )
-    }
-
-    AnimatedVisibility(
-      visible = expanded,
-      enter =
-        if (reducedMotion) EnterTransition.None
-        else expandVertically(KepikMotion.defaultSpatial()) + fadeIn(KepikMotion.fastEffects()),
-      exit =
-        if (reducedMotion) ExitTransition.None
-        else shrinkVertically(KepikMotion.fastSpatial()) + fadeOut(KepikMotion.fastEffects()),
-    ) {
-      Row(
-        modifier =
-          Modifier.fillMaxWidth()
-            .height(IntrinsicSize.Min)
-            .padding(start = 10.dp, top = 4.dp, bottom = 6.dp),
-      ) {
-        Box(
-          modifier =
-            Modifier.width(3.dp)
-              .fillMaxHeight()
-              .clip(CircleShape)
-              .background(colors.outlineVariant),
-        )
-        Spacer(modifier = Modifier.width(12.dp))
-        Text(
-          text = item.text,
-          style = MaterialTheme.typography.bodyMedium,
-          color = colors.onSurfaceVariant,
-          modifier = Modifier.weight(1f),
-        )
-      }
-    }
   }
 }
 
@@ -613,10 +523,13 @@ fun ToolActivityRow(
                 title = item.target,
                 modifier = Modifier.fillMaxWidth(),
               )
+            } else if (item.name == "wait_agent") {
+              val blocks = rememberMarkdown(item.id, outputText, live = false)
+              SelectableMarkdown(blocks) { MarkdownText(blocks = blocks, compact = true) }
             } else {
               CodeBlock(
                 code = outputText,
-                language = item.name,
+                language = localizedToolVerb(item.name),
                 modifier = Modifier.fillMaxWidth(),
               )
             }
@@ -674,9 +587,18 @@ private fun toolStatusLabel(outcome: ToolOutcome): String =
   }
 
 @Composable
-private fun localizedToolVerb(name: String): String {
+internal fun localizedToolVerb(name: String): String {
   val key = name.trim().lowercase()
   return when {
+    key == "spawn" -> stringResource(R.string.tool_verb_spawn)
+    key == "wait_agent" -> stringResource(R.string.tool_verb_wait)
+    key == "mcp_call" -> stringResource(R.string.tool_verb_mcp)
+    key == "mcp_search" -> stringResource(R.string.tool_verb_mcp_search)
+    key == "send_message" -> stringResource(R.string.tool_verb_message)
+    key == "ask" -> stringResource(R.string.tool_verb_ask)
+    key == "fetch" -> stringResource(R.string.tool_verb_fetch)
+    key == "computer" -> stringResource(R.string.tool_verb_computer)
+    key == "mcp_install" -> stringResource(R.string.tool_verb_mcp_install)
     key in setOf("read", "read_file", "view_file", "cat") -> stringResource(R.string.tool_verb_read)
     key in setOf("write", "write_file", "create_file") -> stringResource(R.string.tool_verb_write)
     key in setOf("edit", "edit_file", "patch", "replace_file_content", "multi_replace_file_content") ->
@@ -745,7 +667,7 @@ private fun summarizeBurst(tools: List<TranscriptItem.Tool>): String {
   return if (parts.isNotEmpty()) {
     "${tools.size} $stepsWord · ${parts.joinToString(", ")}"
   } else {
-    val distinct = tools.map { it.name }.distinct().take(3).joinToString(", ")
+    val distinct = tools.map { localizedToolVerb(it.name) }.distinct().take(3).joinToString(", ")
     "${tools.size} $stepsWord · $distinct"
   }
 }
@@ -754,119 +676,256 @@ private fun summarizeBurst(tools: List<TranscriptItem.Tool>): String {
 // Subagent Segmented Stack
 // ---------------------------------------------------------------------------
 
+internal fun classifySubagentStatus(status: String, finished: Boolean = false): ToolOutcome =
+  when (status.trim().lowercase()) {
+    // The thread may close before the parent receives its final report.
+    "running", "active", "pending", "started" ->
+      if (finished) ToolOutcome.Uncertain else ToolOutcome.Running
+    "completed", "done", "succeeded", "success", "ok" -> ToolOutcome.Ok
+    "failed", "error" -> ToolOutcome.Failed
+    "aborted", "stopped", "cancelled", "canceled", "interrupted" -> ToolOutcome.Stopped
+    "timed_out", "timeout" -> ToolOutcome.Timeout
+    else -> ToolOutcome.Uncertain
+  }
+
+@Composable
+internal fun subagentStatusLabel(outcome: ToolOutcome): String =
+  if (outcome == ToolOutcome.Uncertain) stringResource(R.string.subagent_status_unknown)
+  else toolStatusLabel(outcome)
+
+/** Agents at work keep their cards. Several finished ones share one row that opens their list. */
 @Composable
 fun SubagentSegmentedStack(
   sessionId: String,
   subagents: List<SubagentItem>,
   modifier: Modifier = Modifier,
   onSelectSubagent: (SubagentItem) -> Unit = {},
+  reducedMotion: Boolean = false,
 ) {
   if (subagents.isEmpty()) return
-  val colors = MaterialTheme.colorScheme
-  val isDark = colors.surface.luminance() < 0.5f
+  // An agent's place in the whole list picks its avatar.
+  val (working, finished) =
+    subagents.withIndex().partition { classifySubagentStatus(it.value.status) == ToolOutcome.Running }
+  val folds = finished.size > 1
+  val cards = if (folds) working else subagents.withIndex().toList()
+  var open by rememberSaveable(sessionId) { mutableStateOf(false) }
 
   Column(
     modifier = modifier.fillMaxWidth(),
     verticalArrangement = Arrangement.spacedBy(2.dp),
   ) {
-    subagents.forEachIndexed { index, agent ->
-      val shape = segmentedRowShape(index, subagents.size)
-      val normalized = agent.status.trim().lowercase()
-      val outcome =
-        when (normalized) {
-          "running",
-          "active",
-          "pending",
-          "started" -> ToolOutcome.Running
-          "failed",
-          "error" -> ToolOutcome.Failed
-          "stopped",
-          "cancelled",
-          "canceled",
-          "interrupted" -> ToolOutcome.Stopped
-          else -> ToolOutcome.Ok
-        }
-      val displayName = agent.name?.takeIf { it.isNotBlank() } ?: agent.handle
-      val secondary =
-        agent.summary?.takeIf { it.isNotBlank() }
-          ?: agent.objective?.takeIf { it.isNotBlank() }
-
-      Surface(
-        shape = shape,
-        color = colors.surfaceContainer,
-        contentColor = colors.onSurface,
-        modifier =
-          Modifier.fillMaxWidth()
-            .clip(shape)
-            .clickable { onSelectSubagent(agent) },
+    val rows = cards.size + if (folds) 1 else 0
+    cards.forEachIndexed { row, (ordinal, agent) ->
+      SubagentCard(sessionId, ordinal, agent, segmentedRowShape(row, rows)) { onSelectSubagent(agent) }
+    }
+    if (folds) {
+      FinishedSubagentsRow(
+        sessionId = sessionId,
+        finished = finished,
+        open = open,
+        shape = segmentedRowShape(rows - 1, rows),
+        reducedMotion = reducedMotion,
+        onToggle = { open = !open },
+      )
+      AnimatedVisibility(
+        visible = open,
+        enter =
+          if (reducedMotion) EnterTransition.None
+          else expandVertically(KepikMotion.defaultSpatial()) + fadeIn(KepikMotion.fastEffects()),
+        exit =
+          if (reducedMotion) ExitTransition.None
+          else shrinkVertically(KepikMotion.fastSpatial()) + fadeOut(KepikMotion.fastEffects()),
       ) {
-        Row(
-          modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+          finished.forEachIndexed { row, (ordinal, agent) ->
+            SubagentCard(sessionId, ordinal, agent, segmentedRowShape(row, finished.size)) { onSelectSubagent(agent) }
+          }
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun FinishedSubagentsRow(
+  sessionId: String,
+  finished: List<IndexedValue<SubagentItem>>,
+  open: Boolean,
+  shape: RoundedCornerShape,
+  reducedMotion: Boolean,
+  onToggle: () -> Unit,
+) {
+  val colors = MaterialTheme.colorScheme
+  val rotation by
+    animateFloatAsState(
+      targetValue = if (open) 90f else 0f,
+      animationSpec = if (reducedMotion) snap() else KepikMotion.fastSpatial(),
+      label = "finished-subagents-chevron",
+    )
+  // Folding must not hide that an agent did not succeed.
+  val problems =
+    finished
+      .map { classifySubagentStatus(it.value.status) }
+      .filter { it != ToolOutcome.Ok }
+      .groupingBy { it }
+      .eachCount()
+      .toSortedMap()
+
+  Surface(
+    shape = shape,
+    color = colors.surfaceContainer,
+    contentColor = colors.onSurface,
+    modifier =
+      Modifier.fillMaxWidth()
+        .clip(shape)
+        .clickable(
+          onClickLabel =
+            if (open) workspaceLocalizedText("Hide the list", "Masquer la liste")
+            else workspaceLocalizedText("Show the list", "Afficher la liste"),
+          onClick = onToggle,
+        ),
+  ) {
+    Row(
+      modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 10.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+      Row(horizontalArrangement = Arrangement.spacedBy((-8).dp)) {
+        finished.take(3).forEach { (ordinal, _) ->
           SubagentAvatar(
             seed = sessionId,
-            ordinal = index,
-            dark = isDark,
-            size = 34.dp,
+            ordinal = ordinal,
+            dark = colors.surface.luminance() < 0.5f,
+            size = 26.dp,
           )
-
-          Column(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
-          ) {
-            Row(
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-              Text(
-                text = displayName,
-                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                color = colors.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-              )
-              Text(
-                text =
-                  agent.role?.takeIf { it.isNotBlank() }
-                    ?: stringResource(R.string.subagent_badge),
-                style = MaterialTheme.typography.labelSmall,
-                color = colors.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-              )
+        }
+      }
+      Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(
+          text =
+            workspaceLocalizedText("${finished.size} sub-agents finished", "${finished.size} sous-agents terminés"),
+          style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+          color = colors.onSurface,
+        )
+        if (problems.isNotEmpty()) {
+          FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            problems.forEach { (outcome, count) ->
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+              ) {
+                ToolOutcomeIcon(outcome = outcome)
+                Text(
+                  text = "$count · ${subagentStatusLabel(outcome)}",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = toolStatusTint(outcome),
+                )
+              }
             }
-            secondary?.let { line ->
-              Text(
-                text = line,
-                style = MaterialTheme.typography.bodySmall,
-                color = colors.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-              )
-            }
-          }
-
-          Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
-          ) {
-            ToolOutcomeIcon(outcome = outcome)
-            Text(
-              text = toolStatusLabel(outcome),
-              style = MaterialTheme.typography.labelSmall,
-              color = toolStatusTint(outcome),
-              maxLines = 1,
-            )
-            KepikSymbol(
-              glyph = KepikIcons.CARET_RIGHT,
-              contentDescription = null,
-              size = 16.dp,
-              tint = colors.onSurfaceVariant,
-            )
           }
         }
+      }
+      KepikSymbol(
+        glyph = KepikIcons.CARET_RIGHT,
+        contentDescription = null,
+        size = 16.dp,
+        tint = colors.onSurfaceVariant,
+        modifier = Modifier.rotate(rotation),
+      )
+    }
+  }
+}
+
+@Composable
+private fun SubagentCard(
+  sessionId: String,
+  ordinal: Int,
+  agent: SubagentItem,
+  shape: RoundedCornerShape,
+  onClick: () -> Unit,
+) {
+  val colors = MaterialTheme.colorScheme
+  val outcome = classifySubagentStatus(agent.status)
+  val displayName = agent.name?.takeIf { it.isNotBlank() } ?: agent.handle
+  val secondary =
+    agent.lastTool?.takeIf { outcome == ToolOutcome.Running }?.let { stringResource(R.string.subagent_last_tool, localizedToolVerb(it)) }
+      ?: agent.summary?.takeIf { it.isNotBlank() }
+      ?: agent.objective?.takeIf { it.isNotBlank() }
+
+  Surface(
+    shape = shape,
+    color = colors.surfaceContainer,
+    contentColor = colors.onSurface,
+    modifier =
+      Modifier.fillMaxWidth()
+        .clip(shape)
+        .clickable(onClick = onClick),
+  ) {
+    Row(
+      modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+      SubagentAvatar(
+        seed = sessionId,
+        ordinal = ordinal,
+        dark = colors.surface.luminance() < 0.5f,
+        size = 34.dp,
+      )
+
+      Column(
+        modifier = Modifier.weight(1f),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+      ) {
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          Text(
+            text = displayName,
+            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+            color = colors.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+          Text(
+            text =
+              agent.role?.takeIf { it.isNotBlank() }
+                ?: stringResource(R.string.subagent_badge),
+            style = MaterialTheme.typography.labelSmall,
+            color = colors.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
+        secondary?.let { line ->
+          Text(
+            text = line,
+            style = MaterialTheme.typography.bodySmall,
+            color = colors.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
+      }
+
+      Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+      ) {
+        ToolOutcomeIcon(outcome = outcome)
+        Text(
+          text = subagentStatusLabel(outcome),
+          style = MaterialTheme.typography.labelSmall,
+          color = toolStatusTint(outcome),
+          maxLines = 1,
+        )
+        KepikSymbol(
+          glyph = KepikIcons.CARET_RIGHT,
+          contentDescription = null,
+          size = 16.dp,
+          tint = colors.onSurfaceVariant,
+        )
       }
     }
   }
@@ -883,7 +942,8 @@ fun NoticeRow(
 ) {
   val colors = MaterialTheme.colorScheme
   val tint = if (item.error) colors.error else colors.onSurfaceVariant
-  val isLong = item.text.length > 220 || item.text.lines().size > 4
+  val isLong =
+    item.detail != null || item.text.length > 220 || item.text.lines().size > 4
   var expanded by rememberSaveable(item.id) { mutableStateOf(false) }
 
   Row(
@@ -903,12 +963,60 @@ fun NoticeRow(
       tint = tint,
       modifier = Modifier.padding(top = 2.dp),
     )
+    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+      Text(
+        text = item.text,
+        style = MaterialTheme.typography.bodyMedium,
+        color = tint,
+        maxLines = if (expanded || !isLong) Int.MAX_VALUE else 4,
+        overflow = TextOverflow.Ellipsis,
+      )
+      item.detail?.let { detail ->
+        Text(
+          text =
+            if (expanded) workspaceLocalizedText("Hide details", "Masquer les détails")
+            else workspaceLocalizedText("Show details", "Afficher les détails"),
+          style = MaterialTheme.typography.labelMedium,
+          color = colors.primary,
+        )
+        if (expanded) {
+          SelectionContainer {
+            Text(
+              text = detail,
+              style = MaterialTheme.typography.bodySmall,
+              color = colors.onSurfaceVariant,
+            )
+          }
+        }
+      }
+    }
+  }
+}
+
+/** Why the reply does not go on yet. It goes away when Kepik calls the service again. */
+@Composable
+fun ProviderRetryRow(retry: ProviderRetry, modifier: Modifier = Modifier) {
+  val color = MaterialTheme.colorScheme.onSurfaceVariant
+  Row(
+    modifier =
+      modifier
+        .fillMaxWidth()
+        .padding(horizontal = 4.dp, vertical = 4.dp)
+        .semantics { liveRegion = LiveRegionMode.Polite },
+    verticalAlignment = Alignment.Top,
+    horizontalArrangement = Arrangement.spacedBy(10.dp),
+  ) {
+    KepikSymbol(
+      glyph = KepikIcons.CLOCK,
+      contentDescription = null,
+      size = 18.dp,
+      tint = color,
+      modifier = Modifier.padding(top = 2.dp),
+    )
     Text(
-      text = item.text,
+      text = retry.label(),
       style = MaterialTheme.typography.bodyMedium,
-      color = tint,
-      maxLines = if (expanded || !isLong) Int.MAX_VALUE else 4,
-      overflow = TextOverflow.Ellipsis,
+      color = color,
       modifier = Modifier.weight(1f),
     )
   }

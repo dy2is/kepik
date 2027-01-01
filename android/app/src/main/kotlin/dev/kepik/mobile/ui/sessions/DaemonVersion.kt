@@ -1,5 +1,6 @@
 package dev.kepik.mobile.ui.sessions
 
+import dev.kepik.mobile.ui.session.sessionLocalized
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
@@ -10,19 +11,21 @@ import kotlinx.serialization.json.JsonPrimitive
  * documented `version` plus the older aliases and never invents a value.
  */
 fun daemonVersionLabel(info: JsonObject?): String {
-  if (info == null) return "Version unavailable"
+  if (info == null) return versionUnavailable()
   val version =
     info.text("version", "running_version", "repo_version", "daemon_version", "build", "app_version")
   val protocol = info.text("protocol", "protocol_version", "schema_version")
-  if (version == null && protocol == null) return "Version unavailable"
+  if (version == null && protocol == null) return versionUnavailable()
   val displayVersion =
     version?.let { value -> if (value.firstOrNull()?.isDigit() == true) "v$value" else value }
   return when {
-    displayVersion == null -> "protocol $protocol"
+    displayVersion == null -> sessionLocalized("protocol $protocol", "protocole $protocol")
     protocol == null -> displayVersion
-    else -> "$displayVersion · protocol $protocol"
+    else -> "$displayVersion · " + sessionLocalized("protocol $protocol", "protocole $protocol")
   }
 }
+
+private fun versionUnavailable(): String = sessionLocalized("Version unavailable", "Version indisponible")
 
 private fun JsonObject.text(vararg keys: String): String? {
   for (key in keys) {

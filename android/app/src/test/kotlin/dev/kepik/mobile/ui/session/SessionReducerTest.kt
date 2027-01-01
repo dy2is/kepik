@@ -24,6 +24,166 @@ class SessionReducerTest {
   private val reducer = SessionReducer()
 
   @Test
+  fun `same socket reattach preserves cutoff and repeated tail matches across reconnect`() {
+    val text = mapOf("event_id" to JsonPrimitive("e_s1_21"), "text" to JsonPrimitive("Hi"))
+    val start = event("turn_start", eventN = 20, turnId = "t")
+    val live = event("text", eventN = 21, turnId = "t", fields = text)
+    val tail = event("text", eventN = 21, journalN = 4, turnId = "t", fields = text)
+    val snapshot =
+      SessionSnapshot(
+        session = SessionSummary("s1", "/work", "Chat", "m", true, 4),
+        recoveryRequired = false,
+        replay = emptyList(),
+        liveTail = listOf(tail),
+        pendingGates = emptyList(),
+        attachedClients = 1,
+      )
+    val before = reducer.applyAll(SessionTranscript(), listOf(start, live))
+    val repeated = reducer.applySnapshot(before, snapshot)
+    val delayed = event("text", eventN = 19, turnId = "old", fields = mapOf("text" to JsonPrimitive("stale")))
+    assertEquals(20L, repeated.turnStartEventN)
+    assertEquals(before.items, reducer.apply(repeated, delayed).items)
+    val resumed = reducer.applySnapshot(reducer.onReconnect(repeated), snapshot)
+    val next = event("text", eventN = 22, turnId = "t", fields = mapOf("text" to JsonPrimitive("!")))
+    val state = reducer.applyAll(resumed, listOf(live, next, next))
+    assertEquals("Hi!", (state.items.single() as TranscriptItem.Assistant).text)
+  }
+
+  @Test
+  fun `turnless live notes get fresh keys after reconnect while journal notes dedupe`() {
+    val fields = mapOf("text" to JsonPrimitive("note"))
+    val durable = event("note", eventN = 3, journalN = 3, fields = fields)
+    val live = event("note", eventN = 5, fields = fields + ("event_id" to JsonPrimitive("e_s1_5")))
+    val first = reducer.applyAll(SessionTranscript(), listOf(durable, live, live))
+    val second = reducer.applyAll(reducer.onReconnect(first), listOf(durable, live, live))
+    assertEquals(3, second.items.size)
+    assertEquals(3, second.items.map { it.stableId() }.distinct().size)
+    assertEquals(3L, second.lastJournalN)
+  }
+
+  @Test
+  fun `replay echoes cannot discard a live delta or a distinct durable commit at the same number`() {
+    val start = event("turn_start", eventN = 9, journalN = 9, turnId = "t")
+    val delta = event("text", eventN = 8, turnId = "t", fields = mapOf("text" to JsonPrimitive("Hi")))
+    val next = event("text", eventN = 9, turnId = "t", fields = mapOf("text" to JsonPrimitive("!")))
+    val partial = reducer.applyAll(SessionTranscript(), listOf(start, delta, next, next))
+    assertEquals("Hi!", (partial.items.single() as TranscriptItem.Assistant).text)
+    assertEquals(setOf(8L, 9L), partial.seenEventNs)
+    assertEquals(setOf(9L), partial.seenJournalNs)
+
+    val live = event("phase", eventN = 10, turnId = "t")
+    val committed =
+      event("assistant", eventN = 10, journalN = 10, turnId = "t", fields = mapOf("text" to JsonPrimitive("Hi there!")))
+    val end = event("turn_end", eventN = 11, journalN = 11, turnId = "t")
+    val closed = reducer.applyAll(partial, listOf(live, committed, committed, end))
+    assertEquals("Hi there!", (closed.items.single() as TranscriptItem.Assistant).text)
+    assertTrue(closed.turnTerminal)
+    assertFalse(closed.streaming)
+    assertEquals(10L, closed.lastEventN)
+    assertEquals(11L, closed.lastJournalN)
+  }
+
+  private fun reasoning(n: Long, response: String, text: String, row: Long? = null) =
+    event(
+      "thinking",
+      eventN = n,
+      journalN = row,
+      turnId = "t",
+      fields =
+        mapOf(
+          "event_id" to JsonPrimitive("e_s1_$n"),
+          "summary" to JsonPrimitive(true),
+          "response_id" to JsonPrimitive(response),
+          "text" to JsonPrimitive(text),
+        ),
+    )
+
+  @Test
+  fun `daemon thinking fragments append per response and survive every disconnect once`() {
+    val start = event("turn_start", eventN = 4, turnId = "t")
+    val live =
+      listOf(
+        reasoning(5, "r1", "One "),
+        reasoning(6, "r1", "two "),
+        reasoning(7, "r1", "two "),
+        reasoning(8, "r1", "three"),
+        reasoning(10, "r2", "Four"),
+      )
+    // The journal names each group after its last fragment. Attach sends both copies.
+    val spool =
+      listOf(
+        reasoning(7, "r1", "One two two ", row = 20),
+        reasoning(8, "r1", "three", row = 21),
+        reasoning(10, "r2", "Four", row = 23),
+      )
+    val snapshot =
+      SessionSnapshot(
+        session = SessionSummary("s1", "/work", "Chat", "m", true, 23),
+        recoveryRequired = false,
+        replay = spool,
+        liveTail = spool,
+        pendingGates = emptyList(),
+        attachedClients = 1,
+      )
+    fun texts(state: SessionTranscript) = state.items.map { (it as TranscriptItem.Thinking).text }
+    assertEquals(
+      listOf("One two two three", "Four"),
+      texts(reducer.applyAll(SessionTranscript(), listOf(start) + live)),
+    )
+    for (cut in 0..live.size) {
+      // A fragment lost before the disconnect is repaired by its group.
+      for (lost in listOf(null, live[1])) {
+        val seen = reducer.applyAll(SessionTranscript(), listOf(start) + live.take(cut).filter { it != lost })
+        var state = reducer.applySnapshot(reducer.onReconnect(seen), snapshot)
+        state = reducer.applySnapshot(state, snapshot)
+        // A delayed broadcast is already covered by its group.
+        state = reducer.applyAll(state, listOf(live[3], reasoning(11, "r2", " five")))
+        assertEquals("Cut $cut", listOf("One two two three", "Four five"), texts(state))
+      }
+    }
+  }
+
+  @Test
+  fun `a journaled note claims its live copy once within the turn`() {
+    fun note(text: String) = mapOf("text" to JsonPrimitive(text))
+    val peer =
+      mapOf(
+        "from_name" to JsonPrimitive("Ada"),
+        "to_name" to JsonPrimitive("Bo"),
+        "text" to JsonPrimitive("Use v2"),
+      )
+    // Live frames name the turn, their journal rows do not.
+    val live =
+      listOf(
+        event("turn_start", eventN = 4, turnId = "t"),
+        event("note", eventN = 5, turnId = "t", fields = note("Retrying")),
+        event("subagent_message", eventN = 6, turnId = "t", fields = peer),
+      )
+    // The second "Retrying" row was written while the client was away.
+    val rows =
+      listOf(
+        event("note", eventN = 12, journalN = 12, fields = note("Retrying")),
+        event("subagent_message", eventN = 13, journalN = 13, fields = peer),
+        event("note", eventN = 14, journalN = 14, fields = note("Retrying")),
+      )
+    fun texts(state: SessionTranscript) = state.items.map { (it as TranscriptItem.Notice).text }
+    val seen = reducer.onReconnect(reducer.applyAll(SessionTranscript(), live))
+    val restored = reducer.applyAll(seen, rows + rows)
+    assertEquals(listOf("Retrying", "Ada \u2192 Bo: Use v2", "Retrying"), texts(restored))
+    // An unclaimed live note cannot hide the same note of a later turn.
+    val later =
+      reducer.applyAll(
+        restored,
+        listOf(
+          event("note", eventN = 7, turnId = "t", fields = note("Again")),
+          event("turn_start", eventN = 30, journalN = 30, turnId = "next"),
+          event("note", eventN = 31, journalN = 31, fields = note("Again")),
+        ),
+      )
+    assertEquals(listOf("Again", "Again"), texts(later).drop(3))
+  }
+
+  @Test
   fun `live user dedupes against its durable replay row`() {
     val live =
       event(
@@ -447,7 +607,7 @@ class SessionReducerTest {
   }
 
   @Test
-  fun `error notice keeps the exact daemon message`() {
+  fun `error notice explains the failure and keeps the exact daemon message as detail`() {
     val state =
       reducer.apply(
         SessionTranscript(),
@@ -463,7 +623,8 @@ class SessionReducerTest {
       )
 
     val notice = state.items.filterIsInstance<TranscriptItem.Notice>().single()
-    assertEquals("provider failed: quota exhausted", notice.text)
+    assertEquals("The service returned an error. Continue here to try again.", notice.text)
+    assertEquals("provider failed: quota exhausted", notice.detail)
     assertTrue(notice.error)
     assertFalse(state.running)
   }
@@ -752,7 +913,8 @@ class SessionReducerTest {
 
     assertEquals(1, state.subagents.size)
     assertEquals("Explorer", state.subagents[0].role)
-    assertEquals("Running grep", state.subagents[0].summary)
+    assertEquals("grep", state.subagents[0].lastTool)
+    assertEquals("Scan repo", state.subagents[0].summary)
     assertEquals(25_000L, state.context?.usedTokens)
     assertEquals(0.25f, state.context?.percent!!, 0.0001f)
     assertEquals(1, state.queuedItems.size)

@@ -20,11 +20,13 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import dev.kepik.mobile.data.AppSettings
@@ -38,6 +40,7 @@ import dev.kepik.mobile.data.ModelsCatalog
 import dev.kepik.mobile.data.PendingUpload
 import dev.kepik.mobile.data.ProviderStatusSnapshot
 import dev.kepik.mobile.data.uploadSelection
+import dev.kepik.mobile.ui.session.sessionLocalized
 import dev.kepik.mobile.ui.sessions.OnboardingRoute
 import dev.kepik.mobile.ui.sessions.SessionsViewModel
 import dev.kepik.mobile.ui.sessions.SettingsActions
@@ -96,6 +99,8 @@ private fun KepikWorkspaceRoot(
   val drawerState = rememberDrawerState(DrawerValue.Closed)
   val scope = rememberCoroutineScope()
   val context = LocalContext.current
+  // An upload or a queued message can outlive a language change.
+  val resources by rememberUpdatedState(LocalResources.current)
   val clipboard = LocalClipboard.current
 
   var activeSessionId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -122,6 +127,7 @@ private fun KepikWorkspaceRoot(
   var welcomeUploadJob by remember { mutableStateOf<Job?>(null) }
   var welcomeSending by remember { mutableStateOf(false) }
   var welcomeError by remember { mutableStateOf<String?>(null) }
+  val welcomeSender = remember(app) { WelcomeSender(app.client) }
 
   fun cancelWelcomeUpload() {
     welcomeUploadJob?.cancel()
@@ -135,11 +141,15 @@ private fun KepikWorkspaceRoot(
     selectedFolder = null
     welcomeAttachments = emptyList()
     welcomeError = null
+    welcomeSender.forget()
   }
 
   LaunchedEffect(pendingSessionId) {
     val targetSessionId = pendingSessionId?.trim()?.takeIf { it.isNotEmpty() } ?: return@LaunchedEffect
     cancelWelcomeUpload()
+    // Nothing may cover the conversation that the notification opens.
+    showSettings = false
+    scope.launch { drawerState.close() }
     activeSessionId = targetSessionId
     onConsumePendingSession()
   }
@@ -241,7 +251,7 @@ private fun KepikWorkspaceRoot(
         } catch (failure: Exception) {
           welcomeError =
             failure.message?.takeIf { it.isNotBlank() }
-              ?: context.getString(R.string.attachment_error_upload_failed)
+              ?: resources.getString(R.string.attachment_error_upload_failed)
         } finally {
           welcomeUploading = false
         }
@@ -266,24 +276,21 @@ private fun KepikWorkspaceRoot(
       welcomeSending = true
       welcomeError = null
       try {
-        val provider = selectedProvider?.trim()?.takeIf { it.isNotEmpty() }
-        val model = selectedModel?.trim()?.takeIf { it.isNotEmpty() }
-        val created =
-          if (provider != null && model != null) {
-            app.client.providersStart(provider = provider, model = model, cwd = folder).session
-          } else {
-            app.client.createSession(cwd = folder, model = model)
-          }
-        permissionOverride?.let { app.client.permissions(created.sessionId, it) }
-        app.client.queue(
-          sessionId = created.sessionId,
-          text = prompt,
-          attachments = stagedAttachments,
-        )
+        val createdId =
+          welcomeSender.send(
+            WelcomeMessage(
+              text = prompt,
+              attachments = stagedAttachments,
+              folder = folder,
+              provider = selectedProvider?.trim()?.takeIf { it.isNotEmpty() },
+              model = selectedModel?.trim()?.takeIf { it.isNotEmpty() },
+              permission = permissionOverride,
+            ),
+          )
         welcomeDraft = ""
         welcomeAttachments = emptyList()
         permissionOverride = null
-        activeSessionId = created.sessionId
+        activeSessionId = createdId
         sessionsViewModel.refresh()
       } catch (cancellation: CancellationException) {
         throw cancellation
@@ -293,12 +300,12 @@ private fun KepikWorkspaceRoot(
             failure is KepikException &&
               failure.code == KepikClient.CODE_EXPIRED &&
               KepikClient.isDefaultExpiredMessage(failure.message) ->
-              context.getString(R.string.error_queue_expired)
+              resources.getString(R.string.error_queue_expired)
             failure is KepikException && failure.code == KepikClient.CODE_NOT_CONNECTED ->
-              context.getString(R.string.connection_error_not_connected)
+              resources.getString(R.string.connection_error_not_connected)
             else ->
               failure.message?.takeIf { it.isNotBlank() }
-                ?: context.getString(R.string.connection_error_unreachable)
+                ?: resources.getString(R.string.connection_error_unreachable)
           }
       } finally {
         welcomeSending = false
@@ -329,7 +336,7 @@ private fun KepikWorkspaceRoot(
         onCopySessionId = { sid ->
           scope.launch {
             clipboard.setClipEntry(
-              ClipEntry(ClipData.newPlainText("Session ID", sid)),
+              ClipEntry(ClipData.newPlainText(sessionLocalized("Session ID", "Identifiant de la session"), sid)),
             )
           }
         },
@@ -369,6 +376,7 @@ private fun KepikWorkspaceRoot(
           errorMessage = welcomeError,
           onDraftChange = {
             welcomeDraft = it
+            welcomeSender.draftChanged(it)
             if (welcomeError != null) welcomeError = null
           },
           onSend = ::sendFromWelcome,
@@ -444,6 +452,7 @@ private fun KepikApp.settingsActions(): SettingsActions {
     setDisplayMode = { mode -> app.setDisplayMode(mode) },
     setColorStyle = { style -> app.setColorStyle(style) },
     setReduceMotion = { reduced -> app.setReduceMotion(reduced) },
+    setReasoningView = { view -> app.setReasoningView(view) },
     setNotifications = { enabled -> app.setNotifications(enabled) },
     reconnect = { url -> app.reconnect(url) },
     disconnect = { app.disconnect() },

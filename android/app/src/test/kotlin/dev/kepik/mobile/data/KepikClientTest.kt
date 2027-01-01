@@ -1,14 +1,21 @@
 package dev.kepik.mobile.data
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.plus
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestCoroutineScheduler
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.yield
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -100,6 +107,165 @@ class KepikClientTest {
 
   private fun request(text: String): JsonObject = WireJson.parseToJsonElement(text).jsonObject
 
+  private fun part(offset: Int, total: Int, data: String): JsonObject = buildJsonObject {
+    put("_kepik_part", offset)
+    put("total_bytes", total)
+    put("data", data)
+  }
+
+  @Test
+  fun replyPartsKeepHistoryPendingWhileEventsAndOtherRepliesArrive() = runTest {
+    val requests = Channel<Pair<WebSocket, JsonObject>>(Channel.UNLIMITED)
+    upgrade { socket, text -> requests.trySend(socket to request(text)) }
+    val logs = mutableListOf<String>()
+    val client = KepikClient(scope = backgroundScope, httpClient = httpClient, logger = { line, _ -> logs += line })
+    try {
+      client.connect(endpoint())
+      val event = async { client.events.first() }
+      val history = async { client.history("s_1") }
+      val (socket, frame) = requests.receive()
+      assertEquals(JsonPrimitive(true), frame["reply_parts"])
+      val first = """{"row":"été🌿"""
+      val last = """\nfin"}"""
+      val offset = first.encodeToByteArray().size
+      val total = offset + last.encodeToByteArray().size
+      socket.send(response(frame, part(0, total, first)))
+      socket.send("""{"session":"s_1","event":"text","text":"live"}""")
+      assertEquals("live", event.await().text)
+      val version = async { client.version() }
+      val (_, other) = requests.receive()
+      assertTrue("reply_parts" !in other)
+      socket.send(response(other, request("""{"protocol":"1"}""")))
+      assertEquals(JsonPrimitive("1"), version.await()["protocol"])
+      assertTrue(!history.isCompleted)
+      socket.send(response(frame, part(offset, total, last)))
+      assertEquals(request(first + last), history.await())
+      val thread = async { client.subagentThread("s_1", "child") }
+      val (_, child) = requests.receive()
+      assertEquals(JsonPrimitive(true), child["reply_parts"])
+      socket.send(response(child, request("""{"handle":"child"}""")))
+      assertEquals("child", thread.await().handle)
+      assertTrue(logs.isEmpty())
+    } finally {
+      client.disconnect()
+    }
+  }
+
+  @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+  @Test
+  fun onlyAnotherPartExtendsTheWaitForAnInterruptedHistory() = runTest {
+    val requests = Channel<Pair<WebSocket, JsonObject>>(Channel.UNLIMITED)
+    upgrade { socket, text -> requests.trySend(socket to request(text)) }
+    // Socket callbacks run on real OkHttp threads. Advance the part timer only after each receipt.
+    val clock = TestCoroutineScheduler()
+    val client = KepikClient(
+      scope = backgroundScope, httpClient = httpClient, logger = { _, _ -> },
+      partTimer = clock + StandardTestDispatcher(clock),
+    )
+    try {
+      client.connect(endpoint())
+      val history = async { runCatching { client.history("s_1") }.exceptionOrNull() }
+      val (socket, frame) = requests.receive()
+      suspend fun step(piece: String?) {
+        val seen = async { client.events.first() }
+        yield()
+        if (piece != null) socket.send(response(frame, part(if (piece == "{") 0 else 1, 3, piece)))
+        socket.send("""{"session":"s_1","event":"text","text":"live"}""")
+        seen.await()
+        clock.advanceTimeBy(16_000)
+        yield()
+      }
+      step("{")
+      step(" ")
+      assertTrue(!history.isCompleted)
+      step(null)
+      assertTrue(history.isCompleted)
+      assertEquals(KepikClient.CODE_DISCONNECTED, (history.await() as? KepikException)?.code)
+    } finally {
+      client.disconnect()
+    }
+  }
+
+  @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+  @Test
+  fun interruptedOrCorruptHistoryNeverResolvesAcrossConnections() = runTest {
+    upgrade { socket, text ->
+      socket.send(response(request(text), part(0, 2, "{")))
+      socket.close(1011, "interrupted")
+    }
+    upgrade { socket, text ->
+      socket.send(response(request(text), part(0, 2, "{")))
+      socket.send(response(request(text), part(0, 2, "}")))
+    }
+    for (malformed in listOf("""{"result":{"_kepik_part":""", "[]")) {
+      upgrade { socket, text ->
+        socket.send(response(request(text), part(0, 2, "{")))
+        socket.send(malformed)
+        // Even a valid final part cannot rescue a broken stream.
+        socket.send(response(request(text), part(1, 2, "}")))
+      }
+    }
+    upgrade { socket, text ->
+      socket.send(response(request(text), part(0, 2, "{")))
+      socket.send(response(request(text), part(1, 2, "}")))
+    }
+    // Keep the previous reconnect suspended while the newly opened socket
+    // sends a corrupt reply. Its close must still schedule the next reconnect.
+    val clock = TestCoroutineScheduler()
+    val client = KepikClient(
+      scope = backgroundScope + clock + StandardTestDispatcher(clock),
+      httpClient = httpClient,
+      logger = { _, _ -> },
+    )
+    try {
+      client.connect(endpoint())
+      repeat(4) {
+        val failure = runCatching { client.history("s_1") }.exceptionOrNull()
+        assertEquals(KepikClient.CODE_DISCONNECTED, (failure as? KepikException)?.code)
+        client.state.first { it == ConnectionState.Reconnecting }
+        clock.advanceTimeBy(Backoff.INITIAL_DELAY_MILLIS + 1)
+        withContext(Dispatchers.IO) {
+          withTimeout(5_000) { client.state.first { it == ConnectionState.Connected } }
+        }
+      }
+      assertEquals(request("{}"), client.history("s_1"))
+    } finally {
+      client.disconnect()
+      clock.runCurrent()
+    }
+  }
+
+  @Test
+  fun transcriptPagingUsesTheAdvertisedReplayProjectionAndExclusiveCursor() = runTest {
+    val frames = mutableListOf<JsonObject>()
+    upgrade { socket, text ->
+      val frame = request(text)
+      frames += frame
+      val result = if (frame["method"] == JsonPrimitive("attach")) {
+        request("""{"session":{"session_id":"s_1"},"history_replay":true}""")
+      } else {
+        request("""{"session_id":"s_1","replay":[],"before_event_n":20,"start_event_n":0,"has_earlier":false}""")
+      }
+      socket.send(response(frame, result))
+    }
+    val client = KepikClient(scope = backgroundScope, httpClient = httpClient, logger = { _, _ -> })
+    try {
+      client.connect(endpoint())
+      assertTrue(client.attach("s_1", 19).historyReplay)
+      assertEquals(JsonPrimitive(true), frames.first()["reply_parts"])
+      val page = client.historyReplay("s_1", 20, 200)
+      assertEquals(0, page["replay"]!!.jsonArray.size)
+      assertEquals(
+        request("""{"method":"history","session_id":"s_1","projection":"replay","before_event_n":20,"limit":200,"reply_parts":true}"""),
+        frames.last() - "req_id",
+      )
+      assertTrue(!parseSessionSnapshot(request("""{"history_replay":"true"}""")).historyReplay)
+      assertTrue(!parseSessionSnapshot(request("""{}""")).historyReplay)
+    } finally {
+      client.disconnect()
+    }
+  }
+
   @Test
   fun providerChatAttachesBeforeQueueAndOnlySendsStagedReferences() = runTest {
     val frames = mutableListOf<JsonObject>()
@@ -128,7 +294,7 @@ class KepikClientTest {
       assertEquals("YWJj", draft.single().previewBase64)
       val created = client.providersStart("openai", "vision")
       assertTrue(created.managedSpace)
-      client.queue(created.session.sessionId, "", draft)
+      client.queue(created.session.sessionId, "", draft, cqid = "c-1")
       assertEquals(
         listOf("upload_attachment", "providers", "attach", "queue"),
         frames.map { it["method"]!!.jsonPrimitive.content },
@@ -138,9 +304,25 @@ class KepikClientTest {
       assertEquals("start", frames[1]["op"]!!.jsonPrimitive.content)
       assertEquals("openai", frames[1]["provider"]!!.jsonPrimitive.content)
       assertEquals("s_1", frames[2]["session_id"]!!.jsonPrimitive.content)
+      assertEquals("c-1", frames.last()["cqid"]!!.jsonPrimitive.content)
       val ref = frames.last()["attachments"]!!.jsonArray.single().jsonObject
       assertEquals("af", ref["staged_id"]!!.jsonPrimitive.content)
       assertTrue(listOf("local_uri", "data_base64", "preview_base64", "staged_path").none { it in ref })
+    } finally {
+      client.disconnect()
+    }
+  }
+
+  @Test
+  fun aRepeatedMessageWhoseFirstCopyWasCancelledMustNotClearTheDraft() = runTest {
+    upgrade { socket, text ->
+      socket.send(response(request(text), request("""{"accepted":true,"delivery":"cancelled","qid":"q2"}""")))
+    }
+    val client = KepikClient(scope = backgroundScope, httpClient = httpClient, logger = { _, _ -> })
+    try {
+      client.connect(endpoint())
+      val failure = runCatching { client.queue("s_1", "Draft", cqid = "c-1") }.exceptionOrNull()
+      assertEquals("expired", (failure as? KepikException)?.code)
     } finally {
       client.disconnect()
     }
@@ -492,6 +674,58 @@ class KepikClientTest {
       val editReq = received.first { it["method"]!!.jsonPrimitive.content == "edit_turn" }
       assertEquals("turn_1", editReq["turn_id"]!!.jsonPrimitive.content)
       assertEquals("turn_2", editReq["latest_turn_id"]!!.jsonPrimitive.content)
+    } finally {
+      client.disconnect()
+    }
+  }
+
+  @Test
+  fun modelOverridesUseTheExactFrames() = runTest {
+    val received = Channel<JsonObject>(Channel.UNLIMITED)
+    upgrade { socket, text ->
+      val frame = request(text)
+      received.trySend(frame)
+      socket.send(
+        response(
+          frame,
+          request(
+            """{"connected":true,"provider":"custom-1","model":"org/m","row":{"id":"org/m","vision":true,
+              "overrides":{"vision":true},"reported":{"vision":false}},
+              "reasoning":{"supported":true,"choices":["default","max"]},
+              "composer":{"inputs":{"vision":{"value":true,"source":"person","sendable":false}}}}""",
+          ),
+        ),
+      )
+    }
+    val client = KepikClient(scope = backgroundScope, httpClient = httpClient, logger = { _, _ -> })
+    suspend fun sent(op: String): JsonObject {
+      while (true) {
+        val frame = received.receive()
+        if (frame["op"] == JsonPrimitive(op)) return frame
+      }
+    }
+    try {
+      client.connect(endpoint())
+      val patch = request("""{"vision":true,"reasoning_levels":null}""")
+      val result = client.providersSetModelOverride("custom-1", "org/m", patch)
+      assertEquals(
+        request("""{"method":"providers","op":"set_model_override","provider":"custom-1","model":"org/m","override":$patch}"""),
+        sent("set_model_override") - "req_id",
+      )
+      assertEquals("custom-1" to "org/m", result.provider to result.model)
+      assertEquals(false, result.row?.serviceFact(ModelFact.Vision))
+      val active = client.providersSetModelOverride("custom-1", "org/m", patch, sessionId = "s")
+      assertEquals(
+        request("""{"method":"providers","op":"set_model_override","provider":"custom-1","model":"org/m","override":$patch,"session_id":"s"}"""),
+        sent("set_model_override") - "req_id",
+      )
+      assertEquals(listOf("default", "max"), active.reasoning?.choices)
+      assertEquals(InputFact(true, FactSource.Person, false), active.composerInputs?.vision)
+
+      client.providersSaveCustom("p1", replace = false, hidden = emptyList(), key = null, overrides = mapOf("org/m" to patch))
+      assertEquals(request("""{"org/m":$patch}"""), sent("save_provider")["overrides"])
+      client.providersSaveCustom("p1", replace = false, hidden = emptyList(), key = null)
+      assertTrue("overrides" !in sent("save_provider"))
     } finally {
       client.disconnect()
     }

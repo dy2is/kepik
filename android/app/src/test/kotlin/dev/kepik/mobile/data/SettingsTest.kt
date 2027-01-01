@@ -56,6 +56,14 @@ class SettingsTest {
   }
 
   @Test
+  fun reasoningViewIsAutomaticUnlessTheSavedValueIsKnown() {
+    assertEquals(ReasoningView.Auto, AppSettings().reasoningView)
+    for (view in ReasoningView.entries) assertEquals(view, ReasoningView.fromWire(view.wire))
+    assertEquals(ReasoningView.Auto, ReasoningView.fromWire(null))
+    assertEquals(ReasoningView.Auto, ReasoningView.fromWire("sometimes"))
+  }
+
+  @Test
   fun themeModeWritesContractValues() {
     assertEquals("dynamic", ThemeMode.Dynamic.wire)
     assertEquals("seed", ThemeMode.Seed.wire)

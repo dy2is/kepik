@@ -91,6 +91,7 @@ class FakeKepikApi(
         ),
     )
   private val customPreviews = LinkedHashMap<String, Pair<ProviderPresetInfo, List<ProviderModelItem>>>()
+  private val modelOverrides = LinkedHashMap<String, Map<String, ModelOverride>>()
   private var liveEventN = SampleData.transcript.maxOfOrNull { it.eventN ?: 0L } ?: 0L
   private var syntheticSessionSeq = 0
   private var syntheticQueueSeq = 0
@@ -180,10 +181,24 @@ class FakeKepikApi(
     }
   }
 
+  override suspend fun historyReplay(sessionId: String, beforeEventN: Long, limit: Int): JsonObject {
+    delay(latencyMillis)
+    val start = (beforeEventN - limit).coerceAtLeast(0L)
+    val replay = SampleData.transcript.filter { (it.journalN ?: -1L) in start until beforeEventN }
+    return buildJsonObject {
+      put("session_id", sessionId)
+      put("before_event_n", beforeEventN)
+      put("start_event_n", start)
+      put("has_earlier", start > 0L)
+      put("replay", buildJsonArray { replay.forEach { add(it.payload) } })
+    }
+  }
+
   override suspend fun queue(
     sessionId: String,
     text: String,
     attachments: List<AttachmentItem>,
+    cqid: String?,
   ) {
     delay(latencyMillis)
     val running = sessionsById[sessionId]?.running == true
@@ -654,11 +669,12 @@ class FakeKepikApi(
           )
       }
     val withManual =
-      if (!manualModel.isNullOrBlank() && models.none { it.id == manualModel }) {
-        models + ProviderModelItem(manualModel, manualModel, manual = true)
-      } else {
-        models
-      }
+      (if (!manualModel.isNullOrBlank() && models.none { it.id == manualModel }) {
+          models + ProviderModelItem(manualModel, manualModel, manual = true)
+        } else {
+          models
+        })
+        .map { row -> modelOverrides[provider]?.get(row.id)?.let(row::withOverride) ?: row }
     return ProviderConnectResult(
       status = buildFakeProviderStatus(),
       models = withManual,
@@ -785,14 +801,33 @@ class FakeKepikApi(
     replace: Boolean,
     hidden: List<String>,
     key: String?,
+    overrides: Map<String, JsonObject>,
   ): ProviderStatusSnapshot {
     delay(latencyMillis)
     val entry = customPreviews.remove(previewId)
     if (entry != null) {
       val (preset, _) = entry
       customProviders[preset.id] = preset.copy(anonymous = key.isNullOrBlank() && preset.anonymous)
+      overrides.forEach { (model, patch) -> applyOverride(preset.id, model, patch) }
     }
     return buildFakeProviderStatus(notice = "Provider saved.")
+  }
+
+  override suspend fun providersSetModelOverride(
+    provider: String,
+    model: String,
+    patch: JsonObject,
+    sessionId: String?,
+  ): ModelOverrideResult {
+    applyOverride(provider, model, patch)
+    val row = providersConnect(provider).models.firstOrNull { it.id == model }
+    return ModelOverrideResult(buildFakeProviderStatus(), provider, model, row)
+  }
+
+  private fun applyOverride(provider: String, model: String, patch: JsonObject) {
+    val rows = modelOverrides[provider].orEmpty()
+    val next = (rows[model] ?: ModelOverride()).patched(patch)
+    modelOverrides[provider] = if (next.isEmpty) rows - model else rows + (model to next)
   }
 
   override suspend fun providersRemoveCustom(
@@ -801,6 +836,7 @@ class FakeKepikApi(
   ): ProviderStatusSnapshot {
     delay(latencyMillis)
     customProviders.remove(providerId)
+    modelOverrides.remove(providerId)
     return buildFakeProviderStatus(notice = "Provider removed.")
   }
 
@@ -828,6 +864,7 @@ class FakeKepikApi(
       presets = customProviders.values.toList() + builtInPresets,
       profiles = providerProfiles.toMap(),
       notice = notice,
+      overrides = modelOverrides.filterValues { it.isNotEmpty() },
     )
   }
 

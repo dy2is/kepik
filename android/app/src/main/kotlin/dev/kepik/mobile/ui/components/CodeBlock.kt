@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
@@ -80,42 +81,45 @@ fun CodeBlock(
         border = BorderStroke(0.5.dp, hairline),
     ) {
         Column {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 14.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = label,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = scheme.onSurfaceVariant,
-                    modifier = Modifier.weight(1f),
-                    maxLines = 1,
-                )
-                IconButton(
-                    onClick = {
-                        scope.launch {
-                            clipboard.setClipEntry(
-                                ClipEntry(ClipData.newPlainText(label, code)),
-                            )
-                            copied = true
-                        }
-                    },
-                    colors = IconButtonDefaults.iconButtonColors(
-                        contentColor = if (copied) {
-                            KepikTheme.colors.success
-                        } else {
-                            scheme.onSurfaceVariant
-                        },
-                    ),
-                    modifier = Modifier.semantics { contentDescription = copyLabel },
+            // The name and the button are not code: a selection that starts above must not copy them.
+            DisableSelection {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 14.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    KepikSymbol(
-                        glyph = if (copied) KepikIcons.CHECK else KepikIcons.COPY,
-                        contentDescription = null,
-                        size = 18.dp,
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = scheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                        maxLines = 1,
                     )
+                    IconButton(
+                        onClick = {
+                            scope.launch {
+                                clipboard.setClipEntry(
+                                    ClipEntry(ClipData.newPlainText(label, code)),
+                                )
+                                copied = true
+                            }
+                        },
+                        colors = IconButtonDefaults.iconButtonColors(
+                            contentColor = if (copied) {
+                                KepikTheme.colors.success
+                            } else {
+                                scheme.onSurfaceVariant
+                            },
+                        ),
+                        modifier = Modifier.semantics { contentDescription = copyLabel },
+                    ) {
+                        KepikSymbol(
+                            glyph = if (copied) KepikIcons.CHECK else KepikIcons.COPY,
+                            contentDescription = null,
+                            size = 18.dp,
+                        )
+                    }
                 }
             }
 

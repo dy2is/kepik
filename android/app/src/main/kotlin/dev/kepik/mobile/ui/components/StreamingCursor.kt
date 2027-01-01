@@ -21,10 +21,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
+import androidx.compose.runtime.State
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import dev.kepik.mobile.ui.theme.KepikTheme
@@ -36,9 +36,21 @@ import dev.kepik.mobile.ui.theme.rememberReducedMotion
  */
 @Composable
 fun StreamingCursor(modifier: Modifier = Modifier) {
-    val reducedMotion = rememberReducedMotion()
-    val transition = rememberInfiniteTransition(label = "streaming-cursor")
-    val animatedAlpha by transition.animateFloat(
+    // No transition at all under reduced motion: an idle one still wakes every frame.
+    val alpha = if (rememberReducedMotion()) null else rememberCursorAlpha()
+
+    Box(
+        modifier = modifier
+            .width(2.dp)
+            .height(16.dp)
+            .graphicsLayer { this.alpha = alpha?.value ?: 0.9f }
+            .background(MaterialTheme.colorScheme.primary, RoundedCornerShape(1.dp)),
+    )
+}
+
+@Composable
+private fun rememberCursorAlpha(): State<Float> =
+    rememberInfiniteTransition(label = "streaming-cursor").animateFloat(
         initialValue = 0.2f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(
@@ -47,17 +59,6 @@ fun StreamingCursor(modifier: Modifier = Modifier) {
         ),
         label = "streaming-cursor-alpha",
     )
-    val alpha = if (reducedMotion) 0.9f else animatedAlpha
-
-    Box(
-        modifier = modifier
-            .width(2.dp)
-            .height(16.dp)
-            .alpha(alpha)
-            .background(MaterialTheme.colorScheme.primary, RoundedCornerShape(1.dp)),
-    )
-}
-
 @Preview(name = "StreamingCursor · light", showBackground = true, widthDp = 360)
 @Composable
 fun StreamingCursorLightPreview() {

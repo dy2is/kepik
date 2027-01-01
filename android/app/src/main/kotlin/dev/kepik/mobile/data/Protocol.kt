@@ -144,6 +144,20 @@ data class ReasoningState(
   val levels: List<String> = emptyList(),
   val effort: String? = null,
   val `override`: String = "default",
+  /** Exact list to offer, in order. Null when an older daemon does not send it. */
+  val choices: List<String>? = null,
+  val field: String? = null,
+  /** `verified`, `reported`, `standard` or `manual`. */
+  val origin: String? = null,
+  /** Level the service uses when nothing is sent, if it says so. */
+  val serviceDefault: String? = null,
+  /** The person may set levels by hand for this model. */
+  val configurable: Boolean = false,
+  val model: String? = null,
+  val provider: String? = null,
+  val composerInputs: ComposerInputs? = null,
+  val row: ProviderModelItem? = null,
+  val reasoningProtocol: String? = null,
 )
 
 /** Session-scoped permission posture from `attach.permissions` or `permissions` RPC. */
@@ -182,6 +196,8 @@ data class SubagentItem(
   val name: String? = null,
   val childSessionId: String? = null,
   val objective: String? = null,
+  /** Raw name of the last tool it used. */
+  val lastTool: String? = null,
 )
 
 /** Staged or committed file/image attachment on a turn or draft. */
@@ -193,7 +209,7 @@ data class AttachmentItem(
   val stagedPath: String? = null,
   val mediaType: String = "application/octet-stream",
   val sizeBytes: Long = 0L,
-  val isImage: Boolean = false,
+  val isImage: Boolean = mediaType.startsWith("image/", ignoreCase = true),
   val textPreview: String? = null,
   val localUri: String? = null,
   val previewBase64: String? = null,
@@ -269,6 +285,8 @@ data class ProviderStatusSnapshot(
   val presets: List<ProviderPresetInfo> = emptyList(),
   val profiles: Map<String, ProviderProfilePool> = emptyMap(),
   val notice: String? = null,
+  /** Facts set by hand, by provider ID then exact model ID. */
+  val overrides: Map<String, Map<String, ModelOverride>> = emptyMap(),
 ) {
   fun allProviders(): List<ProviderPresetInfo> {
     val builtIns =
@@ -298,25 +316,12 @@ data class ProviderStatusSnapshot(
   }
 
   fun connectedSources(): List<Pair<String, String>> = buildList {
-    if (defaultAvailable) add("" to (defaultModel?.takeIf { it.isNotBlank() } ?: "Default"))
+    if (defaultAvailable) add("" to (defaultModel?.takeIf { it.isNotBlank() } ?: clientText("Default", "Par défaut")))
     allProviders().forEach { p ->
       if (isProviderConnected(p.id)) add(p.id to p.label)
     }
   }
 }
-
-/** One model returned by `providers` (`op: "connect"` or `"preview_provider"`). */
-data class ProviderModelItem(
-  val id: String,
-  val label: String = id,
-  val contextLength: Long? = null,
-  val maxOutputTokens: Long? = null,
-  val vision: Boolean = false,
-  val reasoning: Boolean = false,
-  val tools: Boolean = false,
-  val chat: Boolean = true,
-  val manual: Boolean = false,
-)
 
 /** Response from `providers` (`op: "connect"`). */
 data class ProviderConnectResult(
@@ -385,6 +390,13 @@ data class SessionSnapshot(
   val context: ContextUsageState? = null,
   val queue: List<QueueItem> = emptyList(),
   val provider: String? = null,
+  val historyReplay: Boolean = false,
+  /** Last journal row at attach time. Null when an older peer does not report it. */
+  val journalEnd: Long? = null,
+  /** What the current model accepts. Null when an older daemon does not send it. */
+  val composerInputs: ComposerInputs? = null,
+  /** Remaining wait on the current turn, separate from journal retries. */
+  val activeRetry: JsonObject? = null,
 )
 
 /**
@@ -616,6 +628,16 @@ fun parseReasoningState(element: JsonElement?): ReasoningState? {
     levels = levels,
     effort = effort,
     `override` = overrideValue,
+    choices = obj.arrayOrNull("choices")?.stringList(),
+    field = obj.stringOrNull("field"),
+    origin = obj.stringOrNull("origin"),
+    serviceDefault = obj.stringOrNull("default"),
+    configurable = obj.booleanOrNull("configurable") ?: false,
+    composerInputs = parseComposerInputs(obj["composer"]),
+    row = parseProviderModelItem(obj["row"], obj.booleanOrNull("configurable")),
+    reasoningProtocol = obj.stringOrNull("reasoning_protocol"),
+    model = obj.stringOrNull("model"),
+    provider = obj.stringOrNull("provider"),
   )
 }
 
@@ -735,6 +757,10 @@ fun parseSessionSnapshot(result: JsonObject, fallbackSessionId: String = ""): Se
     context = parseContextUsageState(result["context"]),
     queue = parseQueueList(result["queue"]),
     provider = result.stringOrNull("provider", "custom_provider_id"),
+    historyReplay = result["history_replay"] == JsonPrimitive(true),
+    journalEnd = (result["session"] as? JsonObject)?.longOrNull("last_event_n", "last_event"),
+    composerInputs = parseComposerInputs(result["composer"]),
+    activeRetry = result["active_retry"] as? JsonObject,
   )
 }
 
@@ -825,22 +851,6 @@ private fun parseProviderPresetInfo(element: JsonElement?): ProviderPresetInfo? 
   )
 }
 
-private fun parseProviderModelItem(element: JsonElement?): ProviderModelItem? {
-  val obj = element as? JsonObject ?: return null
-  val id = obj.stringOrNull("id")?.takeIf { it.isNotBlank() } ?: return null
-  return ProviderModelItem(
-    id = id,
-    label = obj.stringOrNull("label", "name")?.takeIf { it.isNotBlank() } ?: id,
-    contextLength = obj.longOrNull("context_length", "max_input_tokens", "context_window"),
-    maxOutputTokens = obj.longOrNull("max_output_tokens"),
-    vision = obj.booleanOrNull("vision") ?: false,
-    reasoning = obj.booleanOrNull("reasoning") ?: false,
-    tools = obj.booleanOrNull("tools") ?: false,
-    chat = obj.booleanOrNull("chat") ?: true,
-    manual = obj.booleanOrNull("manual") ?: false,
-  )
-}
-
 fun parseProviderStatusSnapshot(element: JsonElement?): ProviderStatusSnapshot {
   val obj = element as? JsonObject ?: return ProviderStatusSnapshot()
   val profilesObj = obj["profiles"] as? JsonObject
@@ -871,14 +881,20 @@ fun parseProviderStatusSnapshot(element: JsonElement?): ProviderStatusSnapshot {
     presets = obj.arrayOrNull("presets")?.mapNotNull(::parseProviderPresetInfo).orEmpty(),
     profiles = profiles,
     notice = obj.stringOrNull("notice"),
+    overrides = parseModelOverrides(obj["overrides"]),
   )
+}
+
+private fun JsonObject.providerModels(vararg keys: String): List<ProviderModelItem> {
+  val configurable = booleanOrNull("reasoning_configurable")
+  return arrayOrNull(*keys)?.mapNotNull { parseProviderModelItem(it, configurable) }.orEmpty()
 }
 
 fun parseProviderConnectResult(element: JsonElement?): ProviderConnectResult {
   val obj = element as? JsonObject ?: return ProviderConnectResult(ProviderStatusSnapshot())
   return ProviderConnectResult(
     status = parseProviderStatusSnapshot(obj),
-    models = obj.arrayOrNull("models")?.mapNotNull(::parseProviderModelItem).orEmpty(),
+    models = obj.providerModels("models"),
     partial = obj.booleanOrNull("partial") ?: false,
     notice = obj.stringOrNull("notice"),
   )
@@ -888,7 +904,7 @@ fun parseCustomProviderPreview(element: JsonElement?): CustomProviderPreview {
   val obj = element as? JsonObject ?: return CustomProviderPreview(previewId = "")
   return CustomProviderPreview(
     previewId = obj.stringOrNull("preview_id") ?: "",
-    models = obj.arrayOrNull("preview_models", "models")?.mapNotNull(::parseProviderModelItem).orEmpty(),
+    models = obj.providerModels("preview_models", "models"),
     partial = obj.booleanOrNull("partial") ?: false,
     origin = obj.stringOrNull("origin"),
     replace = obj.booleanOrNull("replace") ?: false,

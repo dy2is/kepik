@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -51,14 +52,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -83,6 +82,7 @@ import dev.kepik.mobile.data.ConnectionState
 import dev.kepik.mobile.data.KepikApi
 import dev.kepik.mobile.data.ModelsCatalog
 import dev.kepik.mobile.data.PendingUpload
+import dev.kepik.mobile.data.ModelOverrideResult
 import dev.kepik.mobile.data.ProviderStatusSnapshot
 import dev.kepik.mobile.data.SubagentItem
 import dev.kepik.mobile.data.formatContextPercent
@@ -95,6 +95,7 @@ import dev.kepik.mobile.ui.session.SessionViewModel
 import dev.kepik.mobile.ui.session.TranscriptEntry
 import dev.kepik.mobile.ui.session.TranscriptItem
 import dev.kepik.mobile.ui.session.groupTranscriptEntries
+import dev.kepik.mobile.ui.session.stableId
 import dev.kepik.mobile.ui.sessions.isManagedConversationPath
 import dev.kepik.mobile.ui.sessions.projectName
 import dev.kepik.mobile.ui.theme.KepikMotion
@@ -144,6 +145,7 @@ data class WorkspaceSessionActions(
   val onSetGlobalPermissions: ((Boolean?, Boolean?) -> Unit)? = null,
   val onSwitchToFullAccess: () -> Unit = { onSelectPermissionMode("full_access") },
   val onReportProblem: () -> Unit = {},
+  val onModelFactsChanged: (ModelOverrideResult) -> Unit = {},
 )
 
 // ---------------------------------------------------------------------------
@@ -422,7 +424,7 @@ fun ActiveSessionWorkspace(
         onCopySessionId = {
           scope.launch {
             clipboard.setClipEntry(
-              ClipEntry(ClipData.newPlainText("Session ID", sessionId)),
+              ClipEntry(ClipData.newPlainText(workspaceLocalizedText("Session ID", "Identifiant de la session"), sessionId)),
             )
           }
         },
@@ -432,8 +434,7 @@ fun ActiveSessionWorkspace(
         onEditTurn = viewModel::editTurn,
         onForkTurn = { turnId ->
           scope.launch {
-            runCatching { viewModel.forkAtTurn(turnId) }
-              .onSuccess { forked -> onOpenSession(forked.sessionId) }
+            viewModel.forkAtTurn(turnId)?.let { forked -> onOpenSession(forked.sessionId) }
           }
         },
         onOverrideRefusal = viewModel::overrideRefusal,
@@ -449,6 +450,7 @@ fun ActiveSessionWorkspace(
         onLoadAttachmentPreview = { relPath -> viewModel.loadAttachmentPreview(relPath) },
         onLoadProvidersAndCapabilities = viewModel::loadProvidersAndCapabilities,
         onSwitchProviderModel = viewModel::switchProviderModel,
+        onModelFactsChanged = viewModel::onModelFactsChanged,
         onResumeTurn = viewModel::resumeTurn,
         onArmOperatorNote = viewModel::armOperatorNote,
         onCancelOperatorNote = viewModel::cancelOperatorNote,
@@ -502,7 +504,7 @@ fun ActiveSessionWorkspaceContent(
   var showPlusSheet by rememberSaveable { mutableStateOf(false) }
   var actionTarget by remember { mutableStateOf<MessageActionTarget?>(null) }
   var editingTurn by remember { mutableStateOf<Pair<String, String>?>(null) }
-  var selectedSubagent by remember { mutableStateOf<SubagentItem?>(null) }
+  var selectedSubagent by remember(state.sessionId) { mutableStateOf<SubagentItem?>(null) }
   var statusOverride by remember(state.providerStatus) { mutableStateOf(state.providerStatus) }
 
   var previewTarget by remember { mutableStateOf<AttachmentItem?>(null) }
@@ -562,6 +564,8 @@ fun ActiveSessionWorkspaceContent(
         onStatusUpdated = { updated -> statusOverride = updated },
         onDismiss = { showModelSheet = false },
         onReloadLegacyModels = actions.onLoadModelsAndSettings,
+        onModelFactsChanged = actions.onModelFactsChanged,
+        sessionId = state.sessionId,
       )
     } else {
       ModelReasoningSheet(
@@ -697,8 +701,11 @@ fun ActiveSessionWorkspaceContent(
     )
   }
 
-  selectedSubagent?.let { agent ->
+  selectedSubagent?.let { selected ->
     if (client != null) {
+      val agent = state.transcript.subagents.firstOrNull {
+        it.handle == selected.handle && it.childSessionId == selected.childSessionId
+      } ?: selected
       SubagentThreadSheet(
         client = client,
         parentSessionId = state.sessionId,
@@ -802,6 +809,7 @@ fun ActiveSessionWorkspaceContent(
       selectedModel = currentModel,
       running = state.transcript.running,
       sending = state.sending,
+      interrupting = state.interrupting,
       connected = state.connected,
       loading = state.loading,
       reducedMotion = reducedMotion,
@@ -809,6 +817,7 @@ fun ActiveSessionWorkspaceContent(
       uploadingAttachments = state.uploadingAttachments,
       onRemoveAttachment = actions.onRemoveAttachment,
       onPreviewAttachment = ::openAttachmentPreview,
+      inputs = state.transcript.composerInputs,
       canResumeTurn = state.transcript.canResumeTurn,
       onResumeTurn = actions.onResumeTurn,
       operatorNoteArmed = state.operatorNoteArmed,
@@ -1097,47 +1106,25 @@ private fun SessionTranscriptViewport(
       (items.lastOrNull { it is TranscriptItem.Notice && it.error } as? TranscriptItem.Notice)?.id
     }
   val hasSubagents = state.transcript.subagents.isNotEmpty()
+  val retry = state.transcript.providerRetry
+  val empty = entries.isEmpty() && !hasSubagents && retry == null
 
-  var stickyFollow by remember { mutableStateOf(true) }
-  var initialScrollDone by remember { mutableStateOf(false) }
-
-  val isAtBottom by remember {
-    derivedStateOf {
-      val info = listState.layoutInfo
-      if (info.totalItemsCount == 0) return@derivedStateOf true
-      val lastVisibleIndex = info.visibleItemsInfo.lastOrNull()?.index ?: 0
-      !listState.canScrollForward || lastVisibleIndex >= info.totalItemsCount - 2
-    }
-  }
-  val showJumpPill = !isAtBottom && entries.isNotEmpty()
-
-  LaunchedEffect(listState) {
-    snapshotFlow { listState.isScrollInProgress to isAtBottom }.collect { (scrolling, atBottom) ->
-      if (scrolling && !atBottom) {
-        stickyFollow = false
-      } else if (!scrolling && atBottom) {
-        stickyFollow = true
-      }
-    }
-  }
-
-  val lastAssistant = items.lastOrNull() as? TranscriptItem.Assistant
-  val streamingLength = lastAssistant?.takeIf { it.streaming }?.text?.length ?: 0
-
-  LaunchedEffect(entries.size, streamingLength, hasSubagents) {
-    if (entries.isEmpty() && !hasSubagents) return@LaunchedEffect
-    val targetIndex = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
-    if (!initialScrollDone) {
-      listState.scrollToItem(targetIndex)
-      initialScrollDone = true
-    } else if (stickyFollow) {
-      listState.animateScrollToItem(targetIndex)
-    }
-  }
-
-  Box(modifier = modifier) {
+  val reasoningDisplay = LocalReasoningDisplay.current
+  val last = items.lastOrNull()
+  val follow =
+    rememberTranscriptFollow(
+      listState = listState,
+      rows =
+        entries.size + (if (hasSubagents) 1 else 0) + (if (retry != null) 1 else 0) +
+          (if (state.hasEarlier && !empty) 1 else 0),
+      streamedLength =
+        streamedLength(last, last?.let { reasoningDisplay.folds.choice(it.stableId()) }, reasoningDisplay.view),
+      reducedMotion = reducedMotion,
+    )
+  val showJumpPill = !follow.atEnd && entries.isNotEmpty()
+  Column(modifier = modifier, horizontalAlignment = Alignment.CenterHorizontally) {
     when {
-      state.loading && entries.isEmpty() -> {
+      state.loading && empty -> {
         Box(
           modifier = Modifier.fillMaxSize(),
           contentAlignment = Alignment.Center,
@@ -1149,7 +1136,7 @@ private fun SessionTranscriptViewport(
           )
         }
       }
-      entries.isEmpty() && !hasSubagents -> {
+      empty -> {
         Box(
           modifier = Modifier.fillMaxSize().padding(horizontal = 32.dp),
           contentAlignment = Alignment.Center,
@@ -1177,7 +1164,7 @@ private fun SessionTranscriptViewport(
       else -> {
         LazyColumn(
           state = listState,
-          modifier = Modifier.fillMaxSize(),
+          modifier = Modifier.weight(1f).widthIn(max = 680.dp).fillMaxWidth(),
           contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
           verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
@@ -1250,6 +1237,10 @@ private fun SessionTranscriptViewport(
                       item = item,
                       reducedMotion = reducedMotion,
                       modifier = rowModifier,
+                      holdOpen = !follow.following,
+                      onToggled = { open ->
+                        if (open && !item.live) scope.launch { follow.pauseForReading() }
+                      },
                     )
                   is TranscriptItem.Tool ->
                     ToolActivityRow(
@@ -1276,8 +1267,15 @@ private fun SessionTranscriptViewport(
                 sessionId = state.sessionId,
                 subagents = state.transcript.subagents,
                 onSelectSubagent = onSelectSubagent,
+                reducedMotion = reducedMotion,
                 modifier = if (reducedMotion) Modifier else Modifier.animateItem(),
               )
+            }
+          }
+
+          if (retry != null) {
+            item(key = "provider-retry") {
+              ProviderRetryRow(retry, modifier = if (reducedMotion) Modifier else Modifier.animateItem())
             }
           }
 
@@ -1294,16 +1292,15 @@ private fun SessionTranscriptViewport(
       exit =
         if (reducedMotion) ExitTransition.None
         else fadeOut(KepikMotion.fastEffects()) + scaleOut(KepikMotion.fastSpatial(), targetScale = 0.88f),
-      modifier =
-        Modifier.align(Alignment.BottomCenter)
-          .padding(bottom = 10.dp),
+      modifier = Modifier.padding(vertical = 4.dp),
     ) {
       Surface(
         onClick = {
-          stickyFollow = true
+          follow.resume()
           scope.launch {
             val targetIndex = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
-            listState.animateScrollToItem(targetIndex)
+            if (reducedMotion) listState.scrollToItem(targetIndex)
+            else listState.animateScrollToItem(targetIndex)
           }
         },
         shape = CircleShape,

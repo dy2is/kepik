@@ -48,6 +48,19 @@ enum class DisplayThemeMode(val wire: String) {
   }
 }
 
+/** When reasoning is unfolded, unless the person chose otherwise on that message. */
+enum class ReasoningView(val wire: String) {
+  /** Open while the model thinks, folded once it answers or uses a tool. */
+  Auto("auto"),
+  Open("open"),
+  Folded("folded");
+
+  companion object {
+    fun fromWire(value: String?): ReasoningView =
+      entries.firstOrNull { it.wire == value?.trim()?.lowercase() } ?: Auto
+  }
+}
+
 /** Everything the settings screen persists. */
 data class AppSettings(
   val serverUrl: String = DEFAULT_SERVER_URL,
@@ -59,6 +72,7 @@ data class AppSettings(
   val notifications: Boolean = true,
   val pinnedSessions: Set<String> = emptySet(),
   val recentUrls: List<String> = emptyList(),
+  val reasoningView: ReasoningView = ReasoningView.Auto,
 )
 
 internal fun togglePinnedInSet(current: Set<String>, sessionId: String): Set<String> {
@@ -120,6 +134,7 @@ class SettingsStore(context: Context) {
           notifications = preferences[Keys.Notifications] ?: true,
           pinnedSessions = preferences[Keys.PinnedSessions] ?: emptySet(),
           recentUrls = decodeRecentUrls(preferences[Keys.RecentUrls]),
+          reasoningView = ReasoningView.fromWire(preferences[Keys.ReasoningView]),
         )
       }
 
@@ -137,6 +152,7 @@ class SettingsStore(context: Context) {
     notifications: Boolean? = null,
     pinnedSessions: Set<String>? = null,
     recentUrls: List<String>? = null,
+    reasoningView: ReasoningView? = null,
   ) {
     dataStore.edit { preferences ->
       if (serverUrl != null) {
@@ -149,6 +165,7 @@ class SettingsStore(context: Context) {
       if (reduceMotion != null) preferences[Keys.ReduceMotion] = reduceMotion
       if (notifications != null) preferences[Keys.Notifications] = notifications
       if (pinnedSessions != null) preferences[Keys.PinnedSessions] = pinnedSessions
+      if (reasoningView != null) preferences[Keys.ReasoningView] = reasoningView.wire
       if (recentUrls != null) {
         preferences[Keys.RecentUrls] = encodeRecentUrls(recentUrls.take(MAX_RECENT_URLS))
       }
@@ -186,6 +203,7 @@ class SettingsStore(context: Context) {
     val Notifications = booleanPreferencesKey("notifications")
     val PinnedSessions = stringSetPreferencesKey("pinned_sessions")
     val RecentUrls = stringPreferencesKey("recent_urls")
+    val ReasoningView = stringPreferencesKey("reasoning_view")
   }
 
   companion object {

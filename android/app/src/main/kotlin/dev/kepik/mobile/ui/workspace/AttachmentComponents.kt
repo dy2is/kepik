@@ -188,7 +188,7 @@ suspend fun readAttachmentFromUri(context: Context, uri: Uri): DecodedUploadPayl
 fun ComposerAttachmentStrip(
   attachments: List<AttachmentItem>,
   uploading: Boolean,
-  onRemove: (String) -> Unit,
+  onRemove: ((String) -> Unit)?,
   onPreview: (AttachmentItem) -> Unit,
   modifier: Modifier = Modifier,
 ) {
@@ -201,16 +201,17 @@ fun ComposerAttachmentStrip(
     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
   ) {
     items(attachments, key = { it.id }) { item ->
+      val remove = onRemove?.let { action -> { action(item.id) } }
       if (item.isImage) {
         ComposerImageCard(
           item = item,
-          onRemove = { onRemove(item.id) },
+          onRemove = remove,
           onPreview = { onPreview(item) },
         )
       } else {
         ComposerDocumentCard(
           item = item,
-          onRemove = { onRemove(item.id) },
+          onRemove = remove,
           onPreview = { onPreview(item) },
         )
       }
@@ -235,7 +236,7 @@ fun ComposerAttachmentStrip(
 @Composable
 private fun ComposerImageCard(
   item: AttachmentItem,
-  onRemove: () -> Unit,
+  onRemove: (() -> Unit)?,
   onPreview: () -> Unit,
 ) {
   val colors = MaterialTheme.colorScheme
@@ -287,7 +288,7 @@ private fun ComposerImageCard(
 @Composable
 private fun ComposerDocumentCard(
   item: AttachmentItem,
-  onRemove: () -> Unit,
+  onRemove: (() -> Unit)?,
   onPreview: () -> Unit,
 ) {
   val colors = MaterialTheme.colorScheme
@@ -367,9 +368,10 @@ private fun ComposerDocumentCard(
 
 @Composable
 private fun AttachmentRemoveBadge(
-  onClick: () -> Unit,
+  onClick: (() -> Unit)?,
   modifier: Modifier = Modifier,
 ) {
+  if (onClick == null) return
   val colors = MaterialTheme.colorScheme
   Surface(
     shape = CircleShape,

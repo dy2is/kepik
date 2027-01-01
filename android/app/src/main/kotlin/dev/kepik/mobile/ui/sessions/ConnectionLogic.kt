@@ -1,6 +1,7 @@
 package dev.kepik.mobile.ui.sessions
 
 import dev.kepik.mobile.data.ConnectionState
+import dev.kepik.mobile.ui.session.sessionLocalized
 
 /** URL used by the "Use a local daemon" shortcut (reachable over USB with `adb reverse`). */
 const val LOCAL_DAEMON_URL: String = "ws://127.0.0.1:8791/"
@@ -12,11 +13,11 @@ const val LOCAL_DAEMON_URL: String = "ws://127.0.0.1:8791/"
  */
 fun validateServerUrl(raw: String): String? {
   val trimmed = raw.trim()
-  if (trimmed.isEmpty()) return "Enter the daemon URL."
+  if (trimmed.isEmpty()) return sessionLocalized("Enter the daemon URL.", "Saisissez l’adresse du démon.")
   if (trimmed.contains("://")) {
     val scheme = trimmed.substringBefore("://").lowercase()
-    if (scheme != "ws" && scheme != "wss") return "Use a ws:// or wss:// URL."
-    if (trimmed.substringAfter("://").isBlank()) return "Add the daemon host after the scheme."
+    if (scheme != "ws" && scheme != "wss") return sessionLocalized("Use a ws:// or wss:// URL.", "Utilisez une adresse ws:// ou wss://.")
+    if (trimmed.substringAfter("://").isBlank()) return sessionLocalized("Add the daemon host after the scheme.", "Ajoutez le nom de la machine après ws:// ou wss://.")
   }
   return null
 }
@@ -40,6 +41,13 @@ fun connectionSummary(state: ConnectionState): String =
     ConnectionState.Reconnecting -> "The connection dropped; retrying with backoff."
     ConnectionState.Failed -> "The endpoint could not be used."
   }
+
+/** A readable sentence around the raw [cause] of a failed connection. */
+fun unreachableDaemon(cause: String?): String {
+  val short = cause?.trim()?.takeIf { it.isNotEmpty() }?.let { if (it.length <= 160) it else it.take(160) + "…" }
+  return if (short == null) sessionLocalized("Could not reach the daemon.", "Impossible de joindre le démon.")
+  else sessionLocalized("Could not reach the daemon ($short).", "Impossible de joindre le démon ($short).")
+}
 
 /** True while the client is working on a connection (including automatic retries). */
 fun isConnectionInFlight(state: ConnectionState): Boolean =

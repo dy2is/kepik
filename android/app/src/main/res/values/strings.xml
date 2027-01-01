@@ -31,7 +31,6 @@
     <string name="onboarding_use_local">Use local emulator daemon</string>
     <string name="onboarding_privacy_note">Sessions stay on your machine.</string>
     <string name="onboarding_connected_title">Paired</string>
-    <string name="onboarding_error_invalid_url">Enter a valid ws:// or wss:// daemon address.</string>
     <string name="onboarding_error_unreachable">Could not reach the daemon.</string>
 
     <!-- Sessions -->
@@ -145,8 +144,12 @@
     <string name="settings_reading_pc_theme">Reading your PC theme…</string>
     <string name="settings_accent_label">Accent</string>
     <string name="settings_section_notifications">Notifications</string>
-    <string name="settings_notifications_title">Completion notifications</string>
-    <string name="settings_notifications_desc">Tell me when a turn finishes while the app is in the background.</string>
+    <string name="settings_notifications_title">Conversation notifications</string>
+    <string name="settings_notifications_desc">Tell me when a turn finishes, or when Kepik waits for an approval or an answer, while the app is in the background. This works for the conversation opened last, as long as Android keeps Kepik connected.</string>
+    <string name="notification_finished_channel">Turn finished</string>
+    <string name="notification_finished_channel_desc">Kepik finished a turn on your PC.</string>
+    <string name="notification_waiting_channel">Waiting for you</string>
+    <string name="notification_waiting_channel_desc">Kepik needs an approval or an answer to go on.</string>
     <string name="settings_section_server">Server</string>
     <string name="settings_server_label">Kepik server</string>
     <string name="settings_version_reading">Reading…</string>
@@ -156,9 +159,9 @@
 
     <!-- Connection & Diagnostics -->
     <string name="connection_idle">Idle</string>
-    <string name="connection_connecting">Linking</string>
+    <string name="connection_connecting">Connecting</string>
     <string name="connection_connected">Live</string>
-    <string name="connection_reconnecting">Retry</string>
+    <string name="connection_reconnecting">Reconnecting</string>
     <string name="connection_failed">Offline</string>
     <string name="connection_sheet_title">Connection</string>
     <string name="connection_diagnostics_latency">Latency</string>
@@ -210,6 +213,15 @@
     <string name="tool_verb_exec">Run command</string>
     <string name="tool_verb_plan">Update plan</string>
     <string name="tool_verb_skill">Load skill</string>
+    <string name="tool_verb_ask">Question</string>
+    <string name="tool_verb_spawn">Sub-agent</string>
+    <string name="tool_verb_wait">Wait for reports</string>
+    <string name="tool_verb_mcp">External tool</string>
+    <string name="tool_verb_mcp_install">Install an external tool</string>
+    <string name="tool_verb_fetch">Read a web page</string>
+    <string name="tool_verb_computer">Use the computer</string>
+    <string name="tool_verb_mcp_search">Search external tools</string>
+    <string name="tool_verb_message">Message between agents</string>
     <string name="tool_status_running">Running</string>
     <string name="tool_status_ok">Succeeded</string>
     <string name="tool_status_failed">Failed</string>
@@ -217,6 +229,8 @@
     <string name="tool_status_stopped">Stopped</string>
     <string name="tool_status_timeout">Timed out</string>
     <string name="subagent_badge">Sub-agent</string>
+    <string name="subagent_last_tool">Last tool: %1$s</string>
+    <string name="subagent_status_unknown">Status unknown</string>
     <string name="gate_allow_once">Allow once</string>
     <string name="gate_always_allow_scope">Always allow (%1$s)</string>
     <string name="context_usage_label">Context</string>
@@ -245,6 +259,7 @@
     <string name="providers_custom_url_label">API base URL</string>
     <string name="providers_custom_url_placeholder">https://api.example.com/v1</string>
     <string name="providers_custom_format_label">Catalog format</string>
+    <string name="providers_custom_key_label">API key (optional)</string>
     <string name="providers_custom_manual_label">Manual model IDs (optional, comma-separated)</string>
     <string name="providers_custom_preview">Preview models</string>
     <string name="providers_custom_save">Save provider</string>
@@ -252,7 +267,7 @@
     <string name="providers_reload">Reload models</string>
     <string name="providers_search_hint">Search providers or models…</string>
     <string name="providers_mobile_opt_in_hint">Enable KEPIK_MOBILE_PROVIDERS=1 on your PC daemon to manage all providers.</string>
-    <string name="reasoning_off">Off</string>
+    <string name="reasoning_off">Decided by the model</string>
 
     <!-- Attachments & Desktop-identical + menu -->
     <string name="plus_menu_title">Add to conversation</string>
@@ -300,4 +315,76 @@
     <string name="settings_reduce_motion_desc">Use instant transitions instead of springs.</string>
     <string name="settings_tools_section">Tools &amp; MCP</string>
     <string name="settings_mcp_none">No MCP servers active</string>
+
+    <!-- Reasoning display -->
+    <string name="reasoning_done_timed">Reasoned for %1$s</string>
+    <string name="reasoning_summary">Reasoning summary</string>
+    <string name="reasoning_summary_timed">Reasoning summary · %1$s</string>
+    <string name="reasoning_unfold">Show the reasoning</string>
+    <string name="reasoning_fold">Fold the reasoning</string>
+    <string name="state_expanded">Expanded</string>
+    <string name="state_collapsed">Folded</string>
+    <string name="settings_reasoning_view">Reasoning in conversations</string>
+    <string name="settings_reasoning_auto">Automatic</string>
+    <string name="settings_reasoning_open">Always open</string>
+    <string name="settings_reasoning_folded">Always folded</string>
+    <string name="settings_reasoning_auto_desc">Open while the model thinks, folded when the answer or a tool starts.</string>
+    <string name="settings_reasoning_open_desc">Stays open after the answer.</string>
+    <string name="settings_reasoning_folded_desc">Tap the title to read it.</string>
+
+    <!-- Reasoning levels -->
+    <string name="reasoning_none">No reasoning</string>
+    <string name="reasoning_minimal">Minimal</string>
+    <string name="reasoning_xhigh">Very high</string>
+    <string name="reasoning_on">On</string>
+    <string name="reasoning_auto_help">Auto sends no level: the model decides.</string>
+    <string name="reasoning_auto_help_default">Auto sends no level: this model uses “%1$s”.</string>
+    <string name="reasoning_auto_help_sent">On Auto, Kepik asks for “%1$s”.</string>
+    <string name="reasoning_origin_verified">Levels checked for this model.</string>
+    <string name="reasoning_origin_reported">Levels listed by the service.</string>
+    <string name="reasoning_origin_standard">The service says this model reasons but lists no levels. These are the usual ones.</string>
+    <string name="reasoning_origin_manual">Levels set by you.</string>
+    <string name="reasoning_unknown_levels">The service does not say which reasoning levels this model accepts.</string>
+    <string name="reasoning_no_levels">This model has no reasoning level to choose.</string>
+    <string name="reasoning_set_levels">Set reasoning levels…</string>
+
+    <!-- Model details -->
+    <string name="model_details_title">Model details</string>
+    <string name="model_details_open">Details of %1$s</string>
+    <string name="model_details_note">Choosing “Yes” cannot make a service accept something it does not support.</string>
+    <string name="model_details_missing">This model is not in the service\'s list. Your choices are still saved.</string>
+    <string name="model_details_inputs">What it accepts</string>
+    <string name="model_details_abilities">What it can do</string>
+    <string name="model_fact_images">Images</string>
+    <string name="model_fact_video">Video</string>
+    <string name="model_fact_audio">Audio</string>
+    <string name="model_fact_files">PDF files</string>
+    <string name="model_fact_tools">Tools</string>
+    <string name="model_fact_reasoning">Reasoning</string>
+    <string name="model_fact_auto">Auto</string>
+    <string name="model_fact_auto_service">Auto (service: %1$s)</string>
+    <string name="model_fact_auto_field">Auto (%1$s)</string>
+    <string name="model_fact_yes">Yes</string>
+    <string name="model_fact_no">No</string>
+    <string name="model_fact_word_yes">yes</string>
+    <string name="model_fact_word_no">no</string>
+    <string name="model_fact_choice">%1$s: %2$s</string>
+    <string name="model_fact_set_by_you">Set by you</string>
+    <string name="model_fact_reported">Reported by the service</string>
+    <string name="model_fact_not_reported">Not reported</string>
+    <string name="model_fact_usual_levels">Usual levels, not listed by the service</string>
+    <string name="model_native_reasoning">This service sets the available reasoning levels.</string>
+    <string name="model_levels_title">Reasoning levels</string>
+    <string name="model_advanced">Advanced</string>
+    <string name="model_field_help">Change this only if the service documents another field.</string>
+    <string name="model_field_resets">If a field cannot send your levels, choosing it puts them back on Auto.</string>
+    <string name="model_field_title">Request field for the level</string>
+
+    <!-- Attachments the current model cannot use -->
+    <string name="notice_images_refused">You marked this model as unable to read images. Kepik will refuse this message. Change it in the model\'s details or remove the image.</string>
+    <string name="notice_images_unsupported">The service says this model cannot read images.</string>
+    <string name="notice_images_not_sendable">This connection cannot send images.</string>
+    <string name="notice_video_name_only">Only the name and size of the video will be sent.</string>
+    <string name="notice_audio_name_only">Only the name and size of the audio will be sent.</string>
+    <string name="notice_file_name_only">Only the name and size of the file will be sent.</string>
 </resources>

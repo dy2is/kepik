@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -14,6 +15,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.BottomSheetDefaults
@@ -34,6 +36,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -49,19 +52,21 @@ import dev.kepik.mobile.data.SubagentThreadSnapshot
 import dev.kepik.mobile.ui.components.KepikIcons
 import dev.kepik.mobile.ui.components.KepikSymbol
 import dev.kepik.mobile.ui.components.SubagentAvatar
-import dev.kepik.mobile.ui.session.MarkdownParser
 import dev.kepik.mobile.ui.session.MarkdownText
+import dev.kepik.mobile.ui.session.SelectableMarkdown
 import dev.kepik.mobile.ui.session.SessionReducer
 import dev.kepik.mobile.ui.session.SessionTranscript
 import dev.kepik.mobile.ui.session.ToolOutcome
 import dev.kepik.mobile.ui.session.TranscriptEntry
 import dev.kepik.mobile.ui.session.TranscriptItem
 import dev.kepik.mobile.ui.session.groupTranscriptEntries
+import dev.kepik.mobile.ui.session.stableId
 import dev.kepik.mobile.ui.theme.KepikShapes
 import dev.kepik.mobile.ui.theme.KepikTheme
 import dev.kepik.mobile.ui.theme.rememberReducedMotion
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /**
  * Live subagent inspection modal bottom sheet polling `subagent_thread` incrementally.
@@ -118,6 +123,7 @@ fun SubagentThreadSheet(
       currentTranscript = reducer.applyAll(currentTranscript, snapshot.replay)
       currentTranscript = reducer.applyAll(currentTranscript, snapshot.liveTail)
       currentTranscript = currentTranscript.copy(running = snapshot.running && !snapshot.finished)
+      if (!currentTranscript.running) currentTranscript = reducer.endWork(currentTranscript)
       transcript = currentTranscript
       loading = false
       error = null
@@ -144,6 +150,7 @@ fun SubagentThreadSheet(
       loading = loading,
       error = error,
       onRefresh = { refreshTrigger += 1 },
+      finished = lastSnapshot?.finished == true,
       modifier = Modifier.navigationBarsPadding(),
     )
   }
@@ -161,41 +168,21 @@ fun SubagentThreadSheetContent(
   error: String?,
   onRefresh: () -> Unit,
   modifier: Modifier = Modifier,
+  finished: Boolean = false,
 ) {
   val colors = MaterialTheme.colorScheme
   val isDark = colors.surface.luminance() < 0.5f
   val reducedMotion = rememberReducedMotion()
   val entries = remember(transcript.items) { groupTranscriptEntries(transcript.items) }
 
-  val effectiveStatus =
-    if (transcript.running) "running" else subagent.status
-  val outcome = classifySubagentStatus(effectiveStatus)
-  val (statusBg, statusFg, statusLabel) =
+  val outcome = classifySubagentStatus(subagent.status, finished)
+  val statusLabel = subagentStatusLabel(outcome)
+  val (statusBg, statusFg) =
     when (outcome) {
-      ToolOutcome.Running ->
-        Triple(
-          colors.primaryContainer,
-          colors.onPrimaryContainer,
-          stringResource(R.string.tool_status_running),
-        )
-      ToolOutcome.Failed ->
-        Triple(
-          colors.errorContainer,
-          colors.onErrorContainer,
-          stringResource(R.string.tool_status_failed),
-        )
-      ToolOutcome.Stopped ->
-        Triple(
-          colors.surfaceContainerHighest,
-          colors.onSurfaceVariant,
-          stringResource(R.string.tool_status_stopped),
-        )
-      else ->
-        Triple(
-          colors.secondaryContainer,
-          colors.onSecondaryContainer,
-          stringResource(R.string.tool_status_ok),
-        )
+      ToolOutcome.Running -> colors.primaryContainer to colors.onPrimaryContainer
+      ToolOutcome.Failed -> colors.errorContainer to colors.onErrorContainer
+      ToolOutcome.Ok -> colors.secondaryContainer to colors.onSecondaryContainer
+      else -> colors.surfaceContainerHighest to colors.onSurfaceVariant
     }
 
   Column(
@@ -323,7 +310,20 @@ fun SubagentThreadSheetContent(
       }
 
       else -> {
+        val listState = rememberLazyListState()
+        val scope = rememberCoroutineScope()
+        val display = LocalReasoningDisplay.current
+        val last = transcript.items.lastOrNull()
+        val follow =
+          rememberTranscriptFollow(
+            listState = listState,
+            rows = entries.size,
+            streamedLength =
+              streamedLength(last, last?.let { display.folds.choice(it.stableId()) }, display.view),
+            reducedMotion = reducedMotion,
+          )
         LazyColumn(
+          state = listState,
           modifier = Modifier.fillMaxWidth().heightIn(max = 480.dp),
           contentPadding = PaddingValues(horizontal = 20.dp, vertical = 6.dp),
           verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -342,48 +342,33 @@ fun SubagentThreadSheetContent(
 
                   is TranscriptItem.Assistant -> {
                     if (item.text.isNotBlank()) {
-                      MarkdownText(
-                        blocks = remember(item.id, item.text) { MarkdownParser.parse(item.text) },
-                        color = colors.onSurface,
-                        streamingCursor = item.streaming,
-                      )
+                      val blocks = rememberMarkdown(item.id, item.text, item.streaming)
+                      SelectableMarkdown(blocks) {
+                        MarkdownText(
+                          blocks = blocks,
+                          color = colors.onSurface,
+                          streamingCursor = item.streaming,
+                        )
+                      }
                     }
                   }
 
                   is TranscriptItem.Thinking -> {
-                    ThinkingDisclosureRow(item = item, reducedMotion = reducedMotion)
+                    ThinkingDisclosureRow(
+                      item = item,
+                      reducedMotion = reducedMotion,
+                      holdOpen = !follow.following,
+                      onToggled = { open ->
+                        if (open && !item.live) scope.launch { follow.pauseForReading() }
+                      },
+                    )
                   }
 
                   is TranscriptItem.Tool -> {
                     ToolActivityRow(item = item, reducedMotion = reducedMotion)
                   }
 
-                  is TranscriptItem.Notice -> {
-                    Surface(
-                      shape = RoundedCornerShape(14.dp),
-                      color =
-                        if (item.error) colors.errorContainer else colors.surfaceContainerHigh,
-                      contentColor =
-                        if (item.error) colors.onErrorContainer else colors.onSurfaceVariant,
-                      modifier = Modifier.fillMaxWidth(),
-                    ) {
-                      Row(
-                        modifier = Modifier.fillMaxWidth().padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                      ) {
-                        KepikSymbol(
-                          glyph = if (item.error) KepikIcons.WARNING else KepikIcons.INFO,
-                          contentDescription = null,
-                          size = 16.dp,
-                        )
-                        Text(
-                          text = item.text,
-                          style = MaterialTheme.typography.bodySmall,
-                        )
-                      }
-                    }
-                  }
+                  is TranscriptItem.Notice -> NoticeRow(item)
 
                   is TranscriptItem.Gate -> {
                     // Gates are resolved on the parent session dock.
@@ -393,23 +378,9 @@ fun SubagentThreadSheetContent(
               }
             }
           }
+          item(key = "bottom-anchor") { Spacer(Modifier.height(2.dp)) }
         }
       }
     }
   }
 }
-
-private fun classifySubagentStatus(status: String): ToolOutcome =
-  when (status.trim().lowercase()) {
-    "running",
-    "active",
-    "pending",
-    "started" -> ToolOutcome.Running
-    "failed",
-    "error" -> ToolOutcome.Failed
-    "stopped",
-    "cancelled",
-    "canceled",
-    "interrupted" -> ToolOutcome.Stopped
-    else -> ToolOutcome.Ok
-  }

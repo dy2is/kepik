@@ -145,6 +145,21 @@ class MarkdownParserTest {
   }
 
   @Test
+  fun escapedPipesKeepTheNextCellAndTheLastCharacter() {
+    val source = """| a\|b | time |
+      |---|---|
+      | a\|b | 2 s |
+      c | d\|
+      x\\| 3 s"""
+    val table = MarkdownParser.parse(source).single() as MarkdownBlock.Table
+    assertEquals(listOf(InlineSpan.Plain("a|b")), table.headers[0])
+    assertEquals(listOf(InlineSpan.Plain("a|b")), table.rows[0][0])
+    assertEquals(listOf(InlineSpan.Plain("2 s")), table.rows[0][1])
+    assertEquals(listOf(InlineSpan.Plain("d|")), table.rows[1][1])
+    assertEquals(listOf(InlineSpan.Plain("3 s")), table.rows[2][1])
+  }
+
+  @Test
   fun `system tokens are stripped into inline code`() {
     val blocks = MarkdownParser.parse("The stream emitted <system_token> here.")
     val paragraph = blocks.single() as MarkdownBlock.Paragraph
@@ -241,12 +256,10 @@ class MarkdownParserTest {
         "val y = 2\n```\n\n> Quoted line",
       )
     var text = ""
-    var blocks = emptyList<MarkdownBlock>()
+    val parser = MarkdownParser.Streaming()
     for (chunk in chunks) {
-      val prevText = text
       text += chunk
-      blocks = MarkdownParser.parseIncremental(text, prevText, blocks)
-      assertEquals(MarkdownParser.parse(text), blocks)
+      assertEquals(MarkdownParser.parse(text), parser.update(text))
     }
   }
 }

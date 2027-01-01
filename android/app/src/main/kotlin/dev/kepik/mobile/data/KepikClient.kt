@@ -5,6 +5,7 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -22,6 +23,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -67,10 +69,15 @@ interface KepikApi {
 
   suspend fun history(sessionId: String, start: Long? = null, limit: Int? = null): JsonObject
 
+  /** Public transcript rows only, when attach advertised history_replay. */
+  suspend fun historyReplay(sessionId: String, beforeEventN: Long, limit: Int): JsonObject
+
+  /** The daemon runs a message once per [cqid], however often it is sent. */
   suspend fun queue(
     sessionId: String,
     text: String,
     attachments: List<AttachmentItem> = emptyList(),
+    cqid: String? = null,
   )
 
   suspend fun uploadAttachment(
@@ -174,7 +181,17 @@ interface KepikApi {
     replace: Boolean = false,
     hidden: List<String> = emptyList(),
     key: String? = null,
+    /** Patches by model ID, with the keys of [providersSetModelOverride]. */
+    overrides: Map<String, JsonObject> = emptyMap(),
   ): ProviderStatusSnapshot
+
+  /** Applies a [ModelOverride.patchTo] patch. An absent key stays, `null` returns it to Auto. */
+  suspend fun providersSetModelOverride(
+    provider: String,
+    model: String,
+    patch: JsonObject,
+    sessionId: String? = null,
+  ): ModelOverrideResult
 
   suspend fun providersRemoveCustom(providerId: String, revision: String): ProviderStatusSnapshot
 
@@ -217,16 +234,19 @@ data class Backoff(val attempt: Int = 0) {
  * Requests are flat JSON objects correlated by an exact `req_id`; responses are
  * settled on a per-request [CompletableDeferred], so out-of-order replies are
  * fine. Any frame with an `event` field is published on [events]. A malformed
- * frame is logged and skipped; it never breaks the socket loop.
+ * frame is skipped unless it could interrupt a multipart reply.
  *
  * Reconnection uses [Backoff] and only runs while [connect] was called and
- * [disconnect] was not. The app is expected to re-attach with
- * `since_event_n = last seen eventN` after [state] returns to [ConnectionState.Connected].
+ * [disconnect] was not. On [ConnectionState.Connected], re-attach with the last
+ * durable `journal_n` as `since_event_n`. Omit the cursor until a durable row arrives.
  */
 class KepikClient(
   private val scope: CoroutineScope,
   private val httpClient: OkHttpClient = defaultHttpClient(),
   private val logger: (String, Throwable?) -> Unit = { message, error -> Log.w(TAG, message, error) },
+  private val partTimer: CoroutineContext = Dispatchers.IO,
+  /** Called with the result of every [attach], whoever asked for it. */
+  private val onSnapshot: (SessionSnapshot) -> Unit = {},
 ) : KepikApi {
 
   private val mutableState = MutableStateFlow(ConnectionState.Idle)
@@ -269,7 +289,7 @@ class KepikClient(
   /** The open attempt the caller of [connect] is awaiting. */
   @Volatile private var pendingOpen: CompletableDeferred<Unit>? = null
 
-  private var reconnectJob: Job? = null
+  @Volatile private var reconnectJob: Job? = null
 
   override suspend fun connect(url: String) =
     connectMutex.withLock {
@@ -282,7 +302,7 @@ class KepikClient(
       reconnectJob?.cancel()
       reconnectJob = null
       backoff = Backoff()
-      failPending(KepikException(CODE_DISCONNECTED, "Reconnecting to $normalized"))
+      failPending(KepikException(CODE_DISCONNECTED, clientText("Reconnecting to $normalized", "Reconnexion à $normalized")))
 
       // Retire the previous socket and invalidate in-flight reconnects.
       val epoch =
@@ -293,7 +313,7 @@ class KepikClient(
           socket = null
           sendSocket = null
           pendingOpen?.completeExceptionally(
-            KepikException(CODE_DISCONNECTED, "Superseded by a new connection")
+            KepikException(CODE_DISCONNECTED, clientText("Superseded by a new connection", "Remplacée par une nouvelle connexion"))
           )
           pendingOpen = null
           connectionEpoch
@@ -338,12 +358,12 @@ class KepikClient(
       socket = null
       sendSocket = null
       pendingOpen?.completeExceptionally(
-        KepikException(CODE_DISCONNECTED, "Disconnected from the Kepik daemon")
+        KepikException(CODE_DISCONNECTED, clientText("Disconnected from the Kepik daemon", "Déconnecté du démon Kepik"))
       )
       pendingOpen = null
       closing?.close(CLOSE_NORMAL, "client disconnect")
     }
-    failPending(KepikException(CODE_DISCONNECTED, "Disconnected from the Kepik daemon"))
+    failPending(KepikException(CODE_DISCONNECTED, clientText("Disconnected from the Kepik daemon", "Déconnecté du démon Kepik")))
     mutableLatencyMs.value = null
     mutableState.value = ConnectionState.Idle
   }
@@ -362,7 +382,7 @@ class KepikClient(
     }
     val result = request(METHOD_NEW, params)
     return parseSessionSummary(result["session"] ?: result)
-      ?: throw KepikException(CODE_PROTOCOL, "Daemon returned an invalid session from $METHOD_NEW")
+      ?: throw KepikException(CODE_PROTOCOL, unreadableAnswer())
   }
 
   override suspend fun attach(sessionId: String, sinceEventN: Long?): SessionSnapshot {
@@ -370,7 +390,7 @@ class KepikClient(
       put("session_id", sessionId)
       if (sinceEventN != null) put("since_event_n", sinceEventN)
     }
-    return parseSessionSnapshot(request(METHOD_ATTACH, params), fallbackSessionId = sessionId)
+    return parseSessionSnapshot(request(METHOD_ATTACH, params), fallbackSessionId = sessionId).also(onSnapshot)
   }
 
   override suspend fun history(sessionId: String, start: Long?, limit: Int?): JsonObject {
@@ -382,22 +402,36 @@ class KepikClient(
     return request(METHOD_HISTORY, params)
   }
 
+  override suspend fun historyReplay(sessionId: String, beforeEventN: Long, limit: Int): JsonObject =
+    request(
+      METHOD_HISTORY,
+      buildJsonObject {
+        put("session_id", sessionId)
+        put("projection", "replay")
+        put("before_event_n", beforeEventN)
+        put("limit", limit)
+      },
+    )
+
   override suspend fun queue(
     sessionId: String,
     text: String,
     attachments: List<AttachmentItem>,
+    cqid: String?,
   ) {
     val params = buildJsonObject {
       put("session_id", sessionId)
       put("text", text)
+      if (cqid != null) put("cqid", cqid)
       if (attachments.isNotEmpty()) {
         put("attachments", buildJsonArray { attachments.forEach { add(it.toWireJson()) } })
       }
     }
     val result = request(METHOD_QUEUE, params)
     // Admission into the queue is acknowledged even if immediate promotion
-    // failed. Do not clear the text or attachments in that case.
-    if (result.stringOrNull("delivery") == "expired") {
+    // failed. Do not clear the text or attachments in that case. The same
+    // goes for a message sent again after its first copy was cancelled.
+    if (result.stringOrNull("delivery") in listOf("expired", "cancelled")) {
       val qid = result.stringOrNull("qid")
       val item = result.arrayOrNull("queue")
         ?.filterIsInstance<JsonObject>()
@@ -431,7 +465,7 @@ class KepikClient(
     return parseAttachmentItem(result)
       ?: throw KepikException(
         CODE_PROTOCOL,
-        "Daemon returned an invalid attachment from $METHOD_UPLOAD_ATTACHMENT",
+        unreadableAnswer(),
       )
   }
 
@@ -447,7 +481,7 @@ class KepikClient(
     return parseAttachmentPreviewResult(result)
       ?: throw KepikException(
         CODE_PROTOCOL,
-        "Daemon returned an invalid preview from $METHOD_ATTACHMENT_PREVIEW",
+        unreadableAnswer(),
       )
   }
 
@@ -560,7 +594,7 @@ class KepikClient(
         },
       )
     return parseSessionSummary(result["session"] ?: result)
-      ?: throw KepikException(CODE_PROTOCOL, "Daemon returned an invalid session from $METHOD_FORK_AT_TURN")
+      ?: throw KepikException(CODE_PROTOCOL, unreadableAnswer())
   }
 
   override suspend fun editTurn(
@@ -681,7 +715,7 @@ class KepikClient(
       parseSessionSummary(result["session"] ?: result)
         ?: throw KepikException(
           CODE_PROTOCOL,
-          "Daemon returned an invalid session from $METHOD_PROVIDERS start",
+          unreadableAnswer(),
         )
     val managed = result.booleanOrNull("managed_space") ?: session.managedSpace
     // Unlike "new", provider setup runs outside the socket's attachment loop.
@@ -802,6 +836,7 @@ class KepikClient(
     replace: Boolean,
     hidden: List<String>,
     key: String?,
+    overrides: Map<String, JsonObject>,
   ): ProviderStatusSnapshot {
     val params = buildJsonObject {
       put("op", "save_provider")
@@ -811,8 +846,25 @@ class KepikClient(
         put("hidden", buildJsonArray { hidden.forEach { add(JsonPrimitive(it)) } })
       }
       if (!key.isNullOrBlank()) put("key", key)
+      if (overrides.isNotEmpty()) put("overrides", JsonObject(overrides))
     }
     return parseProviderStatusSnapshot(request(METHOD_PROVIDERS, params))
+  }
+
+  override suspend fun providersSetModelOverride(
+    provider: String,
+    model: String,
+    patch: JsonObject,
+    sessionId: String?,
+  ): ModelOverrideResult {
+    val params = buildJsonObject {
+      put("op", "set_model_override")
+      if (!sessionId.isNullOrBlank()) put("session_id", sessionId)
+      put("provider", provider)
+      put("model", model)
+      put("override", patch)
+    }
+    return parseModelOverrideResult(request(METHOD_PROVIDERS, params), provider, model)
   }
 
   override suspend fun providersRemoveCustom(
@@ -837,7 +889,7 @@ class KepikClient(
   // -------------------------------------------------------------------------
 
   private suspend fun request(method: String, params: JsonObject = JsonObject(emptyMap())): JsonObject {
-    val socket = sendSocket ?: throw KepikException(CODE_NOT_CONNECTED, "Not connected to the Kepik daemon")
+    val socket = sendSocket ?: throw KepikException(CODE_NOT_CONNECTED, clientText("Not connected to the Kepik daemon", "Non connecté au démon Kepik"))
     val reqId = "kepik-${requestCounter.incrementAndGet()}"
     val deferred = CompletableDeferred<JsonObject>()
     pending[reqId] = deferred
@@ -845,6 +897,9 @@ class KepikClient(
       put("req_id", reqId)
       put("method", method)
       for ((key, value) in params) put(key, value)
+      if (method == METHOD_ATTACH || method == METHOD_HISTORY || method == METHOD_SUBAGENT_THREAD) {
+        put("reply_parts", true)
+      }
     }
     val sent =
       try {
@@ -854,7 +909,7 @@ class KepikClient(
       }
     if (!sent) {
       pending.remove(reqId)
-      throw KepikException(CODE_TRANSPORT, "The connection dropped before $method could be sent")
+      throw KepikException(CODE_TRANSPORT, clientText("The connection dropped before the request could be sent", "La connexion a été coupée avant l’envoi de la demande"))
     }
     return try {
       deferred.await()
@@ -935,6 +990,7 @@ class KepikClient(
   private fun handleDisconnect(generation: Int, reason: String) {
     synchronized(socketLock) {
       if (generation != socketGeneration) return
+      socketGeneration += 1
       sendSocket = null
       socket = null
     }
@@ -943,14 +999,16 @@ class KepikClient(
       mutableState.value = ConnectionState.Idle
       return
     }
-    mutableState.value = ConnectionState.Reconnecting
     scheduleReconnect()
+    mutableState.value = ConnectionState.Reconnecting
   }
 
   private inner class SocketListener(
     private val generation: Int,
     private val opened: CompletableDeferred<Unit>,
   ) : WebSocketListener() {
+    private val parts = ReplyParts()
+    private var partTimeout: Job? = null
 
     override fun onOpen(webSocket: WebSocket, response: Response) {
       val accepted =
@@ -958,6 +1016,9 @@ class KepikClient(
           if (generation != socketGeneration) {
             false
           } else {
+            // This socket may close before the previous reconnect coroutine
+            // resumes from opened.await(). The next drop needs its own retry.
+            reconnectJob = null
             sendSocket = webSocket
             true
           }
@@ -973,7 +1034,41 @@ class KepikClient(
 
     override fun onMessage(webSocket: WebSocket, text: String) {
       if (generation != socketGeneration) return
-      handleFrame(text)
+      val envelope = try {
+        val parser = if (parts.isPending) Json else WireJson
+        parser.parseToJsonElement(text) as? JsonObject
+      } catch (_: IllegalArgumentException) {
+        null
+      }
+      if (envelope == null && !parts.isPending) {
+        logger("dropping malformed frame", null)
+        return
+      }
+      val ready = try {
+        parts.push(requireNotNull(envelope))
+      } catch (_: IllegalArgumentException) {
+        partTimeout?.cancel()
+        handleDisconnect(generation, unreadableAnswer())
+        webSocket.cancel()
+        return
+      }
+      if (ready == null) {
+        // Only a valid part extends the wait. Other replies and live events do not.
+        partTimeout?.cancel()
+        partTimeout = scope.launch(partTimer) {
+          delay(PART_TIMEOUT_MS)
+          if (generation == socketGeneration) {
+            handleDisconnect(generation, clientText("The reply stopped arriving.", "La réponse a été interrompue."))
+            webSocket.cancel()
+          }
+        }
+        return
+      }
+      if (!parts.isPending) {
+        partTimeout?.cancel()
+        partTimeout = null
+      }
+      if (generation == socketGeneration) handleFrame(ready)
     }
 
     override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -981,15 +1076,18 @@ class KepikClient(
     }
 
     override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+      partTimeout?.cancel()
       if (generation != socketGeneration) return
-      val detail = if (reason.isBlank()) "closed by daemon ($code)" else "closed by daemon ($code: $reason)"
-      handleDisconnect(generation, detail)
+      val detail = if (reason.isBlank()) "$code" else "$code: $reason"
+      handleDisconnect(generation, clientText("Connection closed by the daemon ($detail)", "Connexion fermée par le démon ($detail)"))
     }
 
     override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+      partTimeout?.cancel()
       if (generation != socketGeneration) return
       opened.completeExceptionally(t)
-      handleDisconnect(generation, t.message ?: t.toString())
+      val cause = t.message ?: t.toString()
+      handleDisconnect(generation, clientText("The connection dropped ($cause)", "La connexion a été coupée ($cause)"))
     }
   }
 
@@ -997,12 +1095,12 @@ class KepikClient(
   // Frame dispatch
   // -------------------------------------------------------------------------
 
-  private fun handleFrame(text: String) {
+  private fun handleFrame(envelope: JsonObject) {
     val frame =
       try {
-        parseServerFrame(text)
-      } catch (failure: Throwable) {
-        logger("dropping malformed frame: ${text.take(LOG_FRAME_LIMIT)}", failure)
+        parseServerFrame(envelope)
+      } catch (_: IllegalArgumentException) {
+        logger("dropping malformed frame", null)
         return
       }
     frame.event?.let { mutableEvents.tryEmit(it) }
@@ -1013,11 +1111,11 @@ class KepikClient(
         deferred == null -> logger("dropping response for unknown req_id $reqId", null)
         frame.error != null -> deferred.completeExceptionally(frame.error)
         frame.result != null -> deferred.complete(frame.result)
-        else -> deferred.completeExceptionally(KepikException(CODE_PROTOCOL, "Response for $reqId carried no result"))
+        else -> deferred.completeExceptionally(KepikException(CODE_PROTOCOL, unreadableAnswer()))
       }
     }
     if (frame.event == null && reqId == null) {
-      logger("dropping unrecognised frame: ${text.take(LOG_FRAME_LIMIT)}", null)
+      logger("dropping unrecognised frame", null)
     }
   }
 
@@ -1028,7 +1126,7 @@ class KepikClient(
     const val EVENT_BUFFER_CAPACITY: Int = 256
 
     private const val CLOSE_NORMAL = 1000
-    private const val LOG_FRAME_LIMIT = 200
+    private const val PART_TIMEOUT_MS = 30_000L
     private const val METHOD_VERSION = "version"
     private const val METHOD_SESSIONS = "sessions"
     private const val METHOD_NEW = "new"
@@ -1068,8 +1166,7 @@ class KepikClient(
       "Le message en file a expiré avant son envoi. Vérifiez la conversation avant de réessayer."
 
     internal fun defaultExpiredQueueMessage(): String =
-      if (Locale.getDefault().language.equals("fr", ignoreCase = true)) DEFAULT_EXPIRED_MESSAGE_FR
-      else DEFAULT_EXPIRED_MESSAGE_EN
+      clientText(DEFAULT_EXPIRED_MESSAGE_EN, DEFAULT_EXPIRED_MESSAGE_FR)
 
     internal fun isDefaultExpiredMessage(message: String?): Boolean =
       message.isNullOrBlank() ||
@@ -1103,7 +1200,10 @@ internal data class ServerFrame(
  */
 internal fun parseServerFrame(text: String): ServerFrame {
   val element = WireJson.parseToJsonElement(text)
-  val obj = element as? JsonObject ?: return ServerFrame()
+  return parseServerFrame(element as? JsonObject ?: return ServerFrame())
+}
+
+private fun parseServerFrame(obj: JsonObject): ServerFrame {
   val event = parseWireEvent(obj)
   val reqId = obj.stringOrNull("req_id", "id")
   if (event != null) {
@@ -1118,19 +1218,35 @@ internal fun parseServerFrame(text: String): ServerFrame {
   if (result != null && result !is JsonNull) {
     return ServerFrame(reqId = reqId, result = result.asResultObject())
   }
-  return ServerFrame(reqId = reqId, error = KepikException(KepikClient.CODE_PROTOCOL, "Response for $reqId carried no result"))
+  return ServerFrame(reqId = reqId, error = KepikException(KepikClient.CODE_PROTOCOL, unreadableAnswer()))
 }
 
 private fun JsonElement.asResultObject(): JsonObject =
   this as? JsonObject ?: buildJsonObject { put("value", this@asResultObject) }
 
+/** These messages reach the user inside a notice. */
+internal fun clientText(en: String, fr: String): String =
+  if (Locale.getDefault().language.equals("fr", ignoreCase = true)) fr else en
+
+private fun unreadableAnswer(): String =
+  clientText("The daemon sent an answer that could not be read", "La réponse du démon n’a pas pu être lue")
+
+private fun rejectedRequest(): String =
+  clientText("The daemon rejected the request", "Le démon a refusé la demande")
+
 private fun parseError(element: JsonElement): KepikException {
   val obj = element as? JsonObject
   if (obj != null) {
     val code = obj.stringOrNull("code") ?: "error"
-    val message = obj.stringOrNull("message", "detail") ?: "The daemon rejected the request"
+    if (code == "reply_too_large") {
+      return KepikException(code, clientText(
+        "This conversation is too large to open in full.",
+        "Cette conversation est trop longue pour être ouverte en entier.",
+      ))
+    }
+    val message = obj.stringOrNull("message", "detail") ?: rejectedRequest()
     return KepikException(code, message)
   }
-  val text = (element as? JsonPrimitive)?.contentOrNull ?: "The daemon rejected the request"
+  val text = (element as? JsonPrimitive)?.contentOrNull ?: rejectedRequest()
   return KepikException("error", text)
 }

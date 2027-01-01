@@ -15,7 +15,9 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.lifecycle.Lifecycle
@@ -25,18 +27,25 @@ import dev.kepik.mobile.data.AppSettings
 import dev.kepik.mobile.data.ConnectionState
 import dev.kepik.mobile.data.DisplayThemeMode
 import dev.kepik.mobile.data.KepikClient
+import dev.kepik.mobile.data.ReasoningFoldStore
+import dev.kepik.mobile.data.ReasoningFolds
+import dev.kepik.mobile.data.ReasoningView
 import dev.kepik.mobile.data.SettingsStore
 import dev.kepik.mobile.data.ThemeMode as SettingsThemeMode
+import dev.kepik.mobile.service.SessionAlerts
 import dev.kepik.mobile.service.TurnNotifier
 import dev.kepik.mobile.ui.sessions.PC_SYSTEM_SEED
 import dev.kepik.mobile.ui.sessions.extractConnectionError
 import dev.kepik.mobile.ui.sessions.isPcDynamic
+import dev.kepik.mobile.ui.sessions.unreachableDaemon
 import dev.kepik.mobile.ui.theme.KepikAccent
 import dev.kepik.mobile.ui.theme.KepikColorStyle
 import dev.kepik.mobile.ui.theme.KepikFallbackSeed
 import dev.kepik.mobile.ui.theme.KepikTheme
 import dev.kepik.mobile.ui.theme.ThemeMode as UiThemeMode
 import dev.kepik.mobile.ui.theme.enableKepikEdgeToEdge
+import dev.kepik.mobile.ui.workspace.LocalReasoningDisplay
+import dev.kepik.mobile.ui.workspace.ReasoningDisplay
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -77,13 +86,17 @@ class MainActivity : ComponentActivity() {
           Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background))
         }
       } else {
+        val reasoningDisplay =
+          remember(current.reasoningView) { ReasoningDisplay(current.reasoningView, app.reasoningFolds) }
         AppTheme(current) {
-          KepikRoot(
-            app = app,
-            settings = current,
-            pendingSessionId = deepLinkSessionId,
-            onConsumePendingSession = { pendingSessionId.value = null },
-          )
+          CompositionLocalProvider(LocalReasoningDisplay provides reasoningDisplay) {
+            KepikRoot(
+              app = app,
+              settings = current,
+              pendingSessionId = deepLinkSessionId,
+              onConsumePendingSession = { pendingSessionId.value = null },
+            )
+          }
         }
       }
     }
@@ -150,6 +163,7 @@ class KepikApp private constructor(context: Context) {
 
   val settingsStore: SettingsStore = SettingsStore(appContext)
   val settings: Flow<AppSettings> = settingsStore.settings
+  val reasoningFolds: ReasoningFolds = ReasoningFolds(scope, ReasoningFoldStore(appContext))
 
   /** Exact cause of the latest transport failure, for the pairing and settings sheets. */
   val lastError: MutableStateFlow<String?> = MutableStateFlow(null)
@@ -169,40 +183,33 @@ class KepikApp private constructor(context: Context) {
       scope = scope,
       logger = { message, error ->
         Log.w(TAG, message, error)
-        extractConnectionError(message)?.let { lastError.value = it }
+        extractConnectionError(message)?.let { lastError.value = unreachableDaemon(it) }
       },
+      onSnapshot = { snapshot -> scope.launch { alerts.onSnapshot(snapshot) } },
     )
 
-  private val lastAssistantText = mutableMapOf<String, String>()
+  private val alerts: SessionAlerts =
+    SessionAlerts(
+      scope = scope,
+      allowed = { event ->
+        val enabled = settingsStore.settings.first().notifications
+        val foreground =
+          ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+        TurnNotifier.shouldNotify(enabled, foreground, event)
+      },
+      title = { id -> client.sessions().firstOrNull { it.sessionId == id }?.title },
+      show = { id, title, alert -> TurnNotifier.show(appContext, id, title, alert) },
+      clearWaiting = { id -> TurnNotifier.clearWaiting(appContext, id) },
+    )
 
   init {
-    TurnNotifier.ensureChannel(appContext)
+    TurnNotifier.ensureChannels(appContext)
     scope.launch {
       client.state.collect { state ->
         if (state == ConnectionState.Connected) lastError.value = null
       }
     }
-    scope.launch {
-      client.events.collect { event ->
-        when (event.event) {
-          "assistant", "assistant_committed" ->
-            event.text?.let { lastAssistantText[event.session] = it }
-          "turn_end" -> {
-            val current = settingsStore.settings.first()
-            val foreground =
-              ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
-            if (TurnNotifier.shouldNotify(current.notifications, foreground, event.event)) {
-              TurnNotifier.notify(
-                appContext,
-                sessionTitle = null,
-                sessionId = event.session,
-                lastAssistantText = lastAssistantText[event.session],
-              )
-            }
-          }
-        }
-      }
-    }
+    scope.launch { client.events.collect(alerts::onEvent) }
   }
 
   fun start() {
@@ -213,7 +220,7 @@ class KepikApp private constructor(context: Context) {
       try {
         client.connect(current.serverUrl)
       } catch (failure: Exception) {
-        lastError.value = failure.message ?: "Could not reach the daemon."
+        lastError.value = unreachableDaemon(failure.message)
       }
     }
   }
@@ -255,6 +262,10 @@ class KepikApp private constructor(context: Context) {
 
   suspend fun setReduceMotion(reduceMotion: Boolean) {
     settingsStore.update(reduceMotion = reduceMotion)
+  }
+
+  suspend fun setReasoningView(view: ReasoningView) {
+    settingsStore.update(reasoningView = view)
   }
 
   suspend fun setNotifications(enabled: Boolean) {

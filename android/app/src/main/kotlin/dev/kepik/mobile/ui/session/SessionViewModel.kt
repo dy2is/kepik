@@ -11,6 +11,7 @@ import dev.kepik.mobile.data.AttachmentItem
 import dev.kepik.mobile.data.AttachmentPreviewResult
 import dev.kepik.mobile.data.AttachmentUploadMessages
 import dev.kepik.mobile.data.CapabilitiesSnapshot
+import dev.kepik.mobile.data.ComposerInputs
 import dev.kepik.mobile.data.ConnectionState
 import dev.kepik.mobile.data.GateKind
 import dev.kepik.mobile.data.KepikApi
@@ -19,12 +20,19 @@ import dev.kepik.mobile.data.KepikException
 import dev.kepik.mobile.data.ModelsCatalog
 import dev.kepik.mobile.data.PendingUpload
 import dev.kepik.mobile.data.PermissionsState
+import dev.kepik.mobile.data.ModelOverrideResult
+import dev.kepik.mobile.data.ReasoningState
 import dev.kepik.mobile.data.ProviderStatusSnapshot
+import dev.kepik.mobile.data.SessionSnapshot
 import dev.kepik.mobile.data.SessionSummary
 import dev.kepik.mobile.data.WireEvent
+import dev.kepik.mobile.data.overrideSlot
 import dev.kepik.mobile.data.uploadSelection
 import java.util.Locale
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -32,6 +40,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** Everything the session screen renders. */
 data class SessionUiState(
@@ -118,7 +127,7 @@ data class SessionMessages(
   }
 }
 
-private fun sessionLocalized(en: String, fr: String): String =
+internal fun sessionLocalized(en: String, fr: String): String =
   if (Locale.getDefault().language.equals("fr", ignoreCase = true)) fr else en
 
 /**
@@ -134,12 +143,17 @@ class SessionViewModel(
   val sessionId: String,
   private val reducer: SessionReducer = SessionReducer(),
   private val messages: SessionMessages = SessionMessages.Default,
+  private val historyDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) : ViewModel() {
 
   private val _state = MutableStateFlow(SessionUiState(sessionId = sessionId))
   val state: StateFlow<SessionUiState> = _state.asStateFlow()
 
   private var attachJob: Job? = null
+  private var earlierJob: Job? = null
+  private val history = SessionHistory(client, sessionId)
+  private var historyCursor: HistoryCursor? = null
+  private var historyReplay = false
   private var sendJob: Job? = null
   private var interruptJob: Job? = null
 
@@ -178,6 +192,7 @@ class SessionViewModel(
       if (_state.value.connected) attach()
     } else {
       attachJob?.cancel()
+      cancelEarlier()
       attached = false
       needsAttach = true
       buffered.clear()
@@ -185,9 +200,15 @@ class SessionViewModel(
   }
 
   private fun onConnectionChanged(connection: ConnectionState) {
-    _state.value = _state.value.copy(connection = connection)
+    if (connection != ConnectionState.Connected) cancelEarlier()
+    val previous = _state.value
+    val reconnected = connection == ConnectionState.Connected && !previous.connected && initialLoadDone
+    _state.value = previous.copy(
+      connection = connection,
+      transcript = if (reconnected) reducer.onReconnect(previous.transcript) else previous.transcript,
+    )
     when (connection) {
-      ConnectionState.Connected -> if (active && needsAttach) attach()
+      ConnectionState.Connected -> if (active && (needsAttach || reconnected)) attach()
       ConnectionState.Connecting,
       ConnectionState.Reconnecting -> {
         if (attached) needsAttach = true
@@ -203,27 +224,27 @@ class SessionViewModel(
     }
   }
 
-  private fun attach(sinceOverride: Long? = null, tailOnly: Boolean = false) {
+  private fun attach() {
     if (!active || attachJob?.isActive == true) return
     attachJob =
       viewModelScope.launch {
         attaching = true
         _state.value = _state.value.copy(loading = !attached, attachError = null)
         try {
-          val since =
-            when {
-              sinceOverride != null -> sinceOverride
-              !initialLoadDone -> tailCursor()
-              else ->
-                // The daemon compares `since_event_n` against durable journal
-                // positions. Prefer the journal cursor; fall back to the live
-                // counter when no replay row has been seen yet.
-                _state.value.transcript.lastJournalN ?: _state.value.transcript.lastEventN
-            }
+          // Reconnect only from durable rows. A socket counter can start over.
+          var since = if (initialLoadDone) _state.value.transcript.lastJournalN else tailCursor()
           if (!active) return@launch
-          val snapshot = client.attach(sessionId, since)
-          val fromTail = tailOnly || (!initialLoadDone && since != null && since > 0L)
-          applySnapshot(snapshot, fromTail)
+          var snapshot = client.attach(sessionId, since)
+          // Rows are journaled before they are sent, and live frames wait in the
+          // buffer during this call. A shorter journal is therefore never a late
+          // answer: another client removed turns, and new rows reuse their positions.
+          val shown = _state.value.transcript
+          if (initialLoadDone && (snapshot.journalEnd ?: Long.MAX_VALUE) < shown.throughJournalN) {
+            resetTranscript(SessionTranscript(connectionEpoch = shown.connectionEpoch))
+            since = tailCursor()
+            snapshot = client.attach(sessionId, since)
+          }
+          applySnapshot(snapshot, since.takeUnless { initialLoadDone })
           initialLoadDone = true
           attached = true
           needsAttach = false
@@ -246,16 +267,25 @@ class SessionViewModel(
     val summary =
       runCatching { client.sessions().firstOrNull { it.sessionId == sessionId } }.getOrNull()
         ?: return null
-    return (summary.lastEventN - TAIL_EVENTS).coerceAtLeast(0L).takeIf { it > 0L }
+    return (summary.lastEventN - HISTORY_PAGE_SIZE).takeIf { it > 0L }
   }
 
-  private fun applySnapshot(
-    snapshot: dev.kepik.mobile.data.SessionSnapshot,
-    tailOnly: Boolean,
-  ) {
-    val transcript = reducer.applySnapshot(_state.value.transcript, snapshot)
-    val hasEarlier =
-      if (tailOnly) (transcript.firstJournalN ?: 0L) > 0L else _state.value.hasEarlier
+  private suspend fun applySnapshot(snapshot: SessionSnapshot, initialSince: Long?) {
+    val current = _state.value.transcript
+    val transcript =
+      if (initialSince != null) {
+        val (rendered, earlier) = withContext(historyDispatcher) {
+          val start = minOf(initialSince + 1, snapshot.replay.firstOrNull()?.journalN ?: Long.MAX_VALUE)
+          val tail = history.readTurns(HistoryCursor(start, snapshot.replay), snapshot.historyReplay)
+          reducer.applySnapshot(current, snapshot.copy(replay = tail.replay)) to tail.earlier
+        }
+        historyCursor = earlier
+        rendered
+      } else {
+        reducer.applySnapshot(current, snapshot)
+      }
+    historyReplay = snapshot.historyReplay
+    val hasEarlier = historyCursor != null
     _state.value =
       _state.value.copy(
         transcript = transcript,
@@ -305,7 +335,18 @@ class SessionViewModel(
   // Composer and actions
   // -------------------------------------------------------------------------
 
+  /** A message whose answer never came. Sending it again must not run it twice. */
+  private data class Submission(
+    val text: String,
+    val attachments: List<AttachmentItem>,
+    val cqid: String = UUID.randomUUID().toString(),
+  )
+
+  private var unconfirmed: Submission? = null
+
   fun updateDraft(text: String) {
+    // Typing the same words later is a new request.
+    if (text.trim() != unconfirmed?.text) unconfirmed = null
     _state.value = _state.value.copy(draft = text, composerError = null)
   }
 
@@ -324,11 +365,11 @@ class SessionViewModel(
         snapshot.copy(composerError = messages.notConnected())
       return
     }
+    _state.value = snapshot.copy(sending = true, composerError = null)
     sendJob =
       viewModelScope.launch {
-        _state.value = _state.value.copy(sending = true, composerError = null)
         try {
-          if (_state.value.operatorNoteArmed) {
+          if (snapshot.operatorNoteArmed) {
             if (text.isEmpty()) {
               _state.value =
                 _state.value.copy(
@@ -343,24 +384,32 @@ class SessionViewModel(
                 ?: _state.value.transcript.latestTurnId
             client.overrideRefusal(sessionId, targetTurn, note = text)
             armedTurnId = null
-            _state.value =
-              _state.value.copy(
-                sending = false,
-                draft = "",
-                operatorNoteArmed = false,
-              )
           } else {
-            client.queue(sessionId, text, attachments = attachments)
-            _state.value =
-              _state.value.copy(
-                sending = false,
-                draft = "",
-                pendingAttachments = emptyList(),
-              )
+            val submission =
+              unconfirmed?.takeIf { it.text == text && it.attachments == attachments }
+                ?: Submission(text, attachments)
+            unconfirmed = submission
+            client.queue(sessionId, text, attachments, submission.cqid)
+            unconfirmed = null
           }
+          // A picker or IME can deliver new input while the daemon replies.
+          // Only appends are allowed during send. Notes send no attachments.
+          val current = _state.value
+          _state.value =
+            current.copy(
+              sending = false,
+              draft = if (current.draft == snapshot.draft) "" else current.draft,
+              pendingAttachments =
+                if (snapshot.operatorNoteArmed) current.pendingAttachments
+                else current.pendingAttachments.drop(attachments.size),
+              operatorNoteArmed = current.operatorNoteArmed && !snapshot.operatorNoteArmed,
+            )
         } catch (cancellation: CancellationException) {
+          _state.value = _state.value.copy(sending = false)
           throw cancellation
         } catch (failure: Throwable) {
+          // The daemon took this one and gave up on it. The next try is new.
+          if ((failure as? KepikException)?.code == KepikClient.CODE_EXPIRED) unconfirmed = null
           val errorText =
             when {
               failure is KepikException &&
@@ -384,9 +433,9 @@ class SessionViewModel(
     files: List<PendingUpload>,
     uploadMessages: AttachmentUploadMessages = AttachmentUploadMessages.Default,
   ) {
-    if (_state.value.uploadingAttachments || _state.value.sending) return
+    if (_state.value.uploadingAttachments) return
+    _state.value = _state.value.copy(uploadingAttachments = true, composerError = null)
     viewModelScope.launch {
-      _state.value = _state.value.copy(uploadingAttachments = true, composerError = null)
       try {
         client.uploadSelection(
           sessionId = sessionId,
@@ -410,6 +459,7 @@ class SessionViewModel(
   }
 
   fun removePendingAttachment(id: String) {
+    if (_state.value.sending) return
     _state.value =
       _state.value.copy(
         pendingAttachments =
@@ -548,6 +598,7 @@ class SessionViewModel(
               transcript =
                 _state.value.transcript.copy(
                   reasoning = reasoning ?: _state.value.transcript.reasoning,
+                  composerInputs = reasoning?.composerInputs ?: _state.value.transcript.composerInputs,
                   permissions = permissions ?: _state.value.transcript.permissions,
                 ),
             )
@@ -568,6 +619,7 @@ class SessionViewModel(
   fun selectModel(model: String) {
     viewModelScope.launch {
       _state.value = _state.value.copy(actionBusy = true)
+      val before = _state.value.transcript
       try {
         client.setModel(sessionId, model)
         val updatedReasoning = runCatching { client.reasoning(sessionId) }.getOrNull()
@@ -578,7 +630,8 @@ class SessionViewModel(
             transcript =
               _state.value.transcript.copy(
                 model = model,
-                reasoning = updatedReasoning ?: _state.value.transcript.reasoning,
+                reasoning = updatedReasoning,
+                composerInputs = updatedReasoning?.composerInputs ?: inputsAfterSwitch(before, model, before.provider),
               ),
           )
       } catch (cancellation: CancellationException) {
@@ -594,6 +647,45 @@ class SessionViewModel(
     }
   }
 
+  /** Facts of the previous model must not describe the new one. A `meta` event brings the new ones. */
+  private fun inputsAfterSwitch(before: SessionTranscript, model: String, provider: String?): ComposerInputs? {
+    val current = _state.value.transcript.composerInputs
+    val switched = before.model != model || before.provider.orEmpty() != provider.orEmpty()
+    return if (switched && current === before.composerInputs) null else current
+  }
+
+  /** Only the provider that owns the active model can change this session's controls. */
+  fun onModelFactsChanged(result: ModelOverrideResult) {
+    val row = result.row ?: return
+    fun usesRow(): Boolean {
+      val chat = _state.value.transcript
+      val model = chat.model ?: return false
+      return overrideSlot(chat.provider) == overrideSlot(result.provider) && row.id == result.model &&
+        (model == row.id || (!result.provider.startsWith("custom-") && model == "${result.provider}/${row.id}"))
+    }
+    if (!usesRow()) return
+    val current = _state.value.transcript
+    val inputs = result.composerInputs ?: result.reasoning?.composerInputs
+    val changed = current.copy(
+      reasoning = result.reasoning ?: current.reasoning,
+      composerInputs = inputs ?: current.composerInputs?.withFacts(row),
+    )
+    _state.value = _state.value.copy(transcript = changed)
+    if (result.reasoning != null && inputs != null) return
+
+    // Older daemons only return the model row. Ask for the session's effective choices.
+    viewModelScope.launch {
+      val reasoning = runCatching { client.reasoning(sessionId) }.getOrNull() ?: return@launch
+      val chat = _state.value.transcript
+      if (usesRow() && chat.reasoning == changed.reasoning && chat.composerInputs == changed.composerInputs) {
+        _state.value = _state.value.copy(transcript = chat.withReasoning(reasoning))
+      }
+    }
+  }
+
+  private fun SessionTranscript.withReasoning(value: ReasoningState) =
+    copy(reasoning = value, composerInputs = value.composerInputs ?: composerInputs)
+
   fun selectReasoning(effort: String) {
     viewModelScope.launch {
       _state.value = _state.value.copy(actionBusy = true)
@@ -602,7 +694,7 @@ class SessionViewModel(
         _state.value =
           _state.value.copy(
             actionBusy = false,
-            transcript = _state.value.transcript.copy(reasoning = reasoning),
+            transcript = _state.value.transcript.withReasoning(reasoning),
           )
       } catch (cancellation: CancellationException) {
         throw cancellation
@@ -667,7 +759,10 @@ class SessionViewModel(
   fun cancelQueued(qid: String) {
     viewModelScope.launch {
       try {
+        val text = _state.value.transcript.queuedItems.firstOrNull { it.qid == qid }?.text
         client.queueCancel(sessionId, qid)
+        // That copy will not run, so sending the draft again is a new request.
+        if (text != null && text == unconfirmed?.text) unconfirmed = null
         val updated = _state.value.transcript.queuedItems.filterNot { it.qid == qid }
         _state.value =
           _state.value.copy(
@@ -689,10 +784,20 @@ class SessionViewModel(
     }
   }
 
-  suspend fun forkAtTurn(turnId: String): SessionSummary {
+  /** The new branch, or null after a notice that says why there is none. */
+  suspend fun forkAtTurn(turnId: String): SessionSummary? {
     _state.value = _state.value.copy(actionBusy = true)
     return try {
       client.forkAtTurn(sessionId, turnId)
+    } catch (cancellation: CancellationException) {
+      throw cancellation
+    } catch (failure: Throwable) {
+      val detail = failure.message ?: failure.toString()
+      addLocalNotice(
+        sessionLocalized("Creating the branch failed: $detail", "Échec de la création de la branche : $detail"),
+        error = true,
+      )
+      null
     } finally {
       _state.value = _state.value.copy(actionBusy = false)
     }
@@ -816,6 +921,7 @@ class SessionViewModel(
   fun switchProviderModel(provider: String, model: String) {
     viewModelScope.launch {
       _state.value = _state.value.copy(actionBusy = true)
+      val before = _state.value.transcript
       try {
         client.providersSwitchModel(sessionId, provider, model)
         val updatedReasoning = runCatching { client.reasoning(sessionId) }.getOrNull()
@@ -827,7 +933,8 @@ class SessionViewModel(
               _state.value.transcript.copy(
                 model = model,
                 provider = provider,
-                reasoning = updatedReasoning ?: _state.value.transcript.reasoning,
+                reasoning = updatedReasoning,
+                composerInputs = updatedReasoning?.composerInputs ?: inputsAfterSwitch(before, model, provider),
               ),
           )
       } catch (cancellation: CancellationException) {
@@ -917,18 +1024,24 @@ class SessionViewModel(
 
   fun refresh() {
     if (attachJob?.isActive == true) return
+    resetTranscript(SessionTranscript())
+    attach()
+  }
+
+  private fun resetTranscript(empty: SessionTranscript) {
+    cancelEarlier()
+    historyCursor = null
+    initialLoadDone = false
+    attached = false
+    needsAttach = true
     _state.value =
       _state.value.copy(
-        transcript = SessionTranscript(),
+        transcript = empty,
         loading = true,
         attachError = null,
         hasEarlier = false,
         loadingEarlier = false,
       )
-    initialLoadDone = false
-    attached = false
-    needsAttach = true
-    attach()
   }
 
   /**
@@ -937,58 +1050,42 @@ class SessionViewModel(
    */
   fun loadEarlier() {
     val current = _state.value
-    if (current.loadingEarlier || !current.hasEarlier || attachJob?.isActive == true) return
-    val first = current.transcript.firstJournalN ?: return
+    if (!active || !attached || !current.connected || current.loadingEarlier || attaching) return
+    val cursor = historyCursor ?: return
+    val projected = historyReplay
     _state.value = current.copy(loadingEarlier = true)
-    viewModelScope.launch {
+    earlierJob = viewModelScope.launch {
       try {
-        val since = (first - TAIL_EVENTS).coerceAtLeast(0L)
-        val snapshot = client.attach(sessionId, since)
-        val latest = _state.value.transcript
-        if (since == 0L) {
-          val full = reducer.applySnapshot(SessionTranscript(), snapshot)
-          _state.value =
-            _state.value.copy(
-              transcript = full,
-              loadingEarlier = false,
-              hasEarlier = false,
-              loading = false,
-            )
-          return@launch
+        val (prefix, earlier) = withContext(historyDispatcher) {
+          val page = history.readTurns(cursor, projected)
+          reducer.endWork(reducer.applyAll(SessionTranscript(), page.replay)) to page.earlier
         }
-        val earlier = reducer.applyAll(SessionTranscript(), snapshot.replay + snapshot.liveTail)
-        val allowedGates = latest.pendingGates.map { it.kind to it.gateId }.toSet()
-        val seen = mutableSetOf<String>()
-        val mergedItems =
-          (earlier.items + latest.items).filter { item ->
-            val allowed =
-              item !is TranscriptItem.Gate ||
-                (item.gate.kind to item.gate.gateId) in allowedGates
-            allowed && seen.add(item.stableId())
-          }
-        val merged =
-          latest.copy(
-            items = mergedItems,
-            seenIdentities = earlier.seenIdentities + latest.seenIdentities,
-            seenEventNs = earlier.seenEventNs + latest.seenEventNs,
-            seenJournalNs = earlier.seenJournalNs + latest.seenJournalNs,
-            firstJournalN =
-              listOfNotNull(earlier.firstJournalN, latest.firstJournalN).minOrNull(),
-            lastJournalN = listOfNotNull(earlier.lastJournalN, latest.lastJournalN).maxOrNull(),
-            lastEventN = listOfNotNull(earlier.lastEventN, latest.lastEventN).maxOrNull(),
-            diagnostics = (earlier.diagnostics + latest.diagnostics).takeLast(50),
-          )
-        _state.value =
-          _state.value.copy(
-            transcript = merged,
-            loadingEarlier = false,
-            hasEarlier = (merged.firstJournalN ?: 0L) > 0L,
-          )
+        // Live messages, even those received while fetching the final page,
+        // own their rows, stream counters, gates and reconnect watermark.
+        val latest = _state.value.transcript
+        val ids = latest.items.mapTo(mutableSetOf()) { it.stableId() }
+        val rows = prefix.items.filter { it !is TranscriptItem.Gate && ids.add(it.stableId()) }
+        historyCursor = earlier
+        _state.value = _state.value.copy(
+          transcript = latest.copy(
+            items = rows + latest.items,
+            firstJournalN = prefix.firstJournalN ?: latest.firstJournalN,
+            seenJournalNs = latest.seenJournalNs + prefix.seenJournalNs,
+          ),
+          loadingEarlier = false,
+          hasEarlier = earlier != null,
+        )
       } catch (cancellation: CancellationException) {
         throw cancellation
       } catch (failure: Throwable) {
         _state.value = _state.value.copy(loadingEarlier = false)
-        val detail = failure.message ?: failure.toString()
+        // The checks of SessionHistory speak to developers.
+        val detail =
+          if (failure is IllegalArgumentException) {
+            sessionLocalized("the daemon sent an unreadable page", "le démon a envoyé une page illisible")
+          } else {
+            failure.message ?: failure.toString()
+          }
         addLocalNotice(
           sessionLocalized(
             "Earlier messages failed: $detail",
@@ -998,6 +1095,12 @@ class SessionViewModel(
         )
       }
     }
+  }
+
+  private fun cancelEarlier() {
+    earlierJob?.cancel()
+    earlierJob = null
+    if (_state.value.loadingEarlier) _state.value = _state.value.copy(loadingEarlier = false)
   }
 
   fun dismissComposerError() {
@@ -1020,7 +1123,6 @@ class SessionViewModel(
 
   private companion object {
     const val MAX_BUFFERED_EVENTS = 1_024
-    const val TAIL_EVENTS = 200L
     const val TAG = "KepikSession"
   }
 }

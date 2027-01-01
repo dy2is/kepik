@@ -1,6 +1,7 @@
 package dev.kepik.mobile.ui.sessions
 
 import dev.kepik.mobile.data.SessionSummary
+import dev.kepik.mobile.ui.session.sessionLocalized
 
 /**
  * Pure list-shaping logic for the sessions screen.
@@ -144,11 +145,14 @@ private val SessionIdTitle = Regex("^s(ess)?_[0-9a-f]{16,}$", RegexOption.IGNORE
 
 fun isSessionIdTitle(title: String): Boolean = SessionIdTitle.matches(title.trim())
 
+private fun isUntitled(session: SessionSummary): Boolean =
+    session.title.isBlank() || isSessionIdTitle(session.title)
+
+private fun untitledLabel(): String = sessionLocalized("Untitled session", "Conversation sans titre")
+
 /** The session title, or a readable placeholder when the daemon only has an id. */
-fun sessionDisplayTitle(session: SessionSummary): String {
-    val title = session.title.trim()
-    return if (title.isEmpty() || isSessionIdTitle(title)) "Untitled session" else title
-}
+fun sessionDisplayTitle(session: SessionSummary): String =
+    if (isUntitled(session)) untitledLabel() else session.title.trim()
 
 /**
  * The row's second line. A titled session shows its model; an untitled one also names the
@@ -160,8 +164,8 @@ fun sessionSecondaryLine(
     project: String = projectName(session.cwd),
     disambiguate: Boolean = false,
 ): String {
-    val model = session.model.trim().ifBlank { "unknown model" }
-    val untitled = sessionDisplayTitle(session) == "Untitled session"
+    val model = session.model.trim().ifBlank { sessionLocalized("unknown model", "modèle inconnu") }
+    val untitled = isUntitled(session)
     val base =
         if (untitled) {
             listOf(project.trim(), model).filter { it.isNotEmpty() }.joinToString(" · ")
@@ -187,9 +191,9 @@ fun duplicateTitleSessionIds(sessions: List<SessionSummary>): Set<String> =
 /** Last 8 characters of the id (without the `s_` prefix) for compact fallbacks. */
 fun shortSessionId(sessionId: String): String {
     val id = sessionId.trim()
-    if (id.isEmpty()) return "Untitled session"
+    if (id.isEmpty()) return untitledLabel()
     val tail = id.removePrefix("sess_").removePrefix("s_")
-    if (tail.isBlank()) return "Untitled session"
+    if (tail.isBlank()) return untitledLabel()
     return if (tail.length <= 8) tail else tail.take(8)
 }
 
@@ -214,7 +218,7 @@ fun compactPath(cwd: String): String {
  */
 fun lastActivityLabel(lastEventN: Long): String =
     when {
-        lastEventN <= 0L -> "no activity"
-        lastEventN == 1L -> "1 event"
-        else -> "$lastEventN events"
+        lastEventN <= 0L -> sessionLocalized("no activity", "aucune activité")
+        lastEventN == 1L -> sessionLocalized("1 event", "1 événement")
+        else -> sessionLocalized("$lastEventN events", "$lastEventN événements")
     }

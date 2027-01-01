@@ -208,7 +208,7 @@ fun OnboardingScreenContent(
               tint = colors.error,
             )
             Text(
-              text = localizeOnboardingError(state.error),
+              text = state.error.ifBlank { stringResource(R.string.onboarding_error_unreachable) },
               style = MaterialTheme.typography.bodySmall,
               color = colors.error,
             )
@@ -314,18 +314,5 @@ fun OnboardingScreenContent(
         )
       }
     }
-  }
-}
-
-@Composable
-private fun localizeOnboardingError(raw: String): String {
-  val trimmed = raw.trim()
-  return when {
-    trimmed.isEmpty() -> stringResource(R.string.onboarding_error_unreachable)
-    trimmed == "Enter the daemon URL." ||
-      trimmed == "Use a ws:// or wss:// URL." ||
-      trimmed == "Add the daemon host after the scheme." ->
-      stringResource(R.string.onboarding_error_invalid_url)
-    else -> trimmed
   }
 }
