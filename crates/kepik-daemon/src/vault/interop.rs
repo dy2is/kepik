@@ -54,8 +54,12 @@ fn with_transport_retry(
     }
 }
 
+pub(super) fn present() -> bool {
+    Path::new(PROGRAM).is_file()
+}
+
 pub(super) fn transform(entropy: &[u8], data: &[u8], protect: bool) -> io::Result<Vec<u8>> {
-    if !Path::new(PROGRAM).is_file() {
+    if !present() {
         return Err(unavailable());
     }
     let script = r#"$ErrorActionPreference='Stop'

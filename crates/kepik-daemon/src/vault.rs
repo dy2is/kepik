@@ -12,6 +12,8 @@ use zeroize::Zeroizing;
 mod interop;
 #[cfg(windows)]
 mod native;
+#[cfg(all(test, not(windows)))]
+mod stand_in;
 
 fn unavailable() -> io::Error {
     io::Error::other("Windows credential protection unavailable.")
@@ -23,6 +25,11 @@ fn transform(home: &Path, slot: &str, data: &[u8], protect: bool) -> io::Result<
     let entropy = Sha256::digest(format!("kepik-v1/{}/{slot}", canonical.display()).as_bytes());
     #[cfg(windows)]
     return native::transform(&entropy, data, protect);
+    #[cfg(all(test, not(windows)))]
+    if !interop::present() {
+        // A plain Linux test runner has no DPAPI. Never compiled into a product.
+        return stand_in::transform(&entropy, data, protect);
+    }
     #[cfg(not(windows))]
     interop::transform(&entropy, data, protect)
 }
@@ -146,9 +153,33 @@ pub fn load<T: DeserializeOwned>(home: &Path, slot: &str) -> io::Result<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(windows))]
+    #[test]
+    fn the_stand_in_hides_the_value_and_refuses_another_binding_or_a_changed_byte() {
+        let secret = b"synthetic-value-for-kepik-tests-longer-than-one-block";
+        let sealed = stand_in::transform(b"home/one", secret, true).unwrap();
+        assert!(!sealed
+            .windows(8)
+            .any(|part| secret.windows(8).any(|s| s == part)));
+        assert_ne!(
+            sealed,
+            stand_in::transform(b"home/one", secret, true).unwrap()
+        );
+        assert_eq!(
+            stand_in::transform(b"home/one", &sealed, false).unwrap(),
+            secret
+        );
+        assert!(stand_in::transform(b"home/two", &sealed, false).is_err());
+        let mut changed = sealed;
+        *changed.last_mut().unwrap() ^= 1;
+        assert!(stand_in::transform(b"home/one", &changed, false).is_err());
+    }
+
     #[test]
     #[ignore = "requires Windows DPAPI or WSL interop"]
     fn vault_roundtrip() {
+        #[cfg(not(windows))]
+        assert!(interop::present(), "this test needs the real DPAPI");
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
         let value = "synthetic-value-for-kepik-tests";

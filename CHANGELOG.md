@@ -4,7 +4,7 @@ All notable changes to Kepik are documented here. The format follows [Keep a Cha
 
 ## Unreleased
 
-## [Windows Preview 0.6.0.85](https://github.com/dy2is/kepik/releases/tag/preview-0.6.0.85)
+## [Windows Preview 0.6.0.86](https://github.com/dy2is/kepik/releases/tag/preview-0.6.0.86)
 
 Build 84 was only distributed locally. This release includes its changes.
 
