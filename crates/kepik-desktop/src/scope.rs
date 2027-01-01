@@ -1,6 +1,7 @@
 //! A project is an explicit grant on a conversation, never a global chat mode.
 //! Stage another daemon and validate its replay before retiring the current one.
 use super::*;
+use std::collections::HashSet;
 use std::path::Path;
 
 mod dialog;
@@ -9,6 +10,13 @@ mod tests;
 
 pub(super) fn scratch_id() -> String {
     format!("@{}", uuid::Uuid::new_v4().simple())
+}
+
+/// An unsent draft can remember an explicit selector choice, never a
+/// session's permissions, approval, pending operation or daemon binding.
+pub(super) struct DraftAccess {
+    mode: Option<permissions::PermissionMode>,
+    admin_on_send: bool,
 }
 
 pub(super) fn folder_name(path: &Path) -> &str {
@@ -39,6 +47,7 @@ pub(super) struct Transition {
     proposal: Option<Proposal>,
     pub(super) pending: Option<Pending>,
     pub(super) expected: Option<String>,
+    pub(super) refresh_after_attach: bool,
 }
 
 #[derive(Clone)]
@@ -65,6 +74,7 @@ pub(super) struct Pending {
     plan: Proposal,
     stage: Stage,
     admin: Option<AdminChange>,
+    confirmed_stops: HashSet<String>,
 }
 
 pub(super) enum AdminChange {
@@ -252,28 +262,80 @@ impl Desktop {
             .is_some_and(|p| p.admin.is_some())
     }
 
-    // This is the daemon's explicit connection label. A model name alone
-    // never determines whether its route supports workspace tools.
+    // The attached provider takes precedence over the new-chat default.
+    // Older daemons only report the label. Neither describes image input.
     pub(super) fn text_only_connection(&self) -> bool {
-        self.route == "Gemini API (text)"
+        match self.connection_workspace_tools {
+            Some(enabled) => !enabled,
+            None if self.route.is_empty() || self.route == "Default" => {
+                self.accounts.info["default_workspace_tools"] == false
+            }
+            None => self.route == "Gemini API (text)",
+        }
     }
 
-    pub(super) fn folder_capability(&self) -> &'static str {
+    pub(super) fn folder_capability(&self) -> (&'static str, &[String]) {
+        use permissions::PermissionMode;
+
         if self.text_only_connection() {
-            tr("The selected connection only supports text.")
-        } else if self.online && self.project.is_some() && self.tools.iter().any(|a| a == "edit") {
-            if self
-                .capabilities_report
-                .as_ref()
-                .is_some_and(|report| report["effects_posture"] == "machine")
-            {
-                tr("Kepik can read and change files in other local folders.")
-            } else {
-                tr("Kepik can read and change files inside this folder without asking for each edit.")
-            }
-        } else {
-            tr("File editing is unavailable.")
+            return (
+                tr("This connection cannot use file tools or run commands."),
+                &[],
+            );
         }
+        if self.project.is_none() {
+            return (
+                tr("No folder attached. File access and commands are off."),
+                &[],
+            );
+        }
+        if !self.online
+            || self.opening.is_some()
+            || self.changing_admin()
+            || self.permissions.pending.is_some()
+            || self.global_permissions_pending.is_some()
+        {
+            return (tr("Checking access with Kepik…"), &[]);
+        }
+        if self.access_unconfirmed() || self.permissions.session_id != self.session {
+            return (
+                tr("Kepik could not confirm this access mode. Check permissions before sending."),
+                &[],
+            );
+        }
+        let Some(report) = &self.capabilities_report else {
+            return (tr("Checking access with Kepik…"), &[]);
+        };
+        if !self.tools.iter().any(|a| a == "edit") {
+            return (tr("File editing is unavailable."), &self.tools);
+        }
+        let default = match report["effects_posture"].as_str() {
+            Some("staged") => PermissionMode::Ask,
+            Some("project") => PermissionMode::Auto,
+            Some("machine") => PermissionMode::FullAccess,
+            _ => return (tr("File editing is unavailable."), &[]),
+        };
+        // The daemon reports tools for its launch/default posture, without
+        // the attached session's override. Never advertise those tools as
+        // available to an overridden chat, or a draft choice as a grant.
+        let (mode, tools): (_, &[String]) = if self.permissions.is_override {
+            if self.session.is_empty() {
+                return (self.permissions.mode.label(), &[]);
+            }
+            (self.permissions.mode, &[])
+        } else {
+            (default, &self.tools)
+        };
+        let summary = match mode {
+            PermissionMode::Ask => mode.description(),
+            PermissionMode::FullAccess => {
+                tr("Kepik can read and change files in other local folders.")
+            }
+            PermissionMode::Auto => tr(
+                "Kepik can read and change files inside this folder without asking for each edit.",
+            ),
+        };
+        (summary, tools)
     }
 
     pub(super) fn can_navigate(&self) -> bool {
@@ -287,17 +349,23 @@ impl Desktop {
             && !(self.elevation.paired() && self.conversation.busy())
     }
 
-    pub(super) fn fresh_preserving_running(&mut self) {
-        if !self.can_switch_in_scope() || self.project.is_none() || self.elevation.paired() {
-            return;
-        }
-        if self.conversation.busy() && !self.session.is_empty() {
-            let prev = self.session.clone();
-            self.library.set_running(&prev, true);
-        }
-        let id = scratch_id();
-        self.activate_blank(&id, self.project.clone(), false);
-        self.refresh_sessions();
+    // A normal daemon can keep working on other chats in this project.
+    // A paired administrator daemon is bound to its original conversation.
+    fn keep_running_in_scope(&self) -> bool {
+        !self.elevation.paired() && (self.conversation.busy() || self.library.has_running())
+    }
+
+    pub(super) fn can_start_conversation(&self) -> bool {
+        let available = if self.keep_running_in_scope() {
+            self.project.is_some() && self.can_switch_in_scope()
+        } else {
+            self.can_navigate()
+        };
+        available
+            && (!self.session.is_empty()
+                || !self.draft.is_empty()
+                || !self.attachments.is_empty()
+                || self.explicit_project().is_some())
     }
 
     pub(super) fn can_carry_draft(&self) -> bool {
@@ -309,13 +377,17 @@ impl Desktop {
     // The library needs a searchable title even for an attachment-only draft.
     // Keep that display label out of the actual prompt.
     pub(super) fn sync_library_drafts(&mut self) {
-        if self.draft_attachments.is_empty() {
+        if self
+            .draft_details
+            .values()
+            .all(|d| d.attachments.is_empty())
+        {
             self.library.sync_drafts(&self.drafts, &self.draft_scopes);
             return;
         }
         let mut labels = self.drafts.clone();
-        for (id, items) in &self.draft_attachments {
-            if let Some(first) = items.first() {
+        for (id, details) in &self.draft_details {
+            if let Some(first) = details.attachments.first() {
                 let label = labels.entry(id.clone()).or_default();
                 if label.trim().is_empty() {
                     label.clone_from(&first.name);
@@ -323,6 +395,25 @@ impl Desktop {
             }
         }
         self.library.sync_drafts(&labels, &self.draft_scopes);
+    }
+
+    fn draft_access(&self) -> Option<DraftAccess> {
+        if !self.session.is_empty()
+            || !self.permissions.session_id.is_empty()
+            || self.permissions.pending.is_some()
+            || self.global_permissions_pending.is_some()
+            || !self.permissions.error.is_empty()
+            || self.elevation.blocking()
+            || self.elevation.is_elevated()
+            || (!self.permissions.is_override && self.elevation.on_send.is_none())
+        {
+            return None;
+        }
+        let admin_on_send = self.elevation.on_send == Some(true);
+        Some(DraftAccess {
+            mode: (self.permissions.is_override || !admin_on_send).then_some(self.permissions.mode),
+            admin_on_send,
+        })
     }
 
     fn switch_draft(&mut self, id: &str, project: Option<PathBuf>, carry: bool) {
@@ -334,42 +425,59 @@ impl Desktop {
         if id == key.as_str() && project == self.project {
             return;
         }
-        let choice = self.elevation.on_send;
+        let access = self.draft_access();
         self.elevation.detach();
-        if carry && self.session.is_empty() && (id.is_empty() || id.starts_with('@')) {
-            self.elevation.on_send = choice;
-        }
+        self.report_pending = None;
         self.edit_warning = None;
         // A note or an uncertain delivery belongs only to its original
         // session. Do not copy it into a new conversation as a plain prompt.
         let carry = carry
             && self.can_carry_draft()
             && !self.drafts.contains_key(id)
-            && !self.draft_attachments.contains_key(id)
+            && !self.draft_details.contains_key(id)
             && (self.attachments.is_empty() || self.project == project);
         self.close_preview();
         self.pending_override = None;
         self.override_indeterminate_block = false;
         self.override_note_inflight = None;
-        if !carry {
+        let restore = if !carry {
             if !self.draft.is_empty() || !self.attachments.is_empty() {
                 self.draft_scopes.insert(key.clone(), self.project.clone());
-                self.drafts
-                    .insert(key.clone(), std::mem::take(&mut self.draft));
+                if self.editor.expanded || !self.attachments.is_empty() || access.is_some() {
+                    self.draft_details.insert(
+                        key.clone(),
+                        DraftDetails {
+                            attachments: std::mem::take(&mut self.attachments),
+                            expanded: self.editor.expanded,
+                            access,
+                        },
+                    );
+                }
+                self.drafts.insert(key, std::mem::take(&mut self.draft));
             }
-            if !self.attachments.is_empty() {
-                self.draft_attachments
-                    .insert(key.clone(), std::mem::take(&mut self.attachments));
-            }
-            self.attachments = self.draft_attachments.remove(id).unwrap_or_default();
+            let details = self.draft_details.remove(id).unwrap_or_default();
+            self.attachments = details.attachments;
             self.draft = self.drafts.remove(id).unwrap_or_default();
-            self.draft_scopes.remove(id);
+            let same_scope = self.draft_scopes.remove(id).as_ref() == Some(&project);
             self.editor = Default::default();
+            if details.expanded {
+                // In the expanded editor Enter is always a line break.
+                self.editor.toggle();
+            }
+            details.access.filter(|_| same_scope && id.starts_with('@'))
         } else {
             self.editor.clear_cache();
-        }
+            access
+        };
         if id.is_empty() || id.starts_with('@') {
             self.reset_permissions(carry);
+            if let Some(choice) = restore {
+                self.elevation.on_send = Some(choice.admin_on_send);
+                if let Some(mode) = choice.mode {
+                    self.permissions.mode = mode;
+                    self.permissions.is_override = true;
+                }
+            }
             self.session.clear();
             self.scratch = if id.is_empty() {
                 scratch_id()
@@ -396,20 +504,28 @@ impl Desktop {
             .as_str()
             .unwrap_or_default()
             .into();
+        self.connection_workspace_tools = snapshot["connection_workspace_tools"].as_bool();
         self.custom_route = snapshot["custom_provider_id"].as_str().map(str::to_owned);
         self.effort = effort::Effort::from_snapshot(&snapshot["reasoning"]);
+        self.inputs = snapshot["composer"]["inputs"].clone();
         self.permissions = permissions::SessionPermissions::from_snapshot(
             &snapshot["permissions"],
             self.prefs.permission_mode,
         );
         self.threads.attached(&self.session);
         self.conversation.share_thumbnails(&self.thumbnails);
+        let follow_up_warning = self.reconcile_follow_up(snapshot);
+        self.conversation
+            .restore_folds(&self.session, self.folds.choices(&self.session));
         self.conversation.attach(snapshot);
+        // A reload on the same worker keeps the original report request.
+        if self.report_pending.is_some() {
+            self.conversation.report_requested();
+        }
         if self.library.is_running(&self.session) != self.conversation.busy() {
             let sid = self.session.clone();
             self.library.set_running(&sid, self.conversation.busy());
         }
-        self.reconcile_follow_up(snapshot);
         self.review = if self.project.is_some() {
             review::Review::from_snapshot(snapshot)
         } else {
@@ -421,13 +537,14 @@ impl Desktop {
         self.override_indeterminate_block = snapshot["recovery_required"] == true
             && snapshot["running"] == true
             && !self.conversation.busy();
-        self.stopping = false;
+        self.reconcile_stop();
         self.focus = self.panel.is_none();
         self.error = self
             .edit_warning
             .take()
             .filter(|(sid, _)| sid == &self.session)
             .map(|(_, warning)| warning)
+            .or(follow_up_warning)
             .unwrap_or_default();
         self.reveal_match();
         if self.override_indeterminate_block {
@@ -436,10 +553,18 @@ impl Desktop {
     }
 
     pub(super) fn new_conversation(&mut self, ctx: &Context) {
-        if !self.can_navigate() {
+        if !self.can_start_conversation() {
             return;
         }
-        self.local_space(ctx, false);
+        if self.keep_running_in_scope() {
+            if self.conversation.busy() {
+                self.library.set_running(&self.session, true);
+            }
+            self.activate_blank(&scratch_id(), self.project.clone(), false);
+            self.refresh_sessions();
+        } else {
+            self.local_space(ctx, false);
+        }
     }
 
     fn local_space(&mut self, ctx: &Context, carry: bool) {
@@ -528,15 +653,16 @@ impl Desktop {
             && (self.threads.inspecting() || self.conversation.busy())
             && (self.library.reveal.is_none() || !self.can_navigate())
         {
-            // Leaving the read-only inspector does not change the attachment.
+            // Return to the attached transcript without interrupting a live
+            // reply. A search result can target an earlier message in it.
             self.threads.root();
             self.threads.expand_on_attach = None;
-            self.library.reveal = None;
+            self.reveal_match();
             self.panel = None;
             self.focus = true;
             return;
         }
-        if id.is_empty() {
+        if id.is_empty() || (id.starts_with('@') && self.draft_scopes.get(id) != Some(&root)) {
             self.threads.expand_on_attach = None;
             self.library.reveal = None;
             return;
@@ -610,6 +736,20 @@ impl Desktop {
         if !self.can_navigate() {
             return;
         }
+        // A folderless conversation can also switch workers via Continue
+        // with tools, normally without a folder selection dialog.
+        if self.library.has_background_running(&self.session)
+            && plan.root.is_some()
+            && plan.root != self.project
+        {
+            self.scope.proposal = Some(plan);
+            self.panel = Some(Panel::Grant);
+            return;
+        }
+        self.stage_scope(ctx, plan, HashSet::new());
+    }
+
+    fn stage_scope(&mut self, ctx: &Context, plan: Proposal, confirmed_stops: HashSet<String>) {
         self.panel = None;
         self.error.clear();
         self.scope.pending = Some(Pending {
@@ -617,6 +757,7 @@ impl Desktop {
             plan,
             stage: Stage::Starting,
             admin: None,
+            confirmed_stops,
         });
         ctx.request_repaint();
     }
@@ -654,16 +795,36 @@ impl Desktop {
         self.begin_scope(ctx, plan);
     }
 
+    pub(super) fn can_change_chat_admin(&self) -> bool {
+        self.can_navigate()
+            && !self.library.has_running()
+            && self.can_carry_draft()
+            && !self.session.is_empty()
+            && !self.conversation.blocked()
+            && self.edit_draft.is_none()
+            && !self.threads.inspecting()
+            && self.session == self.conversation.session_id()
+    }
+
+    /// Work that the user can finish or remove before Admin starts or ends.
+    /// The new daemon would refuse the handoff only after the Windows prompt.
+    pub(super) fn admin_change_blocker(&self) -> Option<String> {
+        if let Some(title) = self.library.background_title(&self.session) {
+            return Some(
+                tr("Wait for the reply in “{}” to finish before changing access.")
+                    .replace("{}", &title),
+            );
+        }
+        (!self.conversation.busy() && self.conversation.queue.has_waiting())
+            .then(|| tr("Remove the queued message before changing access.").into())
+    }
+
     pub(super) fn begin_admin_change(&mut self, ctx: &Context, change: AdminChange) {
-        if !self.can_navigate()
-            || self.library.has_running()
-            || !self.can_carry_draft()
-            || self.session.is_empty()
-            || self.conversation.blocked()
-            || self.edit_draft.is_some()
-            || self.threads.inspecting()
-            || self.session != self.conversation.session_id()
-        {
+        if let Some(reason) = self.admin_change_blocker() {
+            self.error = reason;
+            return;
+        }
+        if !self.can_change_chat_admin() {
             self.error =
                 tr("Wait for the current operation to finish before changing access.").into();
             return;
@@ -692,6 +853,7 @@ impl Desktop {
             bridge,
             stage: Stage::Starting,
             admin: Some(change),
+            confirmed_stops: HashSet::new(),
         });
         ctx.request_repaint();
     }
@@ -700,8 +862,10 @@ impl Desktop {
         self.switch_draft(id, root, carry);
         self.model.clear();
         self.route.clear();
+        self.connection_workspace_tools = None;
         self.custom_route = None;
         self.effort = Default::default();
+        self.inputs = Value::Null;
         self.conversation = Default::default();
         self.conversation.share_thumbnails(&self.thumbnails);
         self.threads = Default::default();
@@ -729,12 +893,14 @@ impl Desktop {
         self.capabilities_report = None;
         self.sessions.clear();
         self.effort = Default::default();
+        self.inputs = Value::Null;
         self.submitting = None;
         self.opening = None;
         self.send_on_attach = false;
         self.carry_draft = false;
         self.edit_draft = None;
-        self.stopping = false;
+        self.report_pending = None;
+        self.stops.clear();
         self.close_preview();
         self.online = true;
         self.offline = false;
@@ -751,21 +917,13 @@ impl Desktop {
                 }
             }
         }
-        self.settings(json!({"op":"status"}));
-        self.request("capabilities", json!({}));
+        self.refresh_connection();
         self.refresh_sessions();
         match pending.admin {
             Some(AdminChange::Enter(draft)) => {
                 self.elevation.bind(&self.session);
                 if let Some(sent) = draft {
-                    if self.admin_draft() == sent && self.ready_to_send() {
-                        self.submit();
-                    } else {
-                        self.error = tr(
-                            "The conversation changed. Review your draft before sending it again.",
-                        )
-                        .into();
-                    }
+                    self.submit_permission_draft(sent);
                 }
             }
             Some(AdminChange::Leave(mode)) => {
@@ -773,6 +931,10 @@ impl Desktop {
                 self.set_session_permission_mode(mode);
             }
             None => {}
+        }
+        // Another daemon may still hold the old default. Ask this one too.
+        if self.default_access_refused() {
+            self.sync_global_permissions();
         }
     }
 
@@ -795,9 +957,27 @@ impl Desktop {
             match pending.advance(notice) {
                 Ok(Progress::Waiting) => {}
                 Ok(Progress::Activate(snapshot)) => {
+                    // The former daemon drains all of its actors on retirement.
+                    // Let completed replies disappear, but never interrupt a
+                    // conversation that started after the folder confirmation.
+                    if self.conversation.busy()
+                        || self
+                            .library
+                            .background_sessions(&self.session)
+                            .any(|id| !pending.confirmed_stops.contains(id))
+                    {
+                        pending.bridge.retire();
+                        self.threads.expand_on_attach = None;
+                        self.library.reveal = None;
+                        self.error =
+                            tr("Another reply started. Kepik kept the current workspace open.")
+                                .into();
+                        self.focus = true;
+                        self.refresh_sessions();
+                        return;
+                    }
                     if pending.admin.is_some()
                         && (!self.online
-                            || self.conversation.busy()
                             || self.project != pending.plan.root
                             || snapshot
                                 .as_ref()

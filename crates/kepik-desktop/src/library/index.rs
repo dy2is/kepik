@@ -4,7 +4,7 @@
 use super::marks::Marks;
 use chrono::{DateTime, Local, NaiveDate};
 use kepik_types::search::{Query, Text};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use unicode_segmentation::UnicodeSegmentation;
@@ -199,6 +199,24 @@ impl Index {
             });
         }
         self.rebuild_projects();
+    }
+
+    /// Only reuse saved metadata. A draft or a search excerpt is private
+    /// to its own view and must not become the conversation's title.
+    pub(super) fn running_metadata(&self, id: &str, cwd: &Option<PathBuf>) -> Option<Value> {
+        let mut item = json!({"session_id":id, "cwd":cwd, "running":true});
+        if let Some(entry) = self.saved.get(id) {
+            let row = &entry.row;
+            if &row.cwd != cwd {
+                return None;
+            }
+            item["title"] = json!(row.title);
+            item["updated_at_ms"] = json!(row.updated_at_ms);
+            item["continued_from"] = json!(row.continued_from);
+            item["branched"] = json!(row.branched);
+            item["has_subagents"] = json!(row.has_subagents);
+        }
+        Some(item)
     }
 
     pub fn clear_hits(&mut self) {
@@ -423,10 +441,14 @@ impl Index {
                 continue;
             };
             let source = marks.get(id);
+            let copy = marks.get(&child.row.id);
             let duplicate = child.row.cwd.is_some()
                 && !source.restored
                 && !source.archived
-                && source == marks.get(&child.row.id)
+                && !copy.restored
+                && !copy.archived
+                && source.pinned == copy.pinned
+                && source.title == copy.title
                 && self.saved.get(id).is_some_and(|original| {
                     original.row.cwd.is_none()
                         && original.row.updated_at_ms > 0

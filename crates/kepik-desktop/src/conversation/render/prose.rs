@@ -15,14 +15,69 @@ use std::{
     sync::Arc,
 };
 
+mod chunks;
 mod parse;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(in crate::conversation) use chunks::parsed_bytes;
+pub(super) use chunks::reasoning;
+pub(in crate::conversation) use chunks::Chunks;
 
 struct Block {
+    /// Lists around this block.
     depth: usize,
     quotes: usize,
+    /// Lists around the innermost quote, so its rail stays left of them.
+    rail: usize,
+    /// Drawn in the gutter, so wrapped lines align with the text.
+    marker: Option<LayoutJob>,
+    /// The item holds paragraphs, not just one line of text.
+    loose: bool,
     body: Body,
+}
+
+/// What stands above the first block of a part.
+#[derive(Clone, Copy, PartialEq)]
+enum Above {
+    Nothing,
+    Heading,
+    Text,
+}
+
+/// Prose stays within about 85 characters per line. Code and tables may use
+/// the whole column.
+const MEASURE: f32 = 680.;
+/// Room for a list marker, and the indent of one list level.
+const GUTTER: f32 = 28.;
+const LINE: f32 = 26.;
+/// Space between inline code and the edge of its pill.
+const CODE_PAD: f32 = 4.;
+
+impl Block {
+    fn is_heading(&self) -> bool {
+        matches!(self.body, Body::Text { heading: true, .. })
+    }
+
+    /// Space between ideas must clearly exceed the space between lines.
+    fn gap(&self, above: Above, previous: Option<&Block>) -> f32 {
+        let after_heading = previous.map_or(above == Above::Heading, Block::is_heading);
+        let text = |b: &Block| matches!(b.body, Body::Text { .. });
+        match previous {
+            None if above == Above::Nothing => 0.,
+            _ if self.is_heading() => 22.,
+            _ if after_heading => 6.,
+            Some(p) if self.depth > 0 && p.depth > 0 && text(self) && text(p) => {
+                if self.loose || self.marker.is_none() {
+                    8.
+                } else {
+                    4.
+                }
+            }
+            _ if self.marker.is_some() => 8.,
+            _ => 14.,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -54,6 +109,8 @@ enum Body {
 struct Table {
     columns: Vec<Alignment>,
     rows: Vec<Vec<Cell>>,
+    /// Longest cell and longest word of each column, in characters.
+    lengths: Vec<(usize, usize)>,
 }
 
 #[derive(Clone, Copy, Hash)]
@@ -80,6 +137,8 @@ struct Markdown;
 
 impl ComputerMut<(&str, Palette), Arc<Vec<Block>>> for Markdown {
     fn compute(&mut self, (text, palette): (&str, Palette)) -> Arc<Vec<Block>> {
+        #[cfg(test)]
+        chunks::PARSED.with(|n| n.set(n.get() + text.len()));
         Arc::new(parse::parse(text, palette))
     }
 }
@@ -111,6 +170,63 @@ fn link_rects(galley: &Galley, origin: Pos2, chars: &Range<usize>) -> Vec<Rect> 
         row_start += row.char_count_including_newline();
     }
     rects
+}
+
+/// Inline code to draw on a pill, as character ranges. The text engine can only
+/// fill the whole line behind it, and it aligns the two fonts by their tops.
+/// Move the code onto the baseline of the words around it instead.
+fn code_spans(ui: &Ui, job: &mut LayoutJob) -> Vec<Range<usize>> {
+    let ascent = |font: &FontId| {
+        let galley = ui.fonts(|f| f.layout_no_wrap("x".into(), font.clone(), Color32::WHITE));
+        galley.rows[0].glyphs[0].font_ascent
+    };
+    let mut spans: Vec<Range<usize>> = Vec::new();
+    let mut start = 0;
+    for i in 0..job.sections.len() {
+        let end = start + job.text[job.sections[i].byte_range.clone()].chars().count();
+        if job.sections[i].format.background != Color32::TRANSPARENT {
+            let is_text = |s: &&egui::text::LayoutSection| {
+                s.format.background == Color32::TRANSPARENT && !s.byte_range.is_empty()
+            };
+            let words = job.sections[..i].iter().rev().find(is_text);
+            let words = words.or_else(|| job.sections[i..].iter().find(is_text));
+            let words = words.map_or_else(ty::body_large, |s| s.format.font_id.clone());
+            let format = &mut job.sections[i].format;
+            format.background = Color32::TRANSPARENT;
+            if let Some(line) = format.line_height {
+                let lower = ascent(&words) - ascent(&format.font_id);
+                format.line_height = Some(line - lower.max(0.));
+            }
+            match spans.last_mut() {
+                Some(last) if last.end == start => last.end = end,
+                _ => spans.push(start..end),
+            }
+        }
+        start = end;
+    }
+    spans
+}
+
+/// The pills behind `spans`, one per line that a span covers.
+fn code_pills(galley: &Galley, origin: Pos2, spans: &[Range<usize>]) -> Vec<Rect> {
+    let mut pills = Vec::new();
+    let mut start = 0;
+    for row in &galley.rows {
+        let end = start + row.glyphs.len();
+        for span in spans.iter().filter(|s| s.start < end && s.end > start) {
+            let glyphs = &row.glyphs[span.start.max(start) - start..span.end.min(end) - start];
+            let (first, last) = (&glyphs[0], &glyphs[glyphs.len() - 1]);
+            let at = origin + row.pos.to_vec2();
+            let baseline = at.y + first.pos.y;
+            let size = first.font_height;
+            pills.push(Rect::from_min_max(
+                pos2(at.x + first.pos.x - CODE_PAD, baseline - size * 0.86),
+                pos2(at.x + last.max_x() + CODE_PAD, baseline + size * 0.32),
+            ));
+        }
+        start = end + usize::from(row.ends_with_newline);
+    }
+    pills
 }
 
 fn find_text_shape(shape: &Shape) -> Option<(Arc<Galley>, Pos2)> {
@@ -237,6 +353,27 @@ fn history_layout(ui: &Ui, job: LayoutJob) -> Arc<Galley> {
 }
 
 fn text_label(ui: &mut Ui, t: Theme, mut job: LayoutJob, links: &[LinkSpan], ink: Option<&Ink>) {
+    let code = code_spans(ui, &mut job);
+    if code.is_empty() {
+        return linked_label(ui, t, job, links, ink);
+    }
+    // Reserve the place behind the text, then fill it once the text has one.
+    let slot = ui.painter().add(Shape::Noop);
+    linked_label(ui, t, job, links, ink);
+    let text = ui.ctx().graphics(|g| {
+        let mut shapes = g.get(ui.layer_id())?.all_entries().skip(slot.0 + 1);
+        shapes.find_map(|entry| find_text_shape(&entry.shape))
+    });
+    if let Some((galley, origin)) = text {
+        let pills = code_pills(&galley, origin, &code);
+        let pills = pills
+            .into_iter()
+            .map(|r| Shape::rect_filled(r, shape::XS, t.raised));
+        ui.painter().set(slot, Shape::Vec(pills.collect()));
+    }
+}
+
+fn linked_label(ui: &mut Ui, t: Theme, mut job: LayoutJob, links: &[LinkSpan], ink: Option<&Ink>) {
     if let Some(ink) = ink {
         ink.tint(&mut job, ui.input(|i| i.time), t.primary);
     }
@@ -306,28 +443,48 @@ pub(crate) fn markdown(ui: &mut Ui, t: Theme, text: &str) {
 }
 
 fn render(ui: &mut Ui, t: Theme, text: &str, ink: Option<&Ink>) {
+    render_part(ui, t, text, ink, Above::Nothing);
+}
+
+fn render_part(ui: &mut Ui, t: Theme, text: &str, ink: Option<&Ink>, above: Above) {
     // Only the streaming message or a palette change needs a fresh parse.
     type Answers = FrameCache<Arc<Vec<Block>>, Markdown>;
     let blocks = ui.memory_mut(|m| m.caches.cache::<Answers>().get((text, Palette::from(t))));
     for (i, block) in blocks.iter().enumerate() {
         let ink = ink.filter(|_| i + 1 == blocks.len());
-        let inset = (block.depth.min(4) * 18 + block.quotes.min(3) * 16)
-            .min((ui.available_width() - 168.).max(0.) as usize);
-        if i > 0 {
-            let gap = if matches!(block.body, Body::Text { heading: true, .. }) {
-                12.
-            } else {
-                5.
-            };
+        let room = (ui.available_width() - 168.).max(0.);
+        let quoted = block.quotes.min(3) as f32 * 16.;
+        let mut inset = (block.depth.min(4) as f32 * GUTTER + quoted).min(room);
+        if block.marker.is_some() {
+            inset = inset.max(GUTTER);
+        }
+        let gap = block.gap(above, i.checked_sub(1).map(|i| &blocks[i]));
+        if gap > 0. {
             ui.add_space(gap);
         }
         // A single child UI gives each block a stable ID and its inset.
-        let margin = Margin {
-            left: inset as i8,
-            ..Default::default()
-        };
-        let bounds = ui.available_rect_before_wrap() - margin;
-        let rect = ui
+        let mut bounds = ui.available_rect_before_wrap();
+        let left = bounds.left();
+        bounds.min.x += inset;
+        if matches!(block.body, Body::Text { .. }) {
+            bounds.max.x = bounds.max.x.min(left + MEASURE.max(inset + 168.));
+        }
+        if let Some(marker) = &block.marker {
+            let gutter = Rect::from_min_max(
+                pos2(bounds.left() - GUTTER, bounds.top()),
+                pos2(bounds.left() - 8., bounds.bottom()),
+            );
+            // The child draws in the gutter without moving this cursor.
+            let mut side = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt((i, "marker"))
+                    .max_rect(gutter)
+                    .layout(Layout::top_down(Align::Max)),
+            );
+            let galley = side.fonts(|f| f.layout_job(marker.clone()));
+            side.add(egui::Label::new(galley).selectable(true));
+        }
+        let mut rect = ui
             .scope_builder(
                 egui::UiBuilder::new().id_salt(i).max_rect(bounds),
                 |ui| match &block.body {
@@ -340,8 +497,8 @@ fn render(ui: &mut Ui, t: Theme, text: &str, ink: Option<&Ink>) {
                 },
             )
             .response
-            .rect
-            + margin;
+            .rect;
+        rect.min.x = left;
         // The working indicator can be clipped while the last visible
         // text is still settling. Own the wake until Ink clears the tint.
         if ink.is_some_and(Ink::active)
@@ -350,20 +507,39 @@ fn render(ui: &mut Ui, t: Theme, text: &str, ink: Option<&Ink>) {
         {
             crate::design::motion::request_repaint_if_visible(ui.ctx(), None);
         }
-        if block.quotes > 0 && inset > 6 {
-            let x = rect.left() + inset as f32 - 10.;
-            rail(ui, rect, x, t.secondary);
+        let quoted = (block.rail.min(4) as f32 * GUTTER + quoted).min(room);
+        if block.quotes > 0 && quoted > 6. {
+            rail(ui, rect, left + quoted - 10., t.secondary);
         }
     }
 }
 
 impl Table {
+    /// A short column stays narrow and leaves the room to the one with
+    /// sentences. Widths come from the text and the viewport, never from the
+    /// active row or hover state.
+    fn widths(&self, width: f32) -> Vec<f32> {
+        let size = |chars: usize, most: f32| (chars as f32 * 7.6 + 26.).clamp(64., most);
+        // Keep short values like "10 min" together in a compact table.
+        let least =
+            |&(length, word): &(usize, usize)| size(if length <= 7 { length } else { word }, 200.);
+        let wanted = |c: &(usize, usize)| size(c.0, 420.).max(least(c));
+        let (min, full) = (
+            self.lengths.iter().map(least).sum::<f32>(),
+            self.lengths.iter().map(wanted).sum::<f32>(),
+        );
+        let share = ((width - min) / (full - min).max(1.)).clamp(0., 1.);
+        let grow = (width / full.max(1.)).max(1.);
+        self.lengths
+            .iter()
+            .map(|c| (least(c) + (wanted(c) - least(c)) * share) * grow)
+            .collect()
+    }
+
     fn show(&self, ui: &mut Ui, t: Theme) {
-        let count = self.columns.len().max(1);
         let width = ui.available_width();
-        // Widths depend on the viewport, never the active row or hover state.
-        let column = (width / count as f32).max(122.);
-        let total = count as f32 * column;
+        let widths = self.widths(width);
+        let total = widths.iter().sum::<f32>();
         ScrollArea::horizontal()
             .id_salt("table")
             .min_scrolled_width(1.)
@@ -385,7 +561,9 @@ impl Table {
                         .corner_radius(shape::list(i == 0, i + 1 == self.rows.len(), 0., 0.))
                         .show(ui, |ui| {
                             ui.horizontal_top(|ui| {
-                                for (cell_item, align) in row.iter().zip(&self.columns) {
+                                for ((cell_item, align), &column) in
+                                    row.iter().zip(&self.columns).zip(&widths)
+                                {
                                     let align = match align {
                                         Alignment::Center => Align::Center,
                                         Alignment::Right => Align::Max,
@@ -397,9 +575,9 @@ impl Table {
                                         |ui| {
                                             ui.set_width(column);
                                             Frame::new()
-                                                .inner_margin(Margin::symmetric(10, 7))
+                                                .inner_margin(Margin::symmetric(12, 9))
                                                 .show(ui, |ui| {
-                                                    ui.set_width(column - 20.);
+                                                    ui.set_width(column - 24.);
                                                     if !cell_item.job.text.is_empty() {
                                                         let mut cell = cell_item.job.clone();
                                                         cell.halign = align;
@@ -420,7 +598,7 @@ impl Table {
                             });
                         });
                 }
-                if total > width {
+                if total > width + 1. {
                     ui.add_space(8.);
                 }
             });
@@ -1014,6 +1192,7 @@ fn code(ui: &mut Ui, t: Theme, language: &str, source: &str, ink: Option<&Ink>) 
             if let Some(ink) = ink {
                 ink.tint(&mut job, ui.input(|i| i.time), t.primary);
             }
+            ui.spacing_mut().scroll.dormant_handle_opacity = 0.42;
             ScrollArea::horizontal()
                 .id_salt("code")
                 .min_scrolled_width(1.)

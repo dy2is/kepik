@@ -7,10 +7,11 @@ enum Action {
     Pin,
     Rename,
     CopyId,
+    Usage,
     Archive,
 }
 
-fn actions(ui: &mut Ui, t: Theme, row: &Row) -> Option<Action> {
+fn actions(ui: &mut Ui, t: Theme, row: &Row, show_usage: bool) -> Option<Action> {
     let mut action = None;
     ui.set_width(216.);
     ui.spacing_mut().item_spacing.y = shape::GAP;
@@ -22,12 +23,16 @@ fn actions(ui: &mut Ui, t: Theme, row: &Row) -> Option<Action> {
         },
         (ic::PENCIL_SIMPLE, tr("Rename"), Action::Rename),
         (ic::COPY, tr("Copy conversation ID"), Action::CopyId),
+        (ic::GAUGE, tr("Token usage"), Action::Usage),
         if row.archived {
             (ic::UNARCHIVE, tr("Restore"), Action::Archive)
         } else {
             (ic::ARCHIVE, tr("Archive"), Action::Archive)
         },
     ] {
+        if matches!(candidate, Action::Usage) && !show_usage {
+            continue;
+        }
         if panels::action(ui, t, glyph, name) {
             action = Some(candidate);
             ui.close();
@@ -92,8 +97,10 @@ impl Desktop {
         } else {
             r
         };
+        let show_usage = row.id == self.session && self.conversation.usage_for(&row.id).is_some();
         let Some(action) =
-            design::motion::menu_popup(ui, t, &r, 216., |ui| actions(ui, t, row)).flatten()
+            design::motion::menu_popup(ui, t, &r, 216., |ui| actions(ui, t, row, show_usage))
+                .flatten()
         else {
             return;
         };
@@ -111,14 +118,23 @@ impl Desktop {
                 self.apply_mark(&row.id, Change::Pin(!row.pinned));
             }
             Action::CopyId => ui.ctx().copy_text(row.id.clone()),
+            Action::Usage => self.panel = Some(Panel::Usage),
             Action::Archive => self.set_archive(&row.id, !row.archived),
         }
     }
 
     fn apply_mark(&mut self, id: &str, change: Change) -> bool {
+        let save_error = tr("Could not save your changes on this device.");
         if self.library.marks.apply(id, change).is_err() {
             self.library.unavailable = true;
+            // History and Rename already display the failure in the dialog.
+            if self.panel.is_none() {
+                self.error = save_error.into();
+            }
             return false;
+        }
+        if self.library.unavailable && self.error == save_error {
+            self.error.clear();
         }
         self.library.unavailable = false;
         self.library.rebuild();

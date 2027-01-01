@@ -198,6 +198,119 @@ fn result_opens_the_exact_user_message_or_reports_a_changed_replay() {
 }
 
 #[test]
+fn search_in_a_running_chat_marks_only_an_exact_hit_in_the_attached_transcript() {
+    for (session, n, valid) in [("same", 3, true), ("same", 6, false), ("other", 3, false)] {
+        let (ctx, mut app, mut peer) = desktop();
+        let snapshot = json!({
+            "session":{"session_id":"same","folderless":true,"cwd":"","model":"fixture"},
+            "attached":true,"recovery_required":false,"live_tail":[],"running":true,
+            "replay":[
+                {"session":"same","event":"turn_start","turn_id":"past","journal_n":1},
+                {"session":"same","event":"user","text":"Question","turn_id":"past","journal_n":2},
+                {"session":"same","event":"assistant","text":"Earlier reply","turn_id":"past","journal_n":3},
+                {"session":"same","event":"turn_end","reason":"done","turn_id":"past","journal_n":4},
+                {"session":"same","event":"turn_start","turn_id":"live","journal_n":5},
+                {"session":"same","event":"user","text":"More","turn_id":"live","journal_n":6}
+            ]
+        });
+        app.accept_snapshot(&snapshot, None, false);
+        // A stale selection may already name another chat even if the
+        // transcript still contains the same turn ID and journal position.
+        app.session = session.into();
+        app.draft = "unsent here".into();
+        app.panel = Some(Panel::History);
+        app.library.filter.query = "Earlier".into();
+        app.select_result(
+            &ctx,
+            &Row {
+                id: session.into(),
+                turn_id: Some("past".into()),
+                match_role: Some("assistant".into()),
+                match_journal_n: Some(n),
+                ..Default::default()
+            },
+        );
+        assert!(app.can_return_to_results() && app.library.reveal.is_none());
+        assert!(app.conversation.busy() && peer.next().is_none());
+        assert_eq!(app.draft, "unsent here");
+        assert_eq!(app.error.is_empty(), valid);
+
+        let t = app.theme;
+        let out = ctx.run(Default::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| app.conversation.show(ui, &t, true));
+        });
+        let reply = out.shapes.iter().find_map(|s| match &s.shape {
+            Shape::Text(txt) if txt.galley.job.text == "Earlier reply" => {
+                Some(txt.pos + txt.galley.size() * 0.5)
+            }
+            _ => None,
+        });
+        let center = reply.expect("completed message in the running chat");
+        let marked = out.shapes.iter().any(|s| {
+            matches!(&s.shape, Shape::Rect(r) if r.fill == t.muted && r.rect.width() == 4.
+                && r.rect.y_range().contains(center.y) && r.rect.right() < center.x)
+        });
+        assert_eq!(marked, valid);
+    }
+}
+
+#[test]
+fn background_activity_poll_waits_for_slow_search_but_explicit_refresh_invalidates_it() {
+    let (ctx, mut app, mut peer) = desktop();
+    app.open_library();
+    let (id, method, _) = peer.next().unwrap();
+    let mut active = page(0, 2);
+    active["sessions"][1]["running"] = json!(true);
+    peer.reply(id, &method, Ok(active));
+    app.receive(&ctx);
+    assert!(app.library.has_background_running(&app.session));
+
+    let poll = |app: &mut Desktop, time| {
+        let _ = ctx.run(
+            RawInput {
+                time: Some(time),
+                ..Default::default()
+            },
+            |ctx| app.poll_library(ctx),
+        );
+    };
+    app.library.filter.query = "orchard".into();
+    app.library.changed(0.);
+    assert!(app.library.results.is_empty());
+    poll(&mut app, 0.3);
+    let (search, method, params) = peer.next().unwrap();
+    assert_eq!(params["query"], "orchard");
+    poll(&mut app, 4.5);
+    assert!(peer.next().is_none());
+    let mut hit = page(0, 1);
+    hit["sessions"][0]["snippet"] = json!("An orchard");
+    hit["sessions"][0]["turn_id"] = json!("t1");
+    peer.reply(search, &method, Ok(hit.clone()));
+    app.receive(&ctx);
+    assert_eq!(app.library.results[0].turn_id.as_deref(), Some("t1"));
+    assert!(!app.library.loading());
+
+    poll(&mut app, 4.6);
+    poll(&mut app, 8.7);
+    let (id, method, params) = peer.next().expect("activity polling resumes");
+    assert_eq!(params["query"], "");
+    let mut finished = page(0, 2);
+    finished["sessions"][1]["running"] = json!(false);
+    peer.reply(id, &method, Ok(finished));
+    app.receive(&ctx);
+    assert!(!app.library.has_running());
+    poll(&mut app, 8.8);
+    let (search, method, params) = peer.next().unwrap();
+    assert_eq!(params["query"], "orchard");
+    app.refresh_sessions();
+    assert_eq!(peer.next().unwrap().2["query"], "");
+    hit["sessions"][0]["turn_id"] = json!("stale");
+    peer.reply(search, &method, Ok(hit));
+    app.receive(&ctx);
+    assert_eq!(app.library.results[0].turn_id.as_deref(), Some("t1"));
+}
+
+#[test]
 fn changing_a_query_rejects_late_pages_and_the_previous_daemons_responses() {
     let (ctx, mut app, mut peer) = desktop();
     app.panel = Some(Panel::History);
@@ -304,6 +417,76 @@ fn retyping_a_query_does_not_resurrect_stale_matches() {
 }
 
 #[test]
+fn a_partial_scan_keeps_the_attached_running_conversation_until_it_finishes() {
+    let (ctx, mut app, mut peer) = desktop();
+    app.session = "live".into();
+    app.conversation
+        .attach(&json!({"session":{"session_id":"live"},"running":true,
+        "replay":[{"session":"live","event":"turn_start","turn_id":"t"}]}));
+    app.library.publish(
+        &Request::default(),
+        &json!({"sessions":[
+            {"session_id":"live","title":"Working","cwd":null},
+            {"session_id":"old","title":"Older","cwd":null}
+        ]}),
+    );
+    for running in [true, false] {
+        if !running {
+            app.conversation
+                .frame(&json!({"event":"turn_end","session":"live","turn_id":"t","reason":"done"}));
+        }
+        app.refresh_sessions();
+        let (id, method, _) = peer.next().unwrap();
+        let mut partial = page(0, 0);
+        partial["partial"] = json!(true);
+        peer.reply(id, &method, Ok(partial));
+        app.receive(&ctx);
+        assert!(app.library.incomplete());
+        assert_eq!(app.library.recent.len(), usize::from(running));
+        if running {
+            let row = &app.library.recent[0];
+            assert!(row.id == "live" && row.running && row.title == "Working");
+        }
+    }
+}
+
+#[test]
+fn a_partial_scan_keeps_new_and_background_turns_in_the_same_folder() {
+    let (ctx, mut app, mut peer) = desktop();
+    app.session = "live".into();
+    app.conversation
+        .attach(&json!({"session":{"session_id":"live"},"running":true,
+        "replay":[{"session":"live","event":"turn_start","turn_id":"t"}]}));
+    let partial = |app: &mut Desktop, peer: &mut Peer| {
+        app.refresh_sessions();
+        let (id, method, _) = peer.next().unwrap();
+        let mut page = page(0, 0);
+        page["partial"] = json!(true);
+        peer.reply(id, &method, Ok(page));
+        app.receive(&ctx);
+    };
+    partial(&mut app, &mut peer);
+    assert_eq!(app.library.recent.len(), 1);
+    assert!(app.library.recent[0].running && app.library.recent[0].id == "live");
+    app.library.publish(&Request::default(), &json!({"sessions":[
+        {"session_id":"live","title":"Working","cwd":null,"continued_from":"parent","has_subagents":true},
+        {"session_id":"elsewhere","title":"Other","cwd":"/another-folder","running":true}
+    ]}));
+    app.library.set_running("live", true);
+    app.session = "next".into();
+    app.conversation
+        .attach(&json!({"session":{"session_id":"next"},"running":false}));
+    partial(&mut app, &mut peer);
+    assert_eq!(app.library.recent.len(), 1);
+    let row = &app.library.recent[0];
+    assert!(row.id == "live" && row.running && row.title == "Working");
+    assert!(row.has_subagents && row.continued_from.as_deref() == Some("parent"));
+    app.library.set_running("live", false);
+    partial(&mut app, &mut peer);
+    assert!(app.library.recent.is_empty());
+}
+
+#[test]
 fn incomplete_and_expired_pages_never_claim_complete_results() {
     let (ctx, mut app, mut peer) = desktop();
     app.open_library();
@@ -383,6 +566,29 @@ fn retry_keeps_the_query_scope_draft_and_selection_and_never_queues_a_second_ret
     assert!(app.library.focus);
     app.retry_library();
     assert!(peer.next().is_none());
+}
+
+#[test]
+fn an_empty_search_announces_the_wait_once() {
+    let (ctx, mut app, _peer) = desktop();
+    app.panel = Some(Panel::History);
+    app.library.filter.query = "galerie".into();
+    app.library.changed(0.);
+    let output = ctx.run(RawInput::default(), |ctx| {
+        CentralPanel::default().show(ctx, |ui| {
+            ui.set_width(388.);
+            app.search_view(ui, 720.);
+        });
+    });
+    let count = output
+        .shapes
+        .iter()
+        .filter(|s| {
+            matches!(&s.shape, Shape::Text(txt)
+        if txt.galley.job.text == tr("Searching…"))
+        })
+        .count();
+    assert_eq!(count, 1);
 }
 
 #[test]
@@ -924,6 +1130,16 @@ fn switching_away_from_a_running_session_in_same_project_keeps_running_indicator
     assert!(app.conversation.busy());
     assert!(!app.can_navigate());
     assert!(app.can_switch_in_scope());
+    assert_eq!(
+        app.navigation_hint(),
+        tr("Wait for replies to finish before changing folders.")
+    );
+    app.elevation.bind("s_run");
+    assert_eq!(
+        app.navigation_hint(),
+        tr("Wait for the reply or stop it before switching conversations.")
+    );
+    app.elevation.detach();
 
     let now_ms = chrono::Utc::now().timestamp_millis();
     app.library.publish(
@@ -1053,6 +1269,10 @@ fn switching_away_from_a_running_session_in_same_project_keeps_running_indicator
     assert_eq!(app.session, "s_peer");
     assert!(!app.conversation.busy());
     assert!(app.library.is_running("s_run"));
+    assert_eq!(
+        app.navigation_hint(),
+        tr("Wait for replies to finish before changing folders.")
+    );
 
     // A library response without explicit `running: false` preserves the running overlay.
     let (lib_id, lib_method, _) = peer.next().unwrap();

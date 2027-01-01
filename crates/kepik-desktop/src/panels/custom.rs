@@ -57,7 +57,13 @@ pub(crate) struct ProviderDraft {
     manual: String,
     original: Option<Value>,
     review: Option<Value>,
+    /// A save was on its way when the connection was replaced.
+    saving: bool,
+    /// The answer to a save was lost. The provider may exist already.
+    pub(super) save_lost: bool,
     hidden: BTreeSet<String>,
+    edits: models::Edits,
+    edited_service: Option<(String, u8)>,
     query: String,
 }
 
@@ -81,6 +87,15 @@ impl ProviderDraft {
             original: Some(row.clone()),
             ..Default::default()
         }
+    }
+
+    /// Drop the key and the preview that used it. Says which ones existed.
+    pub(super) fn forget_key(&mut self, saving: bool) -> (bool, bool) {
+        self.saving = saving;
+        (
+            !std::mem::take(&mut self.key).is_empty(),
+            self.review.take().is_some(),
+        )
     }
 
     fn format(&self) -> &'static str {
@@ -145,6 +160,9 @@ impl ProviderDraft {
         {
             p["hidden"] = json!(self.hidden);
         }
+        if let Some(overrides) = self.edits.for_provider(&review["preview_models"]) {
+            p["overrides"] = overrides;
+        }
         if !self.same_address() && !self.key.trim().is_empty() {
             p["key"] = json!(self.key.trim());
         }
@@ -172,10 +190,18 @@ impl ProviderDraft {
         account_field(ui, t, id, caption, text, hint, secret)
     }
 
-    fn form(&mut self, ui: &mut Ui, t: Theme) -> Option<Value> {
+    fn ready(&self) -> bool {
+        !self.base.trim().is_empty()
+    }
+
+    /// True once Enter asks for the preview from one of the fields.
+    fn form(&mut self, ui: &mut Ui, t: Theme) -> bool {
         let opening = begin_entry(ui.ctx(), true);
         let mut submit = false;
         group(ui, t, |ui| {
+            let entered = |field: &Response| {
+                field.lost_focus() && field.ctx.input(|i| i.key_pressed(Key::Enter))
+            };
             let label = Self::field(
                 ui,
                 t,
@@ -197,6 +223,7 @@ impl ProviderDraft {
                 "https://example.com/v1",
                 false,
             );
+            submit |= entered(&label) || entered(&url);
             if url.changed() && !self.key.is_empty() {
                 self.key.clear();
                 clear_key_field(ui.ctx());
@@ -247,7 +274,7 @@ impl ProviderDraft {
                 if self.original.is_some() {
                     subtitle(ui,t,tr("The destination changed. Saved keys stay at the original address until you confirm replacement."));
                 }
-                Self::field(
+                let key = Self::field(
                     ui,
                     t,
                     tr("API key (optional)"),
@@ -255,6 +282,7 @@ impl ProviderDraft {
                     tr("Leave blank for a server without a key"),
                     true,
                 );
+                submit |= entered(&key);
                 subtitle(
                     ui,
                     t,
@@ -262,7 +290,7 @@ impl ProviderDraft {
                 );
             }
             ui.add_space(6.);
-            Self::field(
+            let manual = Self::field(
                 ui,
                 t,
                 tr("Manual model IDs (optional)"),
@@ -270,18 +298,26 @@ impl ProviderDraft {
                 "model-a, model-b",
                 false,
             );
+            submit |= entered(&manual);
+            if submit && !self.ready() {
+                url.request_focus();
+            }
             subtitle(
                 ui,
                 t,
                 tr("Separate IDs with commas if the catalog is missing models."),
             );
         });
-        let ready = !self.base.trim().is_empty();
-        if !ready {
+        submit && self.ready()
+    }
+
+    /// The only way forward stays in view below the scrolling fields.
+    fn footer(&self, ui: &mut Ui, t: Theme) -> bool {
+        if !self.ready() {
             subtitle(ui, t, tr("Enter an API base URL to preview its models."));
         }
-        ui.add_enabled_ui(ready, |ui| {
-            submit = control(
+        ui.add_enabled_ui(self.ready(), |ui| {
+            control(
                 ui,
                 t,
                 ic::CPU,
@@ -289,13 +325,28 @@ impl ProviderDraft {
                 Kind::Primary,
                 vec2(ui.available_width(), 48.),
             )
-            .clicked();
-        });
-        if submit {
-            clear_key_field(ui.ctx());
-            return Some(self.preview_request());
-        }
-        None
+            .clicked()
+        })
+        .inner
+    }
+
+    fn footer_height(&self, ui: &Ui) -> f32 {
+        let gap = ui.spacing().item_spacing.y;
+        let hint = if self.ready() {
+            0.
+        } else {
+            gap + ui
+                .painter()
+                .layout(
+                    tr("Enter an API base URL to preview its models.").into(),
+                    design::type_scale::body_medium(),
+                    Color32::WHITE,
+                    ui.available_width(),
+                )
+                .size()
+                .y
+        };
+        8. + gap + hint + 48.
     }
 
     fn review(&mut self, ui: &mut Ui, t: Theme) -> Option<Value> {
@@ -370,10 +421,14 @@ impl ProviderDraft {
                 choice = self.save_request();
             }
         });
-        subtitle(ui,t,tr("Select a model for details. Capabilities come from the provider. Kepik sends text only here."));
+        subtitle(
+            ui,
+            t,
+            tr("Select a model to review and adjust its capabilities."),
+        );
         preferences::search(ui, t, &mut self.query, tr("Search models or capabilities"));
         let query = self.query.trim().to_lowercase();
-        models::preview(ui, t, models, &query, &mut self.hidden);
+        models::preview(ui, t, models, &query, &mut self.hidden, &mut self.edits);
         if choice.as_ref().is_some_and(Value::is_null) {
             self.leave_preview();
             return None;
@@ -381,6 +436,8 @@ impl ProviderDraft {
         choice
     }
 }
+
+pub(super) const SAVE_LOST: &str = "The connection was interrupted. This provider may already be saved. Check the list before saving it again.";
 
 impl Accounts {
     pub(crate) fn previewing(&self) -> bool {
@@ -416,6 +473,14 @@ impl Accounts {
                 .as_array()
                 .is_some_and(|a| !a.is_empty())
         {
+            let service = (
+                draft.base.trim().trim_end_matches('/').to_owned(),
+                draft.source,
+            );
+            if draft.edited_service.as_ref() != Some(&service) {
+                draft.edits = Default::default();
+                draft.edited_service = Some(service);
+            }
             draft.hidden = value["hidden"]
                 .as_array()
                 .into_iter()
@@ -430,8 +495,18 @@ impl Accounts {
         }
     }
 
+    pub(crate) fn save_interrupted(&mut self) {
+        if let Some(Entry::Provider(draft)) = &mut self.entry {
+            draft.save_lost = true;
+        }
+    }
+
     pub(crate) fn provider_saved(&mut self, op: &str, value: &Value) {
-        if op == "save_provider" && self.previewing() {
+        if op == "save_key" && matches!(self.entry, Some(Entry::Key(_))) {
+            self.entry = None;
+        } else if op == "save_provider"
+            && matches!(&self.entry, Some(Entry::Provider(draft)) if draft.review.is_some() || draft.saving)
+        {
             if let Some(id) = value["saved_provider"]
                 .as_str()
                 .filter(|id| definition(&self.info, id).is_some())
@@ -457,31 +532,40 @@ impl Desktop {
             return;
         };
         let reviewing = draft.review.is_some();
+        let top = ui.cursor().top();
         // Errors render OUTSIDE the scroll area: after a preview the
         // scroll offset sits at the bottom (where the button was), so
         // an in-scroll message at the top is invisible and the failure
         // looks like "nothing happened".
         if !self.accounts.message.is_empty() {
-            ui.label(
-                RichText::new(&self.accounts.message)
-                    .font(design::type_scale::body_medium())
-                    .color(t.error),
-            );
-            ui.add_space(6.);
+            failure(ui, t, &self.accounts.message);
         }
-        let action = ScrollArea::vertical()
+        let mut room = (h - (ui.cursor().top() - top)).min(ui.available_height());
+        if !reviewing {
+            room -= draft.footer_height(ui);
+        }
+        let (mut action, mut submit) = (None, false);
+        ui.spacing_mut().scroll.dormant_handle_opacity = 0.42;
+        ScrollArea::vertical()
             .id_salt(("provider-editor", reviewing))
-            .max_height(h.min(ui.available_height()).max(1.))
+            .max_height(room.max(1.))
             .auto_shrink([false, true])
             .animated(t.motion)
             .show(ui, |ui| {
                 if reviewing {
-                    draft.review(ui, t)
+                    action = draft.review(ui, t);
                 } else {
-                    draft.form(ui, t)
+                    submit = draft.form(ui, t);
                 }
-            })
-            .inner;
+            });
+        if !reviewing {
+            ui.add_space(8.);
+            submit |= draft.footer(ui, t);
+            if submit {
+                clear_key_field(ui.ctx());
+                action = Some(draft.preview_request());
+            }
+        }
         if let Some(p) = action {
             if !self.settings(p) {
                 // Never drop a click silently: a request is already in
@@ -495,7 +579,7 @@ impl Desktop {
     pub(crate) fn catalog_refresh(&mut self, ui: &mut Ui, source: &str, button: bool) {
         let t = self.theme;
         let watch = &self.accounts.watch;
-        if watch.partial {
+        if watch.partial && !self.accounts.models.is_empty() {
             subtitle(
                 ui,
                 t,
@@ -510,6 +594,12 @@ impl Desktop {
         ui.horizontal(|ui| {
             if button && icon(ui, t, ic::ARROW_CLOCKWISE, tr("Reload")).clicked() {
                 reload = true;
+            }
+            if self.accounts.models.is_empty() {
+                if busy {
+                    subtitle(ui, t, tr("Refreshing…"));
+                }
+                return;
             }
             let status = if busy {
                 tr("Refreshing…")
@@ -545,7 +635,9 @@ impl Desktop {
                 }
             }
             if reload {
-                let mut p = json!({"op":"connect","provider":source,"refresh":true});
+                let mut p = json!({
+                    "op":"connect","provider":source,"refresh":true,"prefer_provider":true
+                });
                 if clicked {
                     p["manual_reload"] = json!(true);
                 }
@@ -558,6 +650,177 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_catalog_preview_attributes_capabilities_to_the_provider() {
+        let ctx = Context::default();
+        crate::design::fonts(&ctx);
+        let t = Theme::new(Color32::BLUE, false, false);
+        let mut draft = ProviderDraft {
+            review: Some(json!({"preview_models":[{"id":"fixture","vision":false}]})),
+            ..Default::default()
+        };
+        let out = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                assert!(draft.review(ui, t).is_none());
+            });
+        });
+        let caption = "Select a model to review and adjust its capabilities.";
+        assert!(out.shapes.iter().any(|s| matches!(
+            &s.shape,
+            Shape::Text(line) if line.galley.text() == tr(caption)
+        )));
+        assert_ne!(preferences::locale::french(caption), caption);
+    }
+
+    #[test]
+    fn automatic_catalog_refresh_requests_verified_fallback_without_forcing_a_manual_probe() {
+        let ctx = Context::default();
+        crate::design::fonts(&ctx);
+        let (bridge, mut peer) = crate::bridge::fixture::pair();
+        let mut app = Desktop::with_bridge(&ctx, None, bridge, Default::default());
+        app.online = true;
+        app.panel = Some(Panel::Accounts);
+        app.accounts.info = json!({"presets":[{"id":"custom-lab","custom":true}]});
+        app.accounts.provider = "custom-lab".into();
+        app.accounts.catalog = true;
+        app.accounts.models = vec![json!({"id":"previous"})];
+        app.accounts.query = "prev".into();
+        for confirmed in [true, false] {
+            app.accounts.watch.last = Some(Instant::now() - REFRESH);
+            let _ = ctx.run(Default::default(), |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    app.catalog_refresh(ui, "custom-lab", true);
+                });
+            });
+            let (id, method, params) = peer.next().unwrap();
+            assert_eq!(method, "settings");
+            assert_eq!(
+                params,
+                json!({"op":"connect","provider":"custom-lab","refresh":true,"prefer_provider":true})
+            );
+            let result = if confirmed {
+                Ok(json!({"models":[{"id":"previous"}],"stale":true}))
+            } else {
+                Err("Access denied. Check the key and server.".into())
+            };
+            peer.reply(id, &method, result);
+            app.receive(&ctx);
+            assert_eq!(app.accounts.query, "prev");
+            assert_eq!(app.accounts.models.is_empty(), !confirmed);
+            assert_eq!(app.accounts.message.is_empty(), confirmed);
+            assert!(!app.accounts.refreshing() && peer.next().is_none());
+            assert!(app.accounts.watch.delay(Instant::now()).unwrap() > Duration::from_secs(58));
+        }
+    }
+
+    #[test]
+    fn a_new_connection_keeps_the_provider_form_without_its_key() {
+        let key_again = tr("The connection was interrupted. Enter the key again to continue.");
+        let preview_again = tr("The connection was interrupted. Preview the models again.");
+        let review = json!({"preview_id":"p","preview_models":[{"id":"m"}]});
+        for (key, reviewed, pending, notice) in [
+            ("synthetic", true, None, key_again),
+            ("synthetic", false, Some("preview_provider"), key_again),
+            ("synthetic", true, Some("save_provider"), ""),
+            ("", true, None, preview_again),
+            ("", false, Some("preview_provider"), ""),
+            ("", false, None, ""),
+        ] {
+            let ctx = Context::default();
+            crate::design::fonts(&ctx);
+            let (bridge, mut peer) = crate::bridge::fixture::pair();
+            let mut app = Desktop::with_bridge(&ctx, None, bridge, Default::default());
+            app.online = true;
+            app.panel = Some(Panel::Accounts);
+            app.accounts.info = json!({"presets":[{"id":"custom-lab","custom":true}]});
+            app.accounts.entry = Some(Entry::Provider(Box::new(ProviderDraft {
+                label: "Lab".into(),
+                base: "https://lab.example/v1".into(),
+                key: key.into(),
+                review: reviewed.then(|| review.clone()),
+                ..Default::default()
+            })));
+            let id = pending.map(|op| {
+                assert!(app.settings(json!({"op":op})));
+                peer.next().unwrap().0
+            });
+            peer.push(bridge::Notice::Frame(
+                json!({"event":bridge::RECONNECTED,"lost_sends":[]}),
+            ));
+            app.receive(&ctx);
+            let Some(Entry::Provider(draft)) = &app.accounts.entry else {
+                panic!("the form must stay open");
+            };
+            assert_eq!(
+                (draft.label.as_str(), draft.base.as_str()),
+                ("Lab", "https://lab.example/v1")
+            );
+            assert!(draft.key.is_empty() && draft.review.is_none());
+            assert_eq!(app.accounts.message, notice);
+            let Some(id) = id else { continue };
+            let saving = pending == Some("save_provider");
+            let answer = if saving {
+                json!({"saved_provider":"custom-lab","presets":[{"id":"custom-lab","custom":true}]})
+            } else {
+                review.clone()
+            };
+            peer.reply(id, "settings", Ok(answer));
+            app.receive(&ctx);
+            assert_eq!(app.accounts.entry.is_none(), saving);
+            // A preview without a key is still good. One with a lost key is not.
+            assert_eq!(app.accounts.previewing(), !saving && key.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_lost_answer_is_not_blamed_on_the_key_or_the_address() {
+        let maybe = tr(SAVE_LOST);
+        let key_again = tr("The connection was interrupted. Enter the key again to continue.");
+        for (key, op, notice) in [
+            ("synthetic", "save_provider", maybe),
+            ("", "save_provider", maybe),
+            ("synthetic", "preview_provider", key_again),
+            ("", "preview_provider", tr(bridge::INTERRUPTED)),
+            ("", "compatible_template", tr(bridge::INTERRUPTED)),
+        ] {
+            let ctx = Context::default();
+            crate::design::fonts(&ctx);
+            let (bridge, mut peer) = crate::bridge::fixture::pair();
+            let mut app = Desktop::with_bridge(&ctx, None, bridge, Default::default());
+            app.online = true;
+            app.panel = Some(Panel::Accounts);
+            app.accounts.entry = Some(Entry::Provider(Box::new(ProviderDraft {
+                label: "Lab".into(),
+                key: key.into(),
+                ..Default::default()
+            })));
+            assert!(app.settings(json!({"op":op})));
+            // The bridge settles the lost request before it says it is back.
+            let id = peer.next().unwrap().0;
+            peer.reply(id, "settings", Err(bridge::INTERRUPTED.into()));
+            peer.push(bridge::Notice::Frame(
+                json!({"event":bridge::RECONNECTED,"lost_sends":[]}),
+            ));
+            app.receive(&ctx);
+            assert_eq!(app.accounts.message, notice);
+            if op == "save_provider" {
+                let (id, _, params) = peer.next().unwrap();
+                assert_eq!(params, json!({"op":"status"}));
+                let presets = json!({"presets":[{"id":"custom-lab","custom":true}]});
+                peer.reply(id, "settings", Ok(presets));
+                app.receive(&ctx);
+                assert!(definition(&app.accounts.info, "custom-lab").is_some());
+                assert_eq!(app.accounts.message, notice);
+            }
+            assert!(peer.next().is_none());
+            let Some(Entry::Provider(draft)) = &app.accounts.entry else {
+                panic!("the form must stay open");
+            };
+            assert!(draft.label == "Lab" && draft.key.is_empty() && !draft.save_lost);
+        }
+    }
+
     #[test]
     fn catalog_refresh_is_lazy_and_errors_never_erase_known_models() {
         let mut watch = CatalogWatch::default();
@@ -598,6 +861,42 @@ mod tests {
                     .contains("synthetic-screen-secret")
             );
         }
+    }
+
+    #[test]
+    fn preview_choices_follow_the_address_and_list_but_never_another_provider() {
+        let mut accounts = Accounts {
+            entry: Some(Entry::Provider(Box::new(ProviderDraft {
+                base: "https://first.example/v1".into(),
+                ..Default::default()
+            }))),
+            ..Default::default()
+        };
+        let row = json!({"preview_id":"test","preview_models":[{"id":"m"}]});
+        accounts.provider_preview("preview_provider", &row);
+        let Some(Entry::Provider(draft)) = &mut accounts.entry else {
+            panic!()
+        };
+        let patch = json!({"vision":true,"audio":false,"tools":null});
+        for id in ["m", "unlisted"] {
+            draft.edits.add("", id, patch.as_object().unwrap().clone());
+        }
+        let request = draft.save_request().unwrap();
+        assert_eq!(request["overrides"], json!({"m":patch}));
+        draft.leave_preview();
+        draft.base.push('/');
+        accounts.provider_preview("preview_provider", &row);
+        let Some(Entry::Provider(draft)) = &mut accounts.entry else {
+            panic!()
+        };
+        assert_eq!(draft.save_request(), Some(request));
+        draft.leave_preview();
+        draft.base = "https://second.example/v1".into();
+        accounts.provider_preview("preview_provider", &row);
+        let Some(Entry::Provider(draft)) = &mut accounts.entry else {
+            panic!()
+        };
+        assert!(draft.save_request().unwrap().get("overrides").is_none());
     }
 
     #[test]

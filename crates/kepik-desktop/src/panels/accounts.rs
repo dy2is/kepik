@@ -9,6 +9,11 @@ impl Accounts {
             && (self.provider != "compatible" || self.info["can_import"] == true)
     }
 
+    pub(super) fn saving_key(&self) -> bool {
+        matches!(self.entry, Some(Entry::Key(_)))
+            && matches!(&self.request, Some((_, op)) if op == "save_key")
+    }
+
     pub(super) fn current_provider(&self) -> Option<Provider> {
         providers(&self.info)
             .into_iter()
@@ -267,6 +272,9 @@ impl Desktop {
             Some(Entry::Key(_) | Entry::Model(_) | Entry::Provider(_))
         ) {
             ui.data_mut(|d| d.insert_temp(Id::new("account-entry-focus"), true));
+        }
+        if entry.is_some() {
+            self.accounts.message.clear();
         }
         self.accounts.entry = entry;
         if let Some(request) = request {

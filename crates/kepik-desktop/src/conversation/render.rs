@@ -1,6 +1,6 @@
 //! Material transcript. Reserve tonal containment for the prompt, code and
 //! related tool calls. Keep the answer itself on the reading surface.
-use super::{Activity, CommandReport, Conversation, PendingApproval, Row, Status};
+use super::{tool_label, Activity, CommandReport, Conversation, PendingApproval, Row, Status};
 use crate::design::icons as icon;
 use crate::design::{
     control, elide,
@@ -23,6 +23,9 @@ mod prose;
 mod reveal;
 pub(super) use motion::Ink;
 pub(crate) use prose::markdown;
+#[cfg(test)]
+pub(super) use prose::parsed_bytes;
+pub(super) use prose::Chunks;
 pub(super) use reveal::Reveal;
 
 mod viewport;
@@ -43,6 +46,10 @@ const ACTION_GAP: f32 = 6.;
 
 // Measure the largest possible strip with the row, independent of hover,
 // animation and whether the current connection permits branching.
+/// Space between a question and the written answer: more than between two
+/// paragraphs of that answer.
+const ANSWER_GAP: f32 = 18.;
+
 fn reserve_actions(ui: &mut Ui, message: Rect, mine: bool) -> Rect {
     let width = ACTION_SIZE * if mine { 2. } else { 3. };
     let size = vec2(width, ACTION_SIZE);
@@ -64,6 +71,11 @@ fn reserve_actions(ui: &mut Ui, message: Rect, mine: bool) -> Rect {
 }
 
 impl Conversation {
+    #[cfg(test)]
+    pub(crate) fn transcript_entries_built(&self) -> usize {
+        self.layout_cache.built_entries
+    }
+
     pub fn show(
         &mut self,
         ui: &mut Ui,
@@ -100,6 +112,9 @@ impl Conversation {
         let minimized = is_window_minimized(ui.ctx());
         let animate = self.options.smooth && t.motion && active && !minimized;
         self.ink.advance(now, animate && self.streaming.is_some());
+        self.reasoning_ink
+            .advance(now, animate && self.thinking.is_some());
+        self.settle_reasoning();
         // Use the full height to decide when to show Latest, so its own
         // footer cannot change the threshold or keep itself on screen.
         let history = ui.available_rect_before_wrap();
@@ -107,6 +122,7 @@ impl Conversation {
         let scroll_height = history.height() - if latest_footer { 48. } else { 0. };
         let scroll = ScrollArea::vertical()
             .id_salt(("transcript", &self.session))
+            .min_scrolled_height(0.)
             .max_height(scroll_height)
             // egui's sticky end otherwise overrides a search target when an
             // old transcript first opens, or when moving away from Latest.
@@ -115,8 +131,17 @@ impl Conversation {
             .auto_shrink([false, false])
             .show_viewport(ui, |ui, viewport| {
                 let width = (ui.available_width() - 32.).clamp(1., 760.);
-                self.layout_cache
-                    .sync(ui, width, self.options, self.rows.len());
+                // Include one-shot scroll targets before consulting the saved
+                // width. Revealing a failed command can also open a tool burst.
+                self.pinned_rows
+                    .extend([reveal, self.reveal_row].into_iter().flatten());
+                self.layout_cache.sync(
+                    ui,
+                    width,
+                    self.options,
+                    self.rows.len(),
+                    !self.pinned_rows.is_empty(),
+                );
                 ui.vertical_centered(|ui| {
                     ui.allocate_ui_with_layout(
                         vec2(width, 0.),
@@ -127,10 +152,6 @@ impl Conversation {
                             ui.add_space(if width < 500. { 3. } else { 16. });
                             let mut layout = self.layout_cache.begin(ui, viewport);
                             let mut next_pinned = BTreeSet::new();
-                            // Text deltas already pin their row until measured. Between
-                            // deltas an offscreen answer can reuse that measurement.
-                            self.pinned_rows
-                                .extend([reveal, self.reveal_row].into_iter().flatten());
                             let mut action_targets = Vec::new();
                             let mut state = RowState::default();
                             let mut i = 0;
@@ -225,7 +246,7 @@ impl Conversation {
                                     }
                                     Row::Assistant(_) => {
                                         if state.prev_row == PrevRow::User {
-                                            ui.add_space(8.);
+                                            ui.add_space(state.answer_gap);
                                         } else if state.prev_row == PrevRow::Assistant {
                                             ui.add_space(4.);
                                         }
@@ -261,6 +282,7 @@ impl Conversation {
                                     }
                                 }
                                 let mut animating = false;
+                                let mut folded = None;
                                 let branch = || {
                                     if can_branch {
                                         self.branch_points.get(&i).map(String::as_str)
@@ -275,17 +297,31 @@ impl Conversation {
                                             .get(&i)
                                             .map(Vec::as_slice)
                                             .unwrap_or(&[]);
-                                        let (bubble, clicked_att) =
-                                            user(ui, t, s, atts, &self.thumbnails);
+                                        let (bubble, clicked_att) = user(
+                                            ui,
+                                            t,
+                                            s,
+                                            atts,
+                                            &self.thumbnails,
+                                            self.omitted_image_rows
+                                                .get(&i)
+                                                .copied()
+                                                .map(crate::preferences::locale::image_omission),
+                                        );
                                         if let Some(att) = clicked_att {
                                             action =
                                                 Some(super::MessageAction::PreviewAttachment(att));
                                         }
                                         Reveal::mark(&mut self.reveal, ui, t, i, bubble);
+                                        let slot = reserve_actions(ui, bubble, true);
+                                        // Buttons under the bubble already add most of it.
+                                        state.answer_gap = (ANSWER_GAP
+                                            - (slot.bottom() - bubble.bottom()))
+                                        .max(8.);
                                         action_targets.push(ActionTarget {
                                             row: i,
                                             message: bubble,
-                                            slot: reserve_actions(ui, bubble, true),
+                                            slot,
                                             mine: true,
                                             turn: branch(),
                                             can_override: false,
@@ -323,7 +359,7 @@ impl Conversation {
                                         prompt,
                                         open,
                                     } => {
-                                        let _ = user(ui, t, objective, &[], &self.thumbnails);
+                                        let _ = user(ui, t, objective, &[], &self.thumbnails, None);
                                         animating = disclosure(
                                             ui,
                                             t,
@@ -336,17 +372,30 @@ impl Conversation {
                                         );
                                         state.prev_row = PrevRow::Notice;
                                     }
-                                    Row::Summary { text, open } => {
-                                        animating = disclosure(
+                                    Row::Summary { text, open, note } => {
+                                        let live = self.thinking == Some(i);
+                                        let title = note.title(live);
+                                        let ink = (live && animate).then_some(&self.reasoning_ink);
+                                        let was_open = *open;
+                                        animating = titled_disclosure(
                                             ui,
                                             t,
-                                            icon::PATH,
-                                            tr("Reasoning summary"),
+                                            Header {
+                                                glyph: icon::BRAIN,
+                                                title: &title.text,
+                                                time: title.time.as_deref(),
+                                                name: &title.name,
+                                                live,
+                                            },
                                             open,
                                             |ui| {
-                                                prose::answer(ui, t, text);
+                                                prose::reasoning(ui, t, text, &mut note.body, ink);
                                             },
                                         );
+                                        if *open != was_open {
+                                            note.choice = Some(*open);
+                                            folded = Some((note.id.clone(), *open));
+                                        }
                                         ui.add_space(4.);
                                         state.prev_row = PrevRow::Notice;
                                         state.trailing = 4.;
@@ -354,7 +403,9 @@ impl Conversation {
                                     Row::Activity(item) => {
                                         is_visible_activity = true;
                                         let queued = state.busy && item.status == Status::Pending;
-                                        state.busy |= item.status == Status::Pending;
+                                        // Background children never queue the next parent tool.
+                                        state.busy |=
+                                            item.agent.is_none() && item.status == Status::Pending;
                                         if let Some(n) = item.agent {
                                             if spawn_row(
                                                 ui,
@@ -404,7 +455,7 @@ impl Conversation {
                                             notice(ui, t.error, icon::WARNING, text);
                                         }
                                         if let Some(issue) =
-                                            issue.as_deref().filter(|i| i.is_context())
+                                            issue.as_deref().filter(|i| i.explained)
                                         {
                                             animating = disclosure(
                                                 ui,
@@ -441,6 +492,9 @@ impl Conversation {
                                         state.trailing = 4.;
                                     }
                                 });
+                                if let Some((id, open)) = folded {
+                                    self.folds.record(&id, open);
+                                }
                                 if animating {
                                     next_pinned.insert(i);
                                 }
@@ -475,7 +529,11 @@ impl Conversation {
                                 }
                                 if self.pending_approvals.is_empty() {
                                     if let Some(reason) = self.blocked_reason() {
-                                        notice(ui, t.error, icon::WARNING, reason);
+                                        // The window says once that the view is
+                                        // out of date, beside the button for it.
+                                        if !self.needs_reload() {
+                                            notice(ui, t.error, icon::WARNING, reason);
+                                        }
                                     } else if self.running {
                                         let mut progress = self.tool_progress();
                                         if self.waiting_since.is_some() {
@@ -1049,6 +1107,15 @@ fn action_background(p: &egui::Painter, button: &egui::Response, selected: bool,
     state.paint(p, rect, radius, t.primary, t.primary);
 }
 
+struct Header<'a> {
+    glyph: &'a str,
+    title: &'a str,
+    /// Painted after the title, but absent from the accessible name.
+    time: Option<&'a str>,
+    name: &'a str,
+    live: bool,
+}
+
 fn disclosure(
     ui: &mut Ui,
     t: Theme,
@@ -1057,20 +1124,45 @@ fn disclosure(
     open: &mut bool,
     add: impl FnOnce(&mut Ui),
 ) -> bool {
+    let header = Header {
+        glyph,
+        title,
+        time: None,
+        name: title,
+        live: false,
+    };
+    titled_disclosure(ui, t, header, open, add)
+}
+
+fn titled_disclosure(
+    ui: &mut Ui,
+    t: Theme,
+    header: Header<'_>,
+    open: &mut bool,
+    add: impl FnOnce(&mut Ui),
+) -> bool {
+    let Header {
+        glyph,
+        title,
+        time,
+        name,
+        live,
+    } = header;
     let font = ty::emphasized(ty::label_large());
-    let width = (ui
-        .painter()
-        .layout_no_wrap(title.into(), font.clone(), t.muted)
-        .size()
-        .x
-        + 76.)
-        .min(ui.available_width());
+    let measure =
+        |text: String, font: FontId| ui.painter().layout_no_wrap(text, font, t.muted).size().x;
+    // Size the time for zeros, so the header does not shake at each digit.
+    let time_width = time.map_or(0., |time| {
+        let widest = time.replace(|c: char| c.is_ascii_digit(), "0");
+        10. + measure(widest, ty::label_large())
+    });
+    let width = (measure(title.into(), font.clone()) + time_width + 76.).min(ui.available_width());
     let (rect, response) = ui.allocate_exact_size(vec2(width, 48.), Sense::click());
     if response.clicked() {
         *open = !*open;
     }
     response
-        .widget_info(|| WidgetInfo::selected(WidgetType::Button, response.enabled(), *open, title));
+        .widget_info(|| WidgetInfo::selected(WidgetType::Button, response.enabled(), *open, name));
     ui.ctx()
         .accesskit_node_builder(response.id, |node| node.set_expanded(*open));
     let response = response.on_hover_cursor(CursorIcon::PointingHand);
@@ -1086,16 +1178,25 @@ fn disclosure(
         Align2::CENTER_CENTER,
         glyph,
         symbol(20.),
-        t.tertiary,
+        if live { t.primary } else { t.tertiary },
     );
-    let title = elide(p, title, font.clone(), (width - 69.).max(1.));
-    p.text(
+    let title = elide(p, title, font.clone(), (width - time_width - 69.).max(1.));
+    let title = p.text(
         pos2(rect.left() + 35., y),
         Align2::LEFT_CENTER,
         title,
         font,
         t.muted.lerp_to_gamma(t.text, emphasis),
     );
+    if let Some(time) = time {
+        p.text(
+            pos2(title.right() + 10., y),
+            Align2::LEFT_CENTER,
+            time,
+            ty::label_large(),
+            t.muted,
+        );
+    }
     let angle =
         Spring::FastSpatial.sample(ui.ctx(), response.id.with("disclosure"), *open, t.motion);
     chevron(p, pos2(rect.right() - 18., y), angle, t.muted);
@@ -1104,15 +1205,19 @@ fn disclosure(
             .inner_margin(Margin {
                 left: 24,
                 right: 8,
-                top: 4,
+                top: 8,
                 bottom: 6,
             })
             .show(ui, add);
-        let rect = body.response.rect;
+        // The rail starts level with the first line, not against the header.
+        let mut rect = body.response.rect;
+        rect.min.y += 8.;
         rail(ui, rect, rect.left() + 9., t.outline);
         ui.add_space(6.);
     });
-    col.mounted && (!col.active || col.spatial < 0.999 || col.effects < 0.999)
+    // A disclosure click changes both widths, even without animation.
+    response.clicked()
+        || (col.mounted && (!col.active || col.spatial < 0.999 || col.effects < 0.999))
 }
 
 fn rail(ui: &Ui, rect: Rect, x: f32, color: Color32) {
@@ -1142,6 +1247,7 @@ fn user(
     prompt: &str,
     attachments: &[crate::attachments::Attachment],
     thumbnails: &crate::attachments::ThumbnailCache,
+    image_note: Option<String>,
 ) -> (Rect, Option<crate::attachments::Attachment>) {
     let width = (ui.available_width() * 0.84 - 36.).max(1.);
     ui.with_layout(Layout::top_down(Align::Max), |ui| {
@@ -1172,6 +1278,18 @@ fn user(
                 }
                 if !prompt.is_empty() || attachments.is_empty() {
                     plain(ui, prompt, ty::body_large(), 24., t.on_accent);
+                }
+                if let Some(note) = image_note {
+                    ui.add_space(6.);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(note)
+                                .font(ty::body_small())
+                                .color(t.on_accent),
+                        )
+                        .wrap()
+                        .selectable(false),
+                    );
                 }
             })
             .response;
@@ -1225,23 +1343,41 @@ fn copy_button(ui: &mut Ui, t: Theme, content: &str, label: &str, width: f32) {
 }
 
 impl Status {
+    pub(super) fn label(self) -> &'static str {
+        tr(match self {
+            Self::Pending => "Running",
+            Self::Succeeded => "Succeeded",
+            Self::Failed => "Failed",
+            Self::NotStarted => "Not started",
+            Self::Refused => "Refused",
+            Self::Skipped => "Not executed",
+            Self::Cached => "Cached",
+            Self::Exited => "Finished",
+            Self::CheckFiles => "Check files",
+            Self::NoMatch => "No match",
+            Self::Started => "Started",
+            Self::Interrupted => "Interrupted",
+            Self::Timeout => "Timed out",
+            Self::Unverified => "Unverified",
+        })
+    }
+
     pub(super) fn style(self, t: Theme) -> (&'static str, &'static str, Color32) {
-        match self {
-            Self::Pending => (tr("Running"), icon::HOURGLASS_SIMPLE, t.primary),
-            Self::Succeeded => (tr("Succeeded"), icon::CHECK, t.success),
-            Self::Failed => (tr("Failed"), icon::WARNING, t.error),
-            Self::NotStarted => (tr("Not started"), icon::WARNING, t.error),
-            Self::Refused => (tr("Refused"), icon::MINUS_CIRCLE, t.error),
-            Self::Skipped => (tr("Not executed"), icon::MINUS_CIRCLE, t.muted),
-            Self::Cached => (tr("Cached"), icon::CLOCK, t.muted),
-            Self::Exited => (tr("Finished"), icon::TERMINAL, t.muted),
-            Self::CheckFiles => (tr("Check files"), icon::INFO, t.primary),
-            Self::NoMatch => (tr("No match"), icon::MAGNIFYING_GLASS, t.muted),
-            Self::Started => (tr("Started"), icon::CLOCK, t.muted),
-            Self::Interrupted => (tr("Interrupted"), icon::STOP, t.muted),
-            Self::Timeout => (tr("Timed out"), icon::WARNING, t.error),
-            Self::Unverified => (tr("Unverified"), icon::WARNING, t.error),
-        }
+        let (glyph, color) = match self {
+            Self::Pending => (icon::HOURGLASS_SIMPLE, t.primary),
+            Self::Succeeded => (icon::CHECK, t.success),
+            Self::Refused => (icon::MINUS_CIRCLE, t.error),
+            Self::Skipped => (icon::MINUS_CIRCLE, t.muted),
+            Self::Cached | Self::Started => (icon::CLOCK, t.muted),
+            Self::Exited => (icon::TERMINAL, t.muted),
+            Self::CheckFiles => (icon::INFO, t.primary),
+            Self::NoMatch => (icon::MAGNIFYING_GLASS, t.muted),
+            Self::Interrupted => (icon::STOP, t.muted),
+            Self::Failed | Self::NotStarted | Self::Timeout | Self::Unverified => {
+                (icon::WARNING, t.error)
+            }
+        };
+        (self.label(), glyph, color)
     }
 }
 
@@ -1266,6 +1402,11 @@ fn spawn_row(
             format!("{} {}, {label}", tr("Sub-agent"), agent.name),
         )
     });
+    if !agent.objective.is_empty() {
+        ui.ctx().accesskit_node_builder(response.id, |node| {
+            node.set_description(agent.task_description())
+        });
+    }
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         let state = Interaction::sample(&response, t);
@@ -1324,13 +1465,21 @@ fn spawn_row(
                 t.text,
             )
             .right();
-        let action = tr("spawn");
-        if end - right
+        let objective = agent.objective.lines().next().unwrap_or_default();
+        let progress = (status == Status::Pending && !agent.active_tool.is_empty())
+            .then(|| format!("{} · {}", tr("Last tool"), tool_label(&agent.active_tool)));
+        // On narrow rows the tool alone can crowd the task off the second line.
+        let compact = rect.width() <= 365. && !objective.is_empty();
+        let action = progress
+            .as_deref()
+            .filter(|_| compact)
+            .unwrap_or_else(|| tool_label("spawn"));
+        let fits = end - right
             > 12.
                 + p.layout_no_wrap(action.into(), ty::label_medium(), t.muted)
                     .size()
-                    .x
-        {
+                    .x;
+        if fits {
             p.text(
                 pos2(right + 9., y - 10.),
                 Align2::LEFT_CENTER,
@@ -1339,10 +1488,9 @@ fn spawn_row(
                 t.muted,
             );
         }
-        let objective = agent.objective.lines().next().unwrap_or_default();
         let detail;
-        let subtitle = if status == Status::Pending && !agent.active_tool.is_empty() {
-            detail = format!("{} · {objective}", agent.active_tool);
+        let subtitle = if let Some(tool) = progress.filter(|_| !(compact && fits)) {
+            detail = format!("{tool} · {objective}");
             detail.as_str()
         } else {
             objective
@@ -1356,7 +1504,7 @@ fn spawn_row(
     }
     response
         .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(format!("{} · {label}\n{}", agent.name, agent.objective))
+        .on_hover_text(agent.hint(label))
         .clicked()
 }
 
@@ -1389,26 +1537,13 @@ fn activity(
     };
     let multiline = item.label == "exec" && item.target.contains('\n');
     let action = match item.label.as_str() {
-        "read" => tr("Read"),
-        "write" => tr("Write"),
-        "edit" => tr("Edit"),
-        "list" | "list_dir" => tr("List files"),
-        "glob" => tr("Find files"),
-        "search" | "grep" => tr("Search"),
         "update_plan" if item.status == Status::Succeeded => tr("Updated plan"),
-        "update_plan" => tr("Update plan"),
         "load_skill" if item.status == Status::Succeeded => tr("Loaded skill"),
-        "load_skill" => tr("Load skill"),
-        other => other,
+        name => tool_label(name),
     };
     let summary;
     let target = if multiline {
-        summary = format!(
-            "{} · {} {}",
-            tr("Command"),
-            item.target.lines().count(),
-            tr("lines")
-        );
+        summary = format!("{} {}", item.target.lines().count(), tr("lines"));
         summary.as_str()
     } else {
         item.target.as_str()
@@ -1518,16 +1653,26 @@ fn activity(
             .corner_radius(shape::list(false, last, 0., 0.))
             .show(ui, |ui| {
                 ui.set_width((width - 32.).max(1.));
-                if multiline {
-                    ScrollArea::vertical()
+                if item.label == "exec" && !item.target.is_empty() {
+                    // PowerShell commands often wrap to dozens of lines
+                    // without a newline. Bound the rendered height, keeping
+                    // the full command scrollable and the exit code in view.
+                    let command = ScrollArea::vertical()
                         .id_salt(("command", response.id))
                         .min_scrolled_height(180.)
                         .max_height(180.)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
-                            plain(ui, &item.target, ty::code_medium(), 20., t.text);
+                            let font = if multiline {
+                                ty::code_medium()
+                            } else {
+                                ty::title_small()
+                            };
+                            plain(ui, &item.target, font, 20., t.text);
                         });
-                    copy(ui, t, &item.target);
+                    if multiline || command.content_size.y > command.inner_rect.height() {
+                        copy(ui, t, &item.target);
+                    }
                 } else if !item.target.is_empty() {
                     plain(ui, &item.target, ty::title_small(), 20., t.text);
                 }
@@ -1554,20 +1699,7 @@ fn activity(
                 if item.truncated {
                     plain(ui, tr("Partial output"), ty::label_large(), 20., t.muted);
                 }
-                let receipt = |ui: &mut Ui| {
-                    if let Some(id) = &item.receipt {
-                        plain(
-                            ui,
-                            &format!("{} {id}", tr("Receipt")),
-                            ty::body_medium(),
-                            20.,
-                            t.muted,
-                        );
-                    }
-                };
-                if item.label != "exec" {
-                    receipt(ui);
-                }
+
                 if let Some(hint) = item.command.and_then(CommandReport::access_detail) {
                     ui.add_space(4.);
                     plain(ui, hint, ty::body_medium(), 20., t.text);
@@ -1598,7 +1730,12 @@ fn activity(
                                 plain(ui, item.displayed_output(), ty::code_medium(), 20., t.text);
                             });
                     } else {
-                        plain(ui, item.displayed_output(), ty::code_medium(), 20., t.text);
+                        let font = if item.reports.is_some() {
+                            ty::body_medium()
+                        } else {
+                            ty::code_medium()
+                        };
+                        plain(ui, item.displayed_output(), font, 20., t.text);
                     }
                 } else if item.output.is_empty() {
                     let message = if queued {
@@ -1632,11 +1769,16 @@ fn activity(
                     }
                     plain(ui, command.detail(), ty::body_medium(), 20., t.muted);
                 }
-                if item.label == "exec" {
-                    receipt(ui);
+                // The exact name helps a diagnosis, next to the receipt.
+                let tool = Some(&item.label).filter(|name| *name != action);
+                for (caption, id) in [("Tool", tool), ("Receipt", item.receipt.as_ref())] {
+                    if let Some(id) = id {
+                        let text = format!("{} {id}", tr(caption));
+                        plain(ui, &text, ty::body_medium(), 20., t.muted);
+                    }
                 }
                 if !item.output.is_empty() {
-                    if item.console.is_some() {
+                    if item.console.is_some() || item.reports.is_some() {
                         copy_button(ui, t, &item.output, tr("Copy receipt"), 228.);
                     } else {
                         copy(ui, t, &item.output);
@@ -1647,7 +1789,8 @@ fn activity(
     if last {
         ui.add_space(8.);
     }
-    col.mounted && (!col.active || col.spatial < 0.999 || col.effects < 0.999)
+    response.clicked()
+        || (col.mounted && (!col.active || col.spatial < 0.999 || col.effects < 0.999))
 }
 
 /// Single-line M3E input used by `ask_card`. Returns the trimmed text and
@@ -2209,7 +2352,8 @@ fn tool_burst(
         rail(ui, rect, rect.left() + 6., t.outline);
     });
     ui.add_space(8.);
-    col.mounted && (!col.active || col.spatial < 0.999 || col.effects < 0.999)
+    response.clicked()
+        || (col.mounted && (!col.active || col.spatial < 0.999 || col.effects < 0.999))
 }
 
 #[cfg(test)]
@@ -2384,6 +2528,89 @@ mod virtualization_tests {
             Shape::Text(t) if t.galley.job.text == text => Some(t.pos),
             _ => None,
         })
+    }
+
+    #[test]
+    fn previous_width_restores_wrapping_and_latest_until_a_stream_changes() {
+        let ctx = Context::default();
+        crate::design::fonts(&ctx);
+        let mut conv = Conversation::default();
+        conv.attach(&json!({"session":{"session_id":"widths"}}));
+        conv.frame(&json!({"session":"widths","event":"turn_start","turn_id":"live"}));
+        for i in 0..40 {
+            conv.frame(&json!({"session":"widths","event":"user",
+                "text":format!("Question {i} {}", "more text to wrap ".repeat(9))}));
+        }
+        conv.frame(&json!({"session":"widths","event":"text","text":"Latest reply"}));
+        let settle = |conv: &mut Conversation, width| {
+            transcript(&ctx, conv, width);
+            let out = transcript(&ctx, conv, width);
+            let last = line(&out, "Latest reply").expect("reply at the bottom");
+            assert!(!conv.show_latest);
+            (conv.layout_cache.height(), last)
+        };
+        let narrow = settle(&mut conv, 410.);
+        let wide = settle(&mut conv, 720.);
+        assert!(narrow.0 > wide.0 + 500.);
+        conv.layout_cache.built_entries = 0;
+        conv.layout_cache.rendered_rows = 0;
+        for _ in 0..2 {
+            assert_eq!(settle(&mut conv, 410.), narrow);
+            assert_eq!(settle(&mut conv, 720.), wide);
+        }
+        assert_eq!(conv.layout_cache.built_entries, 0);
+        assert!(conv.layout_cache.rendered_rows < 8 * 20);
+        conv.frame(
+            &json!({"session":"widths","event":"text","text":" additional prose".repeat(90)}),
+        );
+        transcript(&ctx, &mut conv, 410.);
+        assert_eq!(conv.layout_cache.built_entries, 41);
+        assert!(conv.layout_cache.height() > narrow.0 + 100.);
+    }
+
+    #[test]
+    fn previous_width_expires_when_a_tool_opens_with_motion_disabled() {
+        let ctx = Context::default();
+        crate::design::fonts(&ctx);
+        let mut conv = Conversation::default();
+        conv.attach(&json!({"session":{"session_id":"controls"},"replay":[
+            {"session":"controls","event":"turn_start","turn_id":"t"},
+            {"session":"controls","event":"tool","call_id":"c","tool":"read","arguments":{"path":"a.rs"}},
+            {"session":"controls","event":"result","call_id":"c","tool":"read","status":"succeeded","executed":true,"text":"Receipt contents"}
+        ]}));
+        transcript(&ctx, &mut conv, 610.);
+        let closed = conv.layout_cache.height();
+        let out = transcript(&ctx, &mut conv, 510.);
+        let pos = line(&out, "a.rs").unwrap() + vec2(5., 5.);
+        let theme = Theme::new(Color32::BLUE, false, false);
+        for pressed in [true, false] {
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(510., 420.))),
+                    events: vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        conv.show(ui, &theme, true);
+                    });
+                },
+            );
+        }
+        assert!(conv.pinned_rows.contains(&0));
+        conv.layout_cache.built_entries = 0;
+        let reopened = transcript(&ctx, &mut conv, 610.);
+        assert_eq!(conv.layout_cache.built_entries, 1);
+        assert!(line(&reopened, "Receipt contents").is_some());
+        assert!(conv.layout_cache.height() > closed);
     }
 
     #[test]

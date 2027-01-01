@@ -108,11 +108,19 @@ fn activated(r: &Response) -> bool {
 }
 
 impl Desktop {
+    /// The banner can be dismissed independently of the unconfirmed grant.
+    pub(crate) fn access_unconfirmed(&self) -> bool {
+        self.online
+            && (!self.permissions.error.is_empty() || self.default_access_unconfirmed())
+            && self.permissions.pending.is_none()
+            && self.global_permissions_pending.is_none()
+    }
+
     fn permission_description(&self, mode: PermissionMode) -> &'static str {
         if self.project.is_none() {
             tr("No folder attached. File access and commands are off.")
         } else if self.text_only_connection() {
-            tr("The selected connection only supports text.")
+            tr("This connection cannot use file tools or run commands.")
         } else if self.prefs.effective_access() == crate::preferences::AccessLevel::ReadOnly {
             crate::preferences::AccessLevel::ReadOnly.description()
         } else if self.permissions.pending.is_some() && self.permissions.mode == mode {
@@ -186,11 +194,16 @@ impl Desktop {
             if let Some(&mode) = PermissionMode::ALL.get(i) {
                 if current == ADMIN {
                     self.leave_admin(mode, ctx);
-                } else if current != i || !self.permissions.error.is_empty() {
+                } else if current != i || self.access_unconfirmed() {
                     self.set_session_permission_mode(mode);
                 }
             } else if admin == Admin::Available {
                 self.select_admin(ctx);
+            }
+            // Any choice, Admin included, retries the refused default. The
+            // footer then shows the check and its result.
+            if self.default_access_refused() && !self.elevation.blocking() {
+                self.sync_global_permissions();
             }
             return None;
         }
@@ -199,9 +212,13 @@ impl Desktop {
 
     pub(crate) fn permission_selector(&mut self, ui: &mut Ui, compact: bool) -> Rect {
         let ctx = ui.ctx();
-        let id = ui
-            .id()
-            .with(("permission-slider", &self.session, &self.project));
+        // Two unsent drafts can share a project and an empty session ID.
+        let draft_id = if self.session.is_empty() {
+            &self.scratch
+        } else {
+            &self.session
+        };
+        let id = ui.id().with(("permission-slider", draft_id, &self.project));
         let open = self.permission_input(ui, id);
         let admin = Admin::status(self);
         let current = admin.current(self.permissions.mode);
@@ -211,7 +228,15 @@ impl Desktop {
             .clamp(0., 1.);
         let position =
             Spring::FastSpatial.sample_value(ctx, id.with("pos"), current as f32, t.motion);
-        let rail = Rail::layout(ui, compact, admin, current, k);
+        let unconfirmed = self.access_unconfirmed();
+        let rail = Rail::layout(
+            ui,
+            compact,
+            admin,
+            current,
+            k,
+            unconfirmed && open.is_none(),
+        );
         if let Some(mut state) = open {
             state.track = rail.track;
             state.revealed = k >= 0.94;
@@ -229,8 +254,15 @@ impl Desktop {
         }
 
         let tip = |i: usize| match PermissionMode::ALL.get(i) {
-            Some(&mode) => self.permission_description(mode),
-            None => admin.description(),
+            Some(&mode) => self.permission_description(mode).to_owned(),
+            None => {
+                let scope = if self.project.is_none() || self.text_only_connection() {
+                    self.permission_description(self.permissions.mode)
+                } else {
+                    tr(crate::elevation::ADMIN_COMMANDS)
+                };
+                format!("{}\n{scope}", admin.description())
+            }
         };
         let expanded = open.is_some();
         let toggle = ui.interact(
@@ -248,17 +280,22 @@ impl Desktop {
         } else {
             format!("{action} · {}", rail.labels[current])
         };
+        let description = if unconfirmed {
+            tr("Choose an access mode again before sending.").to_owned()
+        } else {
+            tip(current)
+        };
         toggle.widget_info(|| WidgetInfo::labeled(WidgetType::Button, toggle.enabled(), &label));
         ui.ctx().accesskit_node_builder(id, |node| {
             node.set_expanded(expanded);
-            node.set_description(tip(current));
+            node.set_description(description.clone());
         });
         let toggle = toggle
             .on_hover_cursor(CursorIcon::PointingHand)
             .on_hover_text(if expanded {
                 action.to_owned()
             } else {
-                format!("{action}\n{}", tip(current))
+                format!("{action}\n{description}")
             });
         let mut responses = Vec::new();
         if expanded {
@@ -270,7 +307,7 @@ impl Desktop {
                         WidgetInfo::selected(
                             WidgetType::RadioButton,
                             response.enabled(),
-                            current == i,
+                            current == i && !unconfirmed,
                             mode.label(),
                         )
                     } else {
@@ -291,7 +328,7 @@ impl Desktop {
                 );
             }
         }
-        rail.paint(t, position, &toggle, &responses);
+        rail.paint(t, position, &toggle, &responses, unconfirmed);
         rail.track
     }
 }
@@ -310,7 +347,14 @@ struct Rail {
 }
 
 impl Rail {
-    fn layout(ui: &mut Ui, compact: bool, admin: Admin, current: usize, k: f32) -> Self {
+    fn layout(
+        ui: &mut Ui,
+        compact: bool,
+        admin: Admin,
+        current: usize,
+        k: f32,
+        retry: bool,
+    ) -> Self {
         let count = admin.count();
         let [ask, auto, full] = PermissionMode::ALL;
         let mut labels = [
@@ -369,6 +413,17 @@ impl Rail {
             }
         }
 
+        // The folded choice can use the space its neighbors have released.
+        // In particular, keep “Admin on send” distinct from an active grant.
+        if retry && current != ADMIN {
+            labels[current] = tr("Check access");
+            icons[current] = ic::WARNING_CIRCLE;
+        }
+        let icon = if icons[current].is_empty() { 0. } else { ICON };
+        let folded_width = widths[current]
+            .max(measure(labels[current]) + icon + 8.)
+            .min((w - 2. * INSET - FOLD - GAP).max(1.));
+
         // Reserve one immutable slot, then reveal its contents from the right.
         let (bounds, _) = ui.allocate_exact_size(vec2(w, HEIGHT), Sense::hover());
         let fold = Rect::from_min_size(
@@ -376,19 +431,22 @@ impl Rail {
             vec2(FOLD + INSET, HEIGHT),
         );
         let collapsed = Rect::from_min_max(
-            pos2(fold.left() - GAP - widths[current] - INSET, bounds.top()),
+            pos2(fold.left() - GAP - folded_width - INSET, bounds.top()),
             bounds.max,
         );
         let mut cells = [Rect::NOTHING; 4];
         let mut x = fold.left() - GAP;
         for i in (0..count).rev() {
-            let scale = if i == current { 1. } else { k };
-            let width = widths[i] * scale;
+            let width = if i == current {
+                lerp(folded_width..=widths[i], k)
+            } else {
+                widths[i] * k
+            };
             cells[i] = Rect::from_min_size(
                 pos2(x - width, bounds.top() + INSET),
                 vec2(width, HEIGHT - INSET * 2.),
             );
-            x -= width + GAP * scale;
+            x -= width + GAP * k;
         }
         let track = Rect::from_min_max(pos2(cells[0].left() - INSET, bounds.top()), bounds.max);
         Self {
@@ -405,7 +463,14 @@ impl Rail {
         }
     }
 
-    fn paint(&self, t: Theme, position: f32, toggle: &Response, responses: &[Response]) {
+    fn paint(
+        &self,
+        t: Theme,
+        position: f32,
+        toggle: &Response,
+        responses: &[Response],
+        unconfirmed: bool,
+    ) {
         let p = &self.painter;
         let current = self.current;
         let k = self.k;
@@ -418,6 +483,7 @@ impl Rail {
             StrokeKind::Inside,
         );
         let (fill, selected) = match current {
+            _ if unconfirmed => (t.error_container, t.on_error_container),
             ADMIN => (t.primary_container, t.on_primary_container),
             i if i == PermissionMode::FullAccess.index() => {
                 (t.tertiary_container, t.on_tertiary_container)

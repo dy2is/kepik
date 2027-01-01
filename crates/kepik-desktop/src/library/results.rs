@@ -146,7 +146,29 @@ struct SidebarFilterCache {
 }
 
 impl Desktop {
-    fn empty_sidebar_results(&self, ui: &mut Ui, h: f32) {
+    /// The sidebar only knows titles. Its words go on to the full search.
+    fn search_messages(&mut self, now: f64) {
+        self.library.filter = Filter {
+            query: self.library.sidebar_query.trim().to_owned(),
+            ..Default::default()
+        };
+        self.library.changed(now);
+        self.open_library();
+    }
+
+    fn search_messages_button(&self, ui: &mut Ui, width: f32) -> bool {
+        design::control(
+            ui,
+            self.theme,
+            ic::SEARCH,
+            tr("Search in messages"),
+            design::Kind::Plain,
+            vec2(width, 48.),
+        )
+        .clicked()
+    }
+
+    fn empty_sidebar_results(&self, ui: &mut Ui, h: f32) -> bool {
         let t = self.theme;
         ui.vertical_centered(|ui| {
             ui.add_space(((h - 80.) * 0.28).max(16.));
@@ -161,7 +183,9 @@ impl Desktop {
                     .font(type_scale::body_medium())
                     .color(t.muted),
             );
+            ui.add_space(8.);
         });
+        self.search_messages_button(ui, (ui.available_width() - 6.).max(60.))
     }
 
     // Replace the leading glyph instead of taking another 48 points from a
@@ -172,8 +196,8 @@ impl Desktop {
         id: Id,
         rect: Rect,
         active: bool,
-        selected: bool,
         can_switch_row: bool,
+        ink: Color32,
     ) -> bool {
         let t = self.theme;
         let expanded = active && self.threads.expanded;
@@ -183,6 +207,7 @@ impl Desktop {
             tr("Show sub-agents")
         };
         let hit = Rect::from_min_size(rect.left_top(), vec2(48., rect.height()));
+        // A click still reports: the caller explains why the row is blocked.
         let enabled = active || can_switch_row;
         let r = ui.interact(hit, id.with("agents"), Sense::click());
         r.widget_info(|| {
@@ -195,7 +220,6 @@ impl Desktop {
             }
         });
         if ui.is_rect_visible(hit) {
-            let ink = if selected { t.on_accent } else { t.muted };
             let circle = Rect::from_center_size(hit.center() + vec2(3., 0.), Vec2::splat(36.));
             let k = design::motion::Spring::FastSpatial.sample(
                 ui.ctx(),
@@ -215,13 +239,15 @@ impl Desktop {
         })
         .on_hover_text(tip)
         .clicked()
-            && enabled
     }
 
-    fn poll_running_library(&mut self, ctx: &Context) {
+    pub(super) fn poll_running_library(&mut self, ctx: &Context) {
+        // A metadata refresh invalidates search pages. Give even a slow
+        // search time to publish before starting the next activity poll.
         if design::motion::is_window_minimized(ctx)
             || !self.online
             || self.library.metadata.is_some()
+            || self.library.matches.is_some()
             || !self.library.has_background_running(&self.session)
         {
             self.library.running_poll_at = None;
@@ -254,7 +280,6 @@ impl Desktop {
     }
 
     pub(super) fn rows(&mut self, ui: &mut Ui, full: bool, max_height: f32) {
-        self.poll_running_library(ui.ctx());
         let t = self.theme;
         let sidebar_filter = if full {
             ""
@@ -297,12 +322,14 @@ impl Desktop {
         if entries.is_empty() {
             if full {
                 self.empty_results(ui, max_height);
-            } else if !sidebar_filter.is_empty() {
-                self.empty_sidebar_results(ui, max_height);
+            } else if !sidebar_filter.is_empty() && self.empty_sidebar_results(ui, max_height) {
+                self.search_messages(ui.input(|i| i.time));
             }
             return;
         }
+        let filtered = !sidebar_filter.is_empty();
         let mut pick = None;
+        let mut messages = false;
         let mut expand = false;
         let mut child = None;
         let mut previous = None;
@@ -372,6 +399,15 @@ impl Desktop {
                     continue;
                 }
                 let can_open = self.can_open_row(row);
+                // Quiet ink, no hover: the row must not look ready to open.
+                let held = !can_open && !chosen && self.looks_unavailable(row);
+                let quiet = |ink: Color32| {
+                    if held {
+                        t.text.gamma_multiply(0.38)
+                    } else {
+                        ink
+                    }
+                };
                 let is_running = row.running || (chosen && self.conversation.busy());
                 let id = ui.id().with(("row", &row.id));
                 let options = !row.id.starts_with('@');
@@ -436,7 +472,10 @@ impl Desktop {
                 }
                 let p = ui.painter();
                 if full {
-                    let state = Interaction::sample(&response, t);
+                    let mut state = Interaction::sample(&response, t);
+                    if held {
+                        (state.hover, state.press) = (0., 0.);
+                    }
                     let radius = if selected {
                         CornerRadius::same(shape::LARGE)
                     } else {
@@ -445,11 +484,22 @@ impl Desktop {
                     let ink = if selected { t.on_accent } else { t.text };
                     p.rect_filled(r, radius, if selected { t.accent } else { t.container });
                     state.paint(p, r, radius, ink, if selected { ink } else { t.primary });
+                } else if held {
+                    Interaction {
+                        hover: 0.,
+                        press: 0.,
+                        focused: response.has_focus(),
+                    }
+                    .paint(p, r, 20.into(), t.primary, t.primary);
                 } else {
                     workspace::paint_history_selection(&response, r, p, t, selected);
                 }
-                let text = if selected { t.on_accent } else { t.text };
-                let supporting = if selected { t.on_accent } else { t.muted };
+                let text = if selected { t.on_accent } else { quiet(t.text) };
+                let supporting = if selected {
+                    t.on_accent
+                } else {
+                    quiet(t.muted)
+                };
                 let icon = if selected {
                     design::filled_symbol(24.)
                 } else {
@@ -469,9 +519,9 @@ impl Desktop {
                         if selected {
                             text
                         } else if row.pinned {
-                            t.primary
+                            quiet(t.primary)
                         } else {
-                            t.muted
+                            quiet(t.muted)
                         },
                     );
                 }
@@ -549,15 +599,15 @@ impl Desktop {
                     plain_hash,
                     &plain,
                 );
-                if can_open && response.clicked() {
+                if response.clicked() {
                     pick = Some(i);
                 }
-                if children && self.agent_disclosure(ui, id, r, chosen, selected, can_open) {
+                if children && self.agent_disclosure(ui, id, r, chosen, can_open, supporting) {
                     if chosen {
                         self.threads.expanded = !self.threads.expanded;
                     } else {
                         pick = Some(i);
-                        expand = true;
+                        expand = can_open;
                     }
                 }
                 if more_presence.mounted
@@ -580,11 +630,16 @@ impl Desktop {
                         .inner;
                 }
             }
+            if filtered {
+                messages = self.search_messages_button(ui, width);
+            }
         });
         if full {
             self.library.scroll_to_cursor = false;
         }
-        if let Some(n) = child {
+        if messages {
+            self.search_messages(ui.input(|i| i.time));
+        } else if let Some(n) = child {
             self.open_agent(n, true);
         } else if let Some(i) = pick {
             if full {

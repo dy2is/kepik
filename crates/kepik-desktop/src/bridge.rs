@@ -19,24 +19,44 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::{timeout, Instant};
 use tokio_tungstenite::{
     connect_async_with_config,
-    tungstenite::{protocol::WebSocketConfig, Message},
+    tungstenite::{error::ProtocolError, protocol::WebSocketConfig, Error, Message},
 };
 
 type Socket<S = tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> =
     tokio_tungstenite::WebSocketStream<S>;
 // A timed-out library read retains its id until the one late reply arrives.
 // Only two reads can occupy slots, so a stalled disk cannot starve chat.
-type Pending = BTreeMap<u64, (String, Option<Instant>)>;
+type Pending = BTreeMap<u64, InFlight>;
+struct InFlight {
+    method: String,
+    deadline: Option<Instant>,
+    sent: Instant,
+}
+const REPLY_IDLE: Duration = Duration::from_secs(45);
+const MAX_HISTORY_TIME: Duration = Duration::from_secs(300);
+const NO_REPLY: &str = "No reply from the engine. Reconnect to continue.";
 const LIBRARY_SLOTS: usize = 2;
 pub(super) const SLOW_LIBRARY: &str = "The search is taking too long. Try again.";
 const MAX_PENDING: usize = 64;
-const DISCONNECTED: &str =
-    "The local daemon disconnected. Reopen the conversation to inspect the last turn.";
+pub(super) const DISCONNECTED: &str = "The local engine stopped. Reconnect to continue.";
+pub(super) const INTERRUPTED: &str = "The connection to Kepik was interrupted. Try again.";
+pub(super) const UNSENT: &str = "Your request was not sent during reconnection. Try again.";
+/// Local event: the same daemon answers on a new socket. It is never sent by
+/// the daemon and names no session, so the window attaches its own again.
+pub(super) const RECONNECTED: &str = "reconnected";
+/// A socket that drops more often than this is broken, not slow.
+const MAX_RECONNECTS: usize = 3;
+const STEADY: Duration = Duration::from_secs(60);
 const INVALID: &str =
     "Invalid reply from Kepik. Check that the desktop and daemon are from the same build.";
 
 pub enum Notice {
     Ready,
+    Unsent {
+        id: u64,
+        method: String,
+        turn: Option<String>,
+    },
     Response {
         id: u64,
         method: String,
@@ -77,10 +97,27 @@ pub struct LaunchPrefs {
     pub exec_root_machine: bool,
     pub subagents_enabled: Option<bool>,
     pub context_spine_enabled: Option<bool>,
+    pub model_compaction_enabled: Option<bool>,
     pub review_enabled: Option<bool>,
 }
 
 impl LaunchPrefs {
+    /// The chat setting is independent of project tools and the context spine.
+    pub(super) fn model_compaction(self) -> bool {
+        self.model_compaction_from(std::env::var_os(MODEL_COMPACTION).as_deref())
+    }
+
+    fn model_compaction_from(self, inherited: Option<&OsStr>) -> bool {
+        self.model_compaction_enabled.unwrap_or_else(|| {
+            !inherited.and_then(OsStr::to_str).is_some_and(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "0" | "false" | "off"
+                )
+            })
+        })
+    }
+
     /// An unset preference only inherits an operator-supplied mode for
     /// explicit projects. Folderless and read-only never grant a command.
     pub(super) fn network_choice(self, project: Option<&Path>) -> Option<bool> {
@@ -100,6 +137,7 @@ impl LaunchPrefs {
             exec_root_machine: prefs.machine_commands(),
             subagents_enabled: prefs.subagents_enabled,
             context_spine_enabled: prefs.context_spine_enabled,
+            model_compaction_enabled: prefs.model_compaction_enabled,
             review_enabled: prefs.review_enabled,
         }
     }
@@ -348,6 +386,7 @@ impl Desktop {
 }
 
 const SUBAGENTS: &str = "KEPIK_SUBAGENTS";
+const MODEL_COMPACTION: &str = "KEPIK_MODEL_COMPACTION";
 
 #[allow(dead_code, clippy::too_many_arguments)]
 fn configure(
@@ -375,6 +414,15 @@ fn configure_with_scope(
     exec_net_inherited: Option<&OsStr>,
     prefs: LaunchPrefs,
 ) {
+    let compaction = command
+        .as_std()
+        .get_envs()
+        .find_map(|(key, value)| (key == MODEL_COMPACTION).then_some(value))
+        .map_or_else(
+            || prefs.model_compaction(),
+            |value| prefs.model_compaction_from(value),
+        );
+    command.env(MODEL_COMPACTION, if compaction { "1" } else { "0" });
     // Persisted choices win. A new private workspace inherits no ambient
     // network grant, but an explicit setting works in either kind of project.
     if let Some(enabled) = prefs.subagents_enabled {
@@ -498,7 +546,7 @@ async fn supervise(
     daemon: std::io::Result<Command>,
     project: Option<PathBuf>,
     prefs: LaunchPrefs,
-    queue: mpsc::Receiver<Request>,
+    mut queue: mpsc::Receiver<Request>,
     mut stopped: oneshot::Receiver<()>,
     ui: &Desktop,
 ) -> Result<(), String> {
@@ -530,19 +578,48 @@ async fn supervise(
     // Child::wait closes stdin unless it is taken out explicitly. Holding
     // this write end is also what makes abrupt desktop exit drain the daemon.
     let lease = child.stdin.take().ok_or("Missing daemon lifetime pipe.")?;
+    let ready = Cell::new(false);
     let result = tokio::select! {
         biased;
         _ = &mut stopped => Ok(()),
-        _ = child.wait() => Err("Kepik stopped. Check the state directory and provider configuration.".into()),
+        _ = child.wait() => Err(if ready.get() {
+            DISCONNECTED
+        } else {
+            "Kepik stopped. Check the state directory and provider configuration."
+        }.into()),
         result = async {
-            let mut socket = timeout(
+            let (mut socket, port) = timeout(
                 Duration::from_secs(20),
                 handshake(output, cwd, &control, expected),
             )
                 .await
                 .map_err(|_| "Kepik startup timed out. Check that the daemon is up to date.")??;
+            ready.set(true);
             ui.send(Notice::Ready)?;
-            pump(&mut socket, queue, cwd, &control, ui).await
+            let mut pending = Pending::new();
+            let mut drops = 0;
+            loop {
+                let opened = Instant::now();
+                match pump(&mut socket, &mut queue, &mut pending, cwd, &control, ui, drops > 0).await {
+                    // The daemon closes a socket that reads too slowly, but
+                    // the turn goes on. Dropping the lease here would stop it.
+                    Err(Broken::Lost) => {}
+                    result => return result.map_err(String::from),
+                }
+                drops = if opened.elapsed() >= STEADY { 1 } else { drops + 1 };
+                if drops > MAX_RECONNECTS {
+                    return Err(DISCONNECTED.into());
+                }
+                socket = timeout(
+                    Duration::from_secs(10),
+                    reconnect(port, cwd, &control, expected),
+                )
+                    .await
+                    .map_err(|_| DISCONNECTED)?
+                    .map_err(|_| DISCONNECTED)?;
+                let lost = settle_lost(&mut pending, ui)?;
+                ui.send(Notice::Frame(json!({"event":RECONNECTED,"lost_sends":lost})))?;
+            }
         } => result,
     };
     // Parent EOF triggers the daemon's normal drain, which interrupts all
@@ -613,6 +690,22 @@ impl LaunchScope {
             return false;
         };
         let has_exec = enabled.iter().any(|t| t == "exec");
+        if has_exec {
+            // Older Windows daemons could report isolated networking while
+            // selecting the direct host executor for every machine root.
+            if self.machine_commands {
+                let expected_kind = if self.full_network {
+                    "windows_trusted_host"
+                } else {
+                    "windows_mxc"
+                };
+                if self.access != AccessLevel::Machine || sandbox["kind"] != expected_kind {
+                    return false;
+                }
+            } else if sandbox["kind"] == "windows_trusted_host" {
+                return false;
+            }
+        }
         let root = if !has_exec {
             "off"
         } else if self.machine_commands {
@@ -648,7 +741,7 @@ async fn handshake(
     cwd: Option<&str>,
     control: &str,
     expected: LaunchScope,
-) -> Result<Socket, String> {
+) -> Result<(Socket, u16), String> {
     let mut line = String::new();
     BufReader::new(output)
         .read_line(&mut line)
@@ -664,6 +757,12 @@ async fn handshake(
         } else {
             "Check the daemon version and choose a folder separate from Kepik's state."
         })?;
+    let socket = open_socket(port).await?;
+    let socket = verify_peer(socket, cwd, control, expected, false).await?;
+    Ok((socket, port))
+}
+
+async fn open_socket(port: u16) -> Result<Socket, String> {
     let endpoint = format!("ws://{}:{port}", Ipv4Addr::LOCALHOST);
     // `WebSocketConfig` is `#[non_exhaustive]` since tungstenite 0.26; the
     // builder keeps every other field at its upstream default.
@@ -673,7 +772,62 @@ async fn handshake(
     let (socket, _) = connect_async_with_config(endpoint, Some(config), true)
         .await
         .map_err(|_| "Could not connect to the local daemon.")?;
-    verify_peer(socket, cwd, control, expected, false).await
+    Ok(socket)
+}
+
+/// Open a second socket to the daemon this window started. Its live report
+/// follows later permission choices, so check the launch scope and change
+/// nothing.
+async fn reconnect(
+    port: u16,
+    cwd: Option<&str>,
+    control: &str,
+    expected: LaunchScope,
+) -> Result<Socket, String> {
+    let mut socket = open_socket(port).await?;
+    verify_version(&mut socket).await?;
+    let launch = LaunchScope {
+        ask: false,
+        ..expected
+    };
+    let configured = probe(&mut socket, "capabilities", json!({"scope":"launch"})).await?;
+    if !launch.accepts(&configured, cwd.is_none()) {
+        return Err(INVALID.into());
+    }
+    verify_project(&mut socket, cwd, control).await?;
+    Ok(socket)
+}
+
+async fn verify_version<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    socket: &mut Socket<S>,
+) -> Result<(), String> {
+    let version = probe(socket, "version", json!({})).await?;
+    if version["protocol"] != kepik_types::PROTOCOL
+        || version["schema_version"] != kepik_types::SCHEMA_VERSION
+    {
+        return Err(INVALID.into());
+    }
+    Ok(())
+}
+
+async fn verify_project<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    socket: &mut Socket<S>,
+    cwd: Option<&str>,
+    control: &str,
+) -> Result<(), String> {
+    let Some(expected) = cwd else { return Ok(()) };
+    let report = probe(
+        socket,
+        "settings",
+        json!({
+            "op":"project_scope", "cwd":expected, "control":control
+        }),
+    )
+    .await?;
+    if report["effects_workspace"] != expected {
+        return Err("The selected folder changed. Choose it again.".into());
+    }
+    Ok(())
 }
 
 async fn verify_peer<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
@@ -683,12 +837,7 @@ async fn verify_peer<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     expected: LaunchScope,
     administrator: bool,
 ) -> Result<Socket<S>, String> {
-    let version = probe(&mut socket, "version", json!({})).await?;
-    if version["protocol"] != kepik_types::PROTOCOL
-        || version["schema_version"] != kepik_types::SCHEMA_VERSION
-    {
-        return Err(INVALID.into());
-    }
+    verify_version(&mut socket).await?;
     let capabilities = probe(&mut socket, "capabilities", json!({})).await?;
     let mut pending = expected.pending_mode;
     if expected.ask && cwd.is_some() && capabilities["effects_posture"] == "project" {
@@ -714,19 +863,7 @@ async fn verify_peer<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     } else if !expected.accepts(&capabilities, cwd.is_none()) {
         return Err(INVALID.into());
     }
-    if let Some(expected) = cwd {
-        let report = probe(
-            &mut socket,
-            "settings",
-            json!({
-                "op":"project_scope", "cwd":expected, "control":control
-            }),
-        )
-        .await?;
-        if report["effects_workspace"] != expected {
-            return Err("The selected folder changed. Choose it again.".into());
-        }
-    }
+    verify_project(&mut socket, cwd, control).await?;
     if let Some(mode) = pending {
         let mut change = json!({"scope":"global","mode":mode.wire_name()});
         if mode == crate::permissions::PermissionMode::Auto {
@@ -789,21 +926,32 @@ fn restricted_tools_match(report: &Value, folderless: bool) -> bool {
     } else {
         &[]
     };
+    // Older daemons omit this flag and must still match their exact list.
+    // Only the paired workspace host has a clarification broker here.
+    let clarification: &[&str] = match report.get("read_only_clarification") {
+        None | Some(Value::Bool(false)) => &[],
+        Some(Value::Bool(true)) if !folderless => &["ask"],
+        _ => return false,
+    };
     // Both lists must contain each expected name exactly once. A session
     // capability never grants workspace, command or network authority.
-    let count = files.len() + session.len();
+    let count = files.len() + session.len() + clarification.len();
     names.len() == count
         && tools.len() == count
-        && files.iter().chain(session).all(|&name| {
-            names.iter().any(|n| n == name)
-                && tools.iter().any(|tool| {
-                    tool["name"] == name
-                        && (!session.contains(&name)
-                            || (tool["effect"] == "read_only"
-                                && tool["available"] == true
-                                && tool["approval_required"] == false))
-                })
-        })
+        && files
+            .iter()
+            .chain(session)
+            .chain(clarification)
+            .all(|&name| {
+                names.iter().any(|n| n == name)
+                    && tools.iter().any(|tool| {
+                        tool["name"] == name
+                            && (files.contains(&name)
+                                || (tool["effect"] == "read_only"
+                                    && tool["available"] == true
+                                    && tool["approval_required"] == false))
+                    })
+            })
 }
 
 fn scope_matches(report: &Value, folderless: bool, access: AccessLevel) -> bool {
@@ -827,6 +975,10 @@ fn scope_matches(report: &Value, folderless: bool, access: AccessLevel) -> bool 
     }
 }
 
+fn accepts_parts(method: &str) -> bool {
+    matches!(method, "attach" | "subagent_thread")
+}
+
 fn encode(mut req: Request, cwd: Option<&str>, control: &str, pending: &mut Pending) -> Message {
     let method = match req.method.as_str() {
         "sessions" => {
@@ -839,6 +991,9 @@ fn encode(mut req: Request, cwd: Option<&str>, control: &str, pending: &mut Pend
         }
         method => method,
     };
+    if accepts_parts(method) {
+        req.params["reply_parts"] = json!(true);
+    }
     if matches!(method, "new" | "settings") {
         req.params["cwd"] = json!(cwd);
     }
@@ -848,17 +1003,25 @@ fn encode(mut req: Request, cwd: Option<&str>, control: &str, pending: &mut Pend
     let wait = if req.method == "settings" {
         Duration::from_secs(300) // Includes browser consent and token exchange.
     } else {
-        Duration::from_secs(45)
+        REPLY_IDLE
     };
     let data = json!({"req_id":req.id,"method":method,"params":req.params});
-    pending.insert(req.id, (req.method, Some(Instant::now() + wait)));
+    let sent = Instant::now();
+    pending.insert(
+        req.id,
+        InFlight {
+            method: req.method,
+            deadline: Some(sent + wait),
+            sent,
+        },
+    );
     Message::Text(data.to_string().into())
 }
 
 fn library_full(pending: &Pending) -> bool {
     pending
         .values()
-        .filter(|(method, _)| method == "library")
+        .filter(|request| request.method == "library")
         .count()
         >= LIBRARY_SLOTS
 }
@@ -868,13 +1031,16 @@ fn expire(
     now: Instant,
     mut send: impl FnMut(Notice) -> Result<(), String>,
 ) -> Result<(), String> {
-    for (id, (method, deadline)) in pending {
+    for (
+        id,
+        InFlight {
+            method, deadline, ..
+        },
+    ) in pending
+    {
         if deadline.is_some_and(|at| now >= at) {
             if method != "library" {
-                return Err(
-                    "Daemon reply timed out. Reopen the conversation to check what finished."
-                        .into(),
-                );
+                return Err(NO_REPLY.into());
             }
             *deadline = None;
             send(Notice::Response {
@@ -887,66 +1053,192 @@ fn expire(
     Ok(())
 }
 
-fn decode(text: &str, pending: &mut Pending) -> Result<Option<Notice>, String> {
+fn decode(
+    text: &str,
+    pending: &mut Pending,
+    parts: &mut kepik_types::ReplyParts,
+) -> Result<Option<Notice>, String> {
+    decode_at(text, pending, parts, Instant::now())
+}
+
+fn decode_at(
+    text: &str,
+    pending: &mut Pending,
+    parts: &mut kepik_types::ReplyParts,
+    now: Instant,
+) -> Result<Option<Notice>, String> {
     let value: Value = serde_json::from_str(text).map_err(|_| INVALID)?;
+    let has_part = value["result"].get("_kepik_part").is_some();
     // Tool events can carry their own numeric id. They are never RPC acks.
+    if value["event"] == RECONNECTED {
+        // Only this bridge knows which socket a send used.
+        return Ok(None);
+    }
     if value["event"].is_string() {
+        if has_part {
+            return Err(INVALID.into());
+        }
         return Ok(Some(Notice::Frame(value)));
     }
     let id = value["req_id"].as_u64().ok_or(INVALID)?;
     if !value["id"].is_null() && value["id"] != id {
         return Err(INVALID.into());
     }
-    let (method, deadline) = pending.remove(&id).ok_or(INVALID)?;
-    let response = kepik_types::RpcResponse::from_value(value).map_err(|_| INVALID)?;
+    let request = pending.get_mut(&id).ok_or(INVALID)?;
+    if has_part && (!accepts_parts(&request.method) || value["id"].is_null()) {
+        return Err(INVALID.into());
+    }
+    if has_part && request.deadline.is_some_and(|at| now >= at) {
+        return Err(NO_REPLY.into());
+    }
+    let mut response = kepik_types::RpcResponse::from_value(value).map_err(|_| INVALID)?;
+    if !parts.push(&mut response).map_err(|_| INVALID)? {
+        // Only a validated fragment extends its own request. A trickle of
+        // small parts must not keep an unfinished history alive forever.
+        request.deadline = Some((now + REPLY_IDLE).min(request.sent + MAX_HISTORY_TIME));
+        return Ok(None);
+    }
     let result = match (response.result, response.error) {
         (Some(result), None) => Ok(result),
         (None, Some(err)) => Err(err.message),
         _ => return Err(INVALID.into()),
     };
+    let InFlight {
+        method, deadline, ..
+    } = pending.remove(&id).ok_or(INVALID)?;
     Ok(deadline.map(|_| Notice::Response { id, method, result }))
 }
 
 async fn wait_for_timeout(pending: &Pending) {
-    match pending.values().filter_map(|(_, deadline)| *deadline).min() {
+    match pending
+        .values()
+        .filter_map(|request| request.deadline)
+        .min()
+    {
         Some(at) => tokio::time::sleep_until(at).await,
         None => std::future::pending().await,
     }
 }
 
+/// Why the pump stopped. Only a lost socket is worth a new connection: a bad
+/// or oversized reply would come back unchanged.
+enum Broken {
+    Lost,
+    Fatal(String),
+}
+
+impl From<String> for Broken {
+    fn from(reason: String) -> Self {
+        Self::Fatal(reason)
+    }
+}
+
+impl From<Broken> for String {
+    fn from(broken: Broken) -> Self {
+        match broken {
+            Broken::Lost => DISCONNECTED.into(),
+            Broken::Fatal(reason) => reason,
+        }
+    }
+}
+
+fn is_send(method: &str) -> bool {
+    matches!(
+        method,
+        "chat" | "override_refusal" | "queue" | "queue_cancel"
+    )
+}
+
+/// Answer the requests that were in flight on a lost socket. They may have
+/// run, so none is sent again.
+fn settle_lost(pending: &mut Pending, ui: &Desktop) -> Result<Vec<u64>, String> {
+    let mut lost = Vec::new();
+    for (
+        id,
+        InFlight {
+            method, deadline, ..
+        },
+    ) in std::mem::take(pending)
+    {
+        // The window settles its own sends from the next snapshot, which can
+        // prove what was accepted. A library read may be answered already.
+        if is_send(&method) {
+            lost.push(id);
+        } else if deadline.is_some() {
+            ui.send(Notice::Response {
+                id,
+                method,
+                result: Err(INTERRUPTED.into()),
+            })?;
+        }
+    }
+    Ok(lost)
+}
+
 async fn pump<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     socket: &mut Socket<S>,
-    mut queue: mpsc::Receiver<Request>,
+    queue: &mut mpsc::Receiver<Request>,
+    pending: &mut Pending,
     cwd: Option<&str>,
     control: &str,
     ui: &Desktop,
-) -> Result<(), String> {
-    let mut pending = Pending::new();
+    reconnected: bool,
+) -> Result<(), Broken> {
+    // A new socket must never inherit bytes from a previous attachment.
+    let mut parts = kepik_types::ReplyParts::default();
+    let mut attached = None::<String>;
     loop {
         tokio::select! {
-            _ = wait_for_timeout(&pending) => {
-                expire(&mut pending, Instant::now(), |notice| ui.send(notice))?;
+            _ = wait_for_timeout(pending) => {
+                expire(pending, Instant::now(), |notice| ui.send(notice))?;
             }
             request = queue.recv(), if pending.len() < MAX_PENDING => {
                 let Some(req) = request else { return Ok(()) };
-                if req.method == "library" && library_full(&pending) {
+                // Sends can queue while we verify the new socket. The window
+                // requests its snapshot only after it hears about the reconnect.
+                if reconnected && is_send(&req.method)
+                    && !attached.as_ref().is_some_and(|sid| req.params["session_id"] == *sid)
+                {
+                    ui.send(Notice::Unsent {
+                        id: req.id,
+                        method: req.method,
+                        turn: req.params["turn_id"].as_str().map(str::to_owned),
+                    })?;
+                    continue;
+                }
+                if req.method == "library" && library_full(pending) {
                     ui.send(Notice::Response { id: req.id, method: req.method, result: Err(SLOW_LIBRARY.into()) })?;
                     continue;
                 }
-                let message = encode(req, cwd, control, &mut pending);
+                let message = encode(req, cwd, control, pending);
                 timeout(Duration::from_secs(5), socket.send(message))
                     .await
-                    .map_err(|_| DISCONNECTED)?
-                    .map_err(|_| DISCONNECTED)?;
+                    .map_err(|_| Broken::Lost)?
+                    .map_err(|_| Broken::Lost)?;
             }
             input = socket.next() => match input {
-                Some(Ok(Message::Text(text))) => if let Some(notice) = decode(&text, &mut pending)? { ui.send(notice)?; },
+                Some(Ok(Message::Text(text))) => if let Some(notice) = decode(&text, pending, &mut parts)? {
+                    if let Notice::Response { method, result: Ok(snapshot), .. } = &notice {
+                        if method == "attach" && snapshot["attached"] == true {
+                            attached = snapshot["session"]["session_id"].as_str().map(str::to_owned);
+                        }
+                    }
+                    ui.send(notice)?;
+                },
                 Some(Ok(Message::Ping(_))) => {
                     // Tungstenite queues the matching pong when it reads a ping.
-                    socket.flush().await.map_err(|_| DISCONNECTED)?;
+                    socket.flush().await.map_err(|_| Broken::Lost)?;
                 }
                 Some(Ok(Message::Pong(_))) => (),
-                _ => return Err(DISCONNECTED.into()),
+                None
+                | Some(Ok(Message::Close(_)))
+                | Some(Err(
+                    Error::Io(_)
+                    | Error::ConnectionClosed
+                    | Error::AlreadyClosed
+                    | Error::Protocol(ProtocolError::ResetWithoutClosingHandshake),
+                )) => return Err(Broken::Lost),
+                _ => return Err(Broken::Fatal(DISCONNECTED.into())),
             }
         }
     }
@@ -1096,6 +1388,87 @@ mod lifecycle_tests {
     use std::sync::Arc;
 
     #[test]
+    fn read_only_clarification_requires_an_exact_broker_descriptor() {
+        let mut report = json!({
+            "enabled_tools":["read","list_dir","glob","grep"],
+            "tools":[{"name":"read"},{"name":"list_dir"},{"name":"glob"},{"name":"grep"}]
+        });
+        assert!(restricted_tools_match(&report, false));
+        report["read_only_clarification"] = json!(true);
+        assert!(!restricted_tools_match(&report, false));
+        let descriptor = json!({
+            "name":"ask","effect":"read_only","available":true,"approval_required":false
+        });
+        report["tools"]
+            .as_array_mut()
+            .unwrap()
+            .push(descriptor.clone());
+        assert!(!restricted_tools_match(&report, false));
+        report["enabled_tools"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("ask"));
+        assert!(restricted_tools_match(&report, false));
+        for (field, invalid) in [
+            ("effect", json!("process")),
+            ("available", json!(false)),
+            ("approval_required", json!(true)),
+            ("name", json!("write")),
+        ] {
+            let mut changed = report.clone();
+            changed["tools"][4][field] = invalid;
+            assert!(!restricted_tools_match(&changed, false), "{field}");
+            changed["tools"][4].as_object_mut().unwrap().remove(field);
+            assert!(!restricted_tools_match(&changed, false), "missing {field}");
+        }
+        let mut duplicate = report.clone();
+        duplicate["enabled_tools"][1] = json!("ask");
+        assert!(!restricted_tools_match(&duplicate, false));
+        report
+            .as_object_mut()
+            .unwrap()
+            .remove("read_only_clarification");
+        assert!(!restricted_tools_match(&report, false));
+        assert!(!restricted_tools_match(
+            &json!({
+                "read_only_clarification":true,"enabled_tools":["ask"],"tools":[descriptor]
+            }),
+            true
+        ));
+    }
+
+    #[test]
+    fn machine_handshake_requires_the_executor_for_the_requested_network() {
+        let launch = LaunchScope {
+            access: AccessLevel::Machine,
+            machine_commands: true,
+            ..Default::default()
+        };
+        let mut report = json!({"folderless":false,"effects_posture":"machine",
+            "enabled_tools":["exec"],"sandbox":{"network":"isolated","command_root":"machine"}});
+        assert!(!launch.accepts(&report, false));
+        for kind in [
+            "windows_trusted_host",
+            "bubblewrap",
+            "unknown",
+            "windows_mxc",
+        ] {
+            report["sandbox"]["kind"] = json!(kind);
+            assert_eq!(launch.accepts(&report, false), kind == "windows_mxc");
+        }
+        let project = LaunchScope {
+            machine_commands: false,
+            ..launch
+        };
+        report["sandbox"]["command_root"] = json!("project");
+        assert!(project.accepts(&report, false));
+        report["sandbox"]["kind"] = json!("windows_trusted_host");
+        assert!(!project.accepts(&report, false));
+        report["sandbox"]["kind"] = Value::Null;
+        assert!(project.accepts(&report, false));
+    }
+
+    #[test]
     fn administrator_requires_host_exec_even_when_standard_files_only_is_valid() {
         let scope = LaunchScope {
             access: AccessLevel::Machine,
@@ -1110,6 +1483,10 @@ mod lifecycle_tests {
         report["sandbox"]["command_root"] = json!("machine");
         assert!(!scope.accepts_administrator(&report));
         report["enabled_tools"] = json!(["read", "write", "exec"]);
+        assert!(!scope.accepts_administrator(&report));
+        report["sandbox"]["kind"] = json!("windows_mxc");
+        assert!(!scope.accepts_administrator(&report));
+        report["sandbox"]["kind"] = json!("windows_trusted_host");
         assert!(scope.accepts_administrator(&report));
         report["sandbox"]["command_root"] = json!("project");
         assert!(!scope.accepts_administrator(&report));

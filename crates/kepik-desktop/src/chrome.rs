@@ -161,12 +161,8 @@ impl Desktop {
                     if !rail {
                         // Keep the title and controls still as the first letter
                         // changes a blank conversation into an unsent draft.
-                        let can_start = !self.session.is_empty()
-                            || !self.draft.is_empty()
-                            || !self.attachments.is_empty()
-                            || self.explicit_project().is_some();
                         if ui
-                            .add_enabled_ui(can_start && self.can_navigate(), |ui| {
+                            .add_enabled_ui(self.can_start_conversation(), |ui| {
                                 icon(ui, t, ic::NOTE_PENCIL, tr("New conversation"))
                             })
                             .inner
@@ -340,25 +336,39 @@ impl Desktop {
         ctx.screen_rect().width() >= 600. && self.library.has_history() && !self.editor.expanded
     }
 
-    pub fn drawer(&mut self, ctx: &Context, wide: bool) -> f32 {
+    pub fn drawer(&mut self, ctx: &Context, wide: bool) -> bool {
         let t = self.theme;
         let rail = self.rail_visible(ctx);
         let presence = reveal(ctx, "navigation-present", rail, t.motion);
         let slide = reveal(ctx, "drawer-motion", wide, t.motion);
         let k = slide.position.clamp(0., 1.);
         let visible = presence.position.clamp(0., 1.);
-        if visible <= 0.001 {
-            return 0.;
+        let screen_width = ctx.screen_rect().width();
+        if !rail && (visible <= 0.001 || screen_width < 600.) {
+            return false;
         }
-        let expanded = expanded_width(ctx.screen_rect().width());
-        let width = lerp(80. ..=expanded, k) * visible;
+        // Measure the transcript at a stable width, including the first frame
+        // of entry. Slide the navigation inside its own clip. On collapse keep
+        // room for the outgoing list until the rail takes over.
+        let (icons, list) = navigation_opacity(slide.opacity);
+        let expanded = expanded_width(screen_width);
+        let width = if wide || (list > 0. && screen_width >= 840.) {
+            expanded
+        } else {
+            80.
+        };
+        let reveal_width = (lerp(80. ..=expanded, k) * visible).min(width);
         SidePanel::left("drawer")
             .resizable(false)
             .exact_width(width)
             .show_separator_line(false)
             .frame(Frame::NONE.fill(t.base))
             .show(ctx, |ui| {
-                let bounds = ui.max_rect();
+                if reveal_width <= 0. {
+                    return;
+                }
+                let mut bounds = ui.max_rect();
+                bounds.max.x = bounds.left() + reveal_width;
                 let mut pane = |w: f32, padding: f32, alpha: f32, draw_list: bool| {
                     if alpha <= 0.001 {
                         return;
@@ -372,7 +382,7 @@ impl Desktop {
                             .id_salt(("navigation", draw_list))
                             .max_rect(inner),
                     );
-                    child.set_clip_rect(bounds);
+                    child.set_clip_rect(ui.clip_rect().intersect(bounds));
                     if !rail || draw_list != wide || alpha < 0.7 {
                         child.disable();
                     }
@@ -383,11 +393,10 @@ impl Desktop {
                         self.navigation_rail(&mut child);
                     }
                 };
-                let (icons, list) = navigation_opacity(slide.opacity);
                 pane(80., 12., icons, false);
                 pane(expanded, 16., list, true);
             });
-        visible
+        true
     }
 }
 

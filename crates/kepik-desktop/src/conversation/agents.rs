@@ -7,7 +7,35 @@ pub(crate) struct Agent {
     pub session: String,
     pub objective: String,
     pub active_tool: String,
+    // A read-only viewer does not imply a read-only worker. Older
+    // journals may not describe the worker's file access at all.
+    can_edit_files: Option<bool>,
     row: usize,
+}
+
+impl Agent {
+    pub fn file_access_label(&self) -> Option<&'static str> {
+        self.can_edit_files.map(|can_edit| {
+            if can_edit {
+                tr("Agent can edit files")
+            } else {
+                tr("Agent has read-only file access")
+            }
+        })
+    }
+
+    /// The hover text, with the handle that the row does not show.
+    pub fn hint(&self, status: &str) -> String {
+        format!(
+            "{} · {status}\n{}\n{}",
+            self.name, self.objective, self.handle
+        )
+    }
+
+    pub fn task_description(&self) -> String {
+        let task = self.objective.lines().next().unwrap_or_default();
+        task.chars().take(180).collect()
+    }
 }
 
 impl Conversation {
@@ -133,10 +161,18 @@ impl Conversation {
             handle: handle.to_owned(),
             objective: objective.to_owned(),
             active_tool: String::new(),
+            can_edit_files: match field(event, "mode") {
+                "ro" => Some(false),
+                "rw" => Some(true),
+                _ => None,
+            },
             row,
         });
         item.label = "spawn".to_owned();
         item.agent = Some(ordinal);
+        if item.status == Status::Started {
+            item.status = Status::Pending;
+        }
     }
 
     pub(super) fn progress(&mut self, event: &Value) {
@@ -152,12 +188,20 @@ impl Conversation {
             ..
         }) = &self.rows[row]
         {
-            self.agents[*i].active_tool = field(event, "active_tool").to_owned();
+            let tool = field(event, "active_tool");
+            if self.agents[*i].active_tool != tool {
+                self.agents[*i].active_tool = tool.to_owned();
+                self.layout_cache.invalidate_from(row);
+            }
         }
     }
 
     pub(super) fn exchange(&mut self, event: &Value) {
         let e = event.get("payload").unwrap_or(event);
+        if let Some(note) = tools::collected(&self.agents, e) {
+            self.rows.push(Row::Note(note));
+            return;
+        }
         let (from, to, text) = (field(e, "from_name"), field(e, "to_name"), field(e, "text"));
         if !from.is_empty() && !to.is_empty() && !text.trim().is_empty() {
             self.rows.push(Row::Exchange {

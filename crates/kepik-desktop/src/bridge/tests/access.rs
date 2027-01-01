@@ -1,6 +1,69 @@
 use super::*;
 
 #[test]
+fn model_compaction_launch_respects_preferences_then_environment_in_every_scope() {
+    let project = Some(Path::new("project"));
+    for (folder, access) in [
+        (None, AccessLevel::Project),
+        (project, AccessLevel::Project),
+        (project, AccessLevel::ReadOnly),
+        (project, AccessLevel::Machine),
+    ] {
+        for (choice, inherited, expected) in [
+            (None, None, true),
+            (None, Some("0"), false),
+            (None, Some(" OFF "), false),
+            (None, Some("false"), false),
+            (None, Some("1"), true),
+            (None, Some("invalid"), true),
+            (Some(false), Some("on"), false),
+            (Some(true), Some("0"), true),
+        ] {
+            let mut command = Command::new("unused");
+            if let Some(value) = inherited {
+                command.env("KEPIK_MODEL_COMPACTION", value);
+            } else {
+                // Mask the test runner's environment without changing the process.
+                command.env_remove("KEPIK_MODEL_COMPACTION");
+            }
+            configure_with_scope(
+                &mut command,
+                folder,
+                "test",
+                None,
+                None,
+                LaunchPrefs {
+                    access,
+                    context_spine_enabled: Some(!expected),
+                    model_compaction_enabled: choice,
+                    ..Default::default()
+                },
+            );
+            let env = |name: &str| {
+                command
+                    .as_std()
+                    .get_envs()
+                    .find_map(|(key, value)| (key == name).then_some(value))
+                    .flatten()
+                    .and_then(OsStr::to_str)
+            };
+            assert_eq!(
+                env("KEPIK_MODEL_COMPACTION"),
+                Some(if expected { "1" } else { "0" })
+            );
+            let spine = if folder.is_none() {
+                "off"
+            } else if expected {
+                "0"
+            } else {
+                "1"
+            };
+            assert_eq!(env("KEPIK_CONTEXT_SPINE"), Some(spine));
+        }
+    }
+}
+
+#[test]
 fn review_launch_inherits_only_in_writable_projects() {
     let project = Some(Path::new("project"));
     for (folder, access, choice, enabled, threshold) in [
@@ -267,11 +330,19 @@ fn handshake_requires_the_effective_command_and_network_scope() {
         machine_commands: true,
     };
     let mut report = json!({"folderless":false,"effects_posture":"machine","enabled_tools":["exec"],
-        "sandbox":{"network":"full","command_root":"machine"}});
+        "sandbox":{"network":"full","command_root":"machine","kind":"windows_trusted_host"}});
     assert!(launch.accepts(&report, false));
     report["sandbox"]["network"] = json!("isolated");
     assert!(!launch.accepts(&report, false));
+    let isolated = LaunchScope {
+        full_network: false,
+        ..launch
+    };
+    assert!(!isolated.accepts(&report, false));
+    report["sandbox"]["kind"] = json!("windows_mxc");
+    assert!(isolated.accepts(&report, false));
     report["sandbox"]["network"] = json!("full");
+    assert!(!launch.accepts(&report, false));
     report["sandbox"]["command_root"] = json!("project");
     assert!(!launch.accepts(&report, false));
     let restricted = LaunchScope {
@@ -279,6 +350,9 @@ fn handshake_requires_the_effective_command_and_network_scope() {
         ..launch
     };
     assert!(restricted.accepts(&report, false));
+    report["sandbox"]["kind"] = json!("windows_trusted_host");
+    assert!(!restricted.accepts(&report, false));
+    report["sandbox"]["kind"] = json!("windows_mxc");
     report["sandbox"]["command_root"] = json!("machine");
     assert!(!restricted.accepts(&report, false));
     report["sandbox"]["command_root"] = Value::Null;
@@ -356,6 +430,7 @@ fn owned_daemon_reconnects_with_each_access_level_and_keeps_the_settings_page() 
             exec_root_machine: wide,
             subagents_enabled: Some(false),
             context_spine_enabled: Some(true),
+            model_compaction_enabled: None,
             review_enabled: None,
         };
         app.bridge.relaunch_with(
@@ -378,8 +453,11 @@ fn owned_daemon_reconnects_with_each_access_level_and_keeps_the_settings_page() 
                 app.panel == Some(crate::Panel::Project),
                 "reconnect must not dismiss settings"
             );
+            // Ready also starts a library refresh. Let Desktop consume that
+            // reply before the strict, single-request RPC helper takes over.
             if app.capabilities_report.is_some()
                 && app.accounts.request.is_none()
+                && !app.library.loading()
                 && app.opening.is_none()
             {
                 break;
@@ -412,9 +490,11 @@ fn owned_daemon_reconnects_with_each_access_level_and_keeps_the_settings_page() 
                     "grep",
                     "list_dir",
                     "update_plan",
-                    "load_skill"
+                    "load_skill",
+                    "ask"
                 ])
             );
+            assert_eq!(report["read_only_clarification"], true);
             assert_eq!(sandbox["command_root"], "off");
             assert_eq!(sandbox["network"], "isolated");
         } else {
@@ -475,6 +555,7 @@ fn owned_read_only_daemon_reports_exactly_the_advertised_tools() {
     );
     assert!(matches!(receive(&bridge), Notice::Ready));
     let report = rpc(&bridge, "capabilities", json!({})).unwrap();
+    assert_eq!(report["read_only_clarification"], true);
     let provider = thread::spawn(move || {
         let (mut socket, request) = continuations::next_chat(&listener);
         let mut names = request["tools"]
@@ -487,6 +568,7 @@ fn owned_read_only_daemon_reports_exactly_the_advertised_tools() {
         assert_eq!(
             names,
             [
+                "ask",
                 "glob",
                 "grep",
                 "list_dir",
@@ -529,9 +611,30 @@ fn owned_read_only_daemon_reports_exactly_the_advertised_tools() {
 
 #[cfg(windows)]
 #[test]
-#[ignore = "requires a Windows MXC host and KEPIK_DESKTOP_TEST_DAEMON"]
+#[ignore = "requires Windows PowerShell or pwsh and KEPIK_DESKTOP_TEST_DAEMON"]
 fn owned_daemon_machine_commands_use_the_project_and_full_network() {
+    exercise_owned_windows_commands(AccessLevel::Machine, true);
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires a Windows MXC host and KEPIK_DESKTOP_TEST_DAEMON"]
+fn owned_daemon_project_commands_deny_private_state_with_full_network() {
+    exercise_owned_windows_commands(AccessLevel::Project, true);
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires a Windows MXC host and KEPIK_DESKTOP_TEST_DAEMON"]
+fn owned_daemon_machine_commands_keep_private_state_and_network_isolated() {
+    exercise_owned_windows_commands(AccessLevel::Machine, false);
+}
+
+#[cfg(windows)]
+fn exercise_owned_windows_commands(access: AccessLevel, full_network: bool) {
     use std::net::TcpListener;
+    let machine = access == AccessLevel::Machine;
+    let direct = machine && full_network;
     let temp = tempfile::tempdir().unwrap();
     let profile = temp.path().join("profile");
     let home = profile.join(".kepik");
@@ -543,9 +646,16 @@ fn owned_daemon_machine_commands_use_the_project_and_full_network() {
     let external = temp.path().join("other.txt");
     std::fs::write(&external, "outside fixture").unwrap();
     std::fs::write(root.join("first.txt"), "project fixture").unwrap();
-    std::fs::write(home.join("private.txt"), "forbidden-canary").unwrap();
+    let private = home.join("private.txt");
+    std::fs::write(&private, "forbidden-canary").unwrap();
     let loopback = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = loopback.local_addr().unwrap().port();
+    if !full_network {
+        // Establish that the host can reach this listener, then drain the
+        // control connection before the sandbox tries the same endpoint.
+        let _control = std::net::TcpStream::connect(loopback.local_addr().unwrap()).unwrap();
+        loopback.accept().unwrap();
+    }
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let mut command = test_command(&home);
     // A fresh profile has no .config parent yet. MXC must still refuse private state.
@@ -555,78 +665,134 @@ fn owned_daemon_machine_commands_use_the_project_and_full_network() {
         format!("http://{}/v1", listener.local_addr().unwrap()),
     );
     let provider = thread::spawn(move || {
-        for step in 0..4 {
-            let (mut socket, request) = continuations::next_chat(&listener);
-            let input = request["messages"].to_string();
-            assert!(!input.contains("forbidden-canary"));
-            let (delta, reason) = if step == 3 {
-                let result = request["messages"]
-                    .as_array()
+        let next = || {
+            let (socket, request) = continuations::next_chat(&listener);
+            assert!(!request.to_string().contains("forbidden-canary"));
+            (socket, request)
+        };
+        let (mut socket, request) = next();
+        let tools = request["tools"].as_array().unwrap();
+        let function = |name: &str| {
+            tools
+                .iter()
+                .map(|tool| &tool["function"])
+                .find(|f| f["name"] == name)
+                .expect("tool missing from the provider request")
+        };
+        let shell = function("exec")["description"].as_str().unwrap();
+        if full_network {
+            assert!(shell.contains("network enabled by operator configuration"));
+        } else {
+            assert!(shell.contains("Windows PowerShell"));
+            assert!(shell.contains("MXC"));
+            assert!(shell.contains("offline"));
+            assert!(!shell.contains("offline project only"));
+            assert!(!shell.contains("direct host"));
+            assert!(!shell.contains("directly on the host"));
+        }
+        let mut call = |id: &str, name: &str, args: Value| {
+            send_delta(
+                &mut socket,
+                json!({"tool_calls":[{"index":0,"id":id,"type":"function",
+                    "function":{"name":name,"arguments":args.to_string()}}]}),
+                "tool_calls",
+            );
+            let (reply, request) = next();
+            socket = reply;
+            // The journal assigns a durable ID before dispatch. Correlate
+            // this exact call and its one result using the assistant carrier
+            // visible on the next provider request.
+            let messages = request["messages"].as_array().unwrap();
+            let at = messages
+                .iter()
+                .rposition(|msg| msg["role"] == "assistant" && msg["tool_calls"].is_array())
+                .expect("missing assistant tool call");
+            let calls = messages[at]["tool_calls"].as_array().unwrap();
+            assert_eq!(calls.len(), 1);
+            let carrier = &calls[0];
+            assert_eq!(carrier["function"]["name"], name);
+            assert_eq!(
+                serde_json::from_str::<Value>(carrier["function"]["arguments"].as_str().unwrap())
+                    .unwrap(),
+                args
+            );
+            let key = carrier["id"].as_str().unwrap();
+            assert!(!key.is_empty());
+            let mut matching = messages[at + 1..]
+                .iter()
+                .filter(|msg| msg["role"] == "tool" && msg["tool_call_id"] == key);
+            let result = matching.next().expect("missing result for this tool call");
+            assert!(matching.next().is_none(), "duplicated tool result");
+            result["content"].to_string()
+        };
+        assert!(call("call0", "list_dir", json!({})).contains("first.txt"));
+        let check_external = if machine {
+            assert!(shell.contains("absolute paths"));
+            assert!(
+                function("read")["parameters"]["properties"]["path"]["description"]
+                    .as_str()
                     .unwrap()
-                    .iter()
-                    .rev()
-                    .find(|msg| msg["role"] == "tool")
-                    .unwrap();
-                assert!(
-                    result["content"].to_string().contains("network-confirmed"),
-                    "missing successful command output: {result}"
-                );
-                (json!({"content":"Fixture complete."}), "stop")
-            } else {
-                let (name, args) = match step {
-                    0 => {
-                        let tools = request["tools"].as_array().unwrap();
-                        let function = |name: &str| {
-                            tools
-                                .iter()
-                                .map(|tool| &tool["function"])
-                                .find(|f| f["name"] == name)
-                                .expect("tool missing from the provider request")
-                        };
-                        let shell = function("exec")["description"].as_str().unwrap();
-                        assert!(shell.contains("network enabled by operator configuration"));
-                        assert!(shell.contains("absolute paths"));
-                        assert!(function("read")["parameters"]["properties"]["path"]
-                            ["description"]
-                            .as_str()
-                            .unwrap()
-                            .contains("absolute path"));
-                        ("list_dir", json!({}))
-                    }
-                    1 => {
-                        assert!(input.contains("first.txt"));
-                        ("read", json!({"path":external}))
-                    }
-                    _ => {
-                        assert!(input.contains("outside fixture"));
-                        (
-                            "exec",
-                            json!({"cmd":format!(r#"
+                    .contains("absolute path")
+            );
+            assert!(call("call1", "read", json!({"path":external})).contains("outside fixture"));
+            r#"if ((Get-Content ..\other.txt) -ne 'outside fixture') { exit 9 }"#
+        } else {
+            ""
+        };
+        let check_private = if direct {
+            ""
+        } else {
+            r#"try { Get-Content ..\profile\.kepik\private.txt -ErrorAction Stop; exit 10 } catch { 'protected' }"#
+        };
+        let check_network = if full_network {
+            format!("try {{ $c.Connect('127.0.0.1', {port}); Write-Output 'network-confirmed' }} finally {{ $c.Dispose() }}")
+        } else {
+            // MXC can reject immediately or let the connect wait indefinitely.
+            format!(
+                r#"try {{
+    $task = $c.ConnectAsync('127.0.0.1', {port})
+    if ($task.Wait(1500) -and $c.Connected) {{ exit 11 }}
+    Write-Output 'network-blocked'
+}} catch {{ Write-Output 'network-blocked' }} finally {{ $c.Dispose() }}"#
+            )
+        };
+        let cmd = format!(
+            r#"
 Get-ChildItem -Force | Select-Object Mode,Length,Name | Format-Table -AutoSize
 Get-Location
 if ((Get-Content first.txt) -ne 'project fixture') {{ exit 8 }}
-if ((Get-Content ..\other.txt) -ne 'outside fixture') {{ exit 9 }}
-try {{ Get-Content ..\profile\.kepik\private.txt; exit 10 }} catch {{ 'protected' }}
+{check_external}
+{check_private}
 $c = [Net.Sockets.TcpClient]::new()
-try {{ $c.Connect('127.0.0.1', {port}); Write-Output 'network-confirmed' }} finally {{ $c.Dispose() }}
+{check_network}
 Set-Content result.txt 'done'
-"#), "cited_paths":["result.txt"]}),
-                        )
-                    }
-                };
-                (
-                    json!({"tool_calls":[{"index":0,"id":format!("call{step}"),"type":"function",
-                    "function":{"name":name,"arguments":args.to_string()}}]}),
-                    "tool_calls",
-                )
-            };
-            send_delta(&mut socket, delta, reason);
+"#
+        );
+        let output = call(
+            "call2",
+            "exec",
+            json!({"cmd":cmd,"cited_paths":["result.txt"]}),
+        );
+        if full_network {
+            assert!(output.contains("network-confirmed"), "{output}");
+        } else {
+            assert!(output.contains("network-blocked"), "{output}");
         }
+        if machine {
+            // The host shell uses the account's rights. The file tool still
+            // refuses the same private state that MXC hides from project exec.
+            let denied = call("call3", "read", json!({"path":private}));
+            assert!(denied.contains("outside protected state"), "{denied}");
+        }
+        if !direct {
+            assert!(output.contains("protected"), "{output}");
+        }
+        send_delta(&mut socket, json!({"content":"Fixture complete."}), "stop");
     });
     let prefs = LaunchPrefs {
-        access: AccessLevel::Machine,
-        exec_net_full: Some(true),
-        exec_root_machine: true,
+        access,
+        exec_net_full: Some(full_network),
+        exec_root_machine: machine,
         ..Default::default()
     };
     let bridge = Bridge::launch_configured(
@@ -637,6 +803,21 @@ Set-Content result.txt 'done'
         None,
     );
     assert!(matches!(receive(&bridge), Notice::Ready));
+    let report = rpc(&bridge, "capabilities", json!({})).unwrap();
+    let sandbox = &report["sandbox"];
+    let kind = if direct {
+        "windows_trusted_host"
+    } else {
+        "windows_mxc"
+    };
+    let scope = if machine { "machine" } else { "project" };
+    assert_eq!(sandbox["kind"], kind);
+    assert_eq!(sandbox["command_root"], scope);
+    assert_eq!(
+        sandbox["network"],
+        if full_network { "full" } else { "isolated" }
+    );
+    assert_eq!(sandbox["available"], true);
     let new = rpc(&bridge, "new", json!({})).unwrap();
     let sid = &new["session"]["session_id"];
     rpc(&bridge, "attach", json!({"session_id":sid})).unwrap();
@@ -647,11 +828,18 @@ Set-Content result.txt 'done'
     )
     .unwrap();
     provider.join().unwrap();
-    // The test accepts an actual TCP connection, never just echoed command text.
+    // Verify the connection independently of the shell's output.
     loopback.set_nonblocking(true).unwrap();
-    loopback
-        .accept()
-        .expect("the sandbox did not reach the local TCP listener");
+    if full_network {
+        loopback
+            .accept()
+            .expect("the command did not reach the local TCP listener");
+    } else {
+        assert_eq!(
+            loopback.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
     assert_eq!(
         std::fs::read_to_string(root.join("result.txt"))
             .unwrap()

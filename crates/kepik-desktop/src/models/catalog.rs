@@ -5,11 +5,27 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 mod details;
+pub(super) use details::show as facts;
 
-const FLAGS: [(&str, &str); 7] = [
-    ("vision", "Vision"),
+/// Changes to these must reach the cached rows too.
+const DETAILS: [&str; 10] = [
+    "input_modalities",
+    "output_modalities",
+    "reasoning_configurable",
+    "reasoning_protocol",
+    "reasoning_levels",
+    "reasoning_default",
+    "reasoning_field",
+    "reasoning_origin",
+    "overrides",
+    "reported",
+];
+
+pub(super) const FLAGS: [(&str, &str); 8] = [
+    ("vision", "Images"),
     ("video", "Video"),
     ("audio", "Audio"),
+    ("file", "PDF files"),
     ("tools", "Tools"),
     ("reasoning", "Reasoning"),
     ("streaming", "Streaming"),
@@ -24,7 +40,6 @@ pub(super) struct PreparedModel {
     pub(super) searchable: String,
     pub(super) summary: String,
     pub(super) reported: bool,
-    pub(super) compact_info: bool,
     pub(super) disabled_chat: bool,
 }
 
@@ -49,6 +64,7 @@ struct CatalogCache {
 
 pub(super) fn models_hash(models: &[Value]) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    preferences::locale::is_french().hash(&mut h);
     models.len().hash(&mut h);
     for model in models {
         model["id"].as_str().hash(&mut h);
@@ -60,6 +76,11 @@ pub(super) fn models_hash(models: &[Value]) -> u64 {
         model["max_output_tokens"].as_u64().hash(&mut h);
         for (k, _) in FLAGS {
             model[k].as_bool().hash(&mut h);
+        }
+        for (i, key) in DETAILS.iter().enumerate() {
+            if !model[key].is_null() {
+                (i, &model[key]).hash(&mut h);
+            }
         }
     }
     h.finish()
@@ -86,10 +107,6 @@ fn build_prepared(models: &[Value]) -> Vec<PreparedModel> {
             searchable.push_str(&format!(" {n}"));
         }
         let disabled_chat = model["chat"] == false;
-        let compact_info = FLAGS.iter().any(|(k, _)| !model[*k].is_null())
-            || !model["context_length"].is_null()
-            || !model["max_output_tokens"].is_null()
-            || disabled_chat;
         out.push(PreparedModel {
             index,
             id: id.to_owned(),
@@ -97,7 +114,6 @@ fn build_prepared(models: &[Value]) -> Vec<PreparedModel> {
             searchable: searchable.to_lowercase(),
             summary: details::summary(model),
             reported: details::reported(model),
-            compact_info,
             disabled_chat,
         });
     }
@@ -192,27 +208,27 @@ pub(super) fn cached_index(
 /// Labels on the wire identify a route. A matching model ID alone is not
 /// evidence that a different connection is active.
 pub(super) fn same_route(info: &Value, route: &str, source: &str) -> bool {
-    let expected = match source {
+    (source == "google" && route == "Gemini API (text)")
+        || (!route.is_empty()
+            && !source.starts_with("custom-")
+            && Some(route) == route_label(info, source))
+}
+
+pub(super) fn route_label<'a>(info: &'a Value, source: &str) -> Option<&'a str> {
+    Some(match source {
         "" => "Default",
         "chatgpt" => "Using ChatGPT plan",
         "openai" => "OpenAI API",
         "anthropic" => "Anthropic API",
-        "google" => "Gemini API (text)",
+        "google" => "Gemini API",
         "openrouter" => "OpenRouter credits",
         "compatible" => "Compatible API",
-        id if id.starts_with("custom-") => return false,
-        _ => {
-            let Some(name) = info["presets"]
-                .as_array()
-                .and_then(|rows| rows.iter().find(|row| row["id"] == source))
-                .and_then(|p| p["label"].as_str())
-            else {
-                return false;
-            };
-            name
-        }
-    };
-    !route.is_empty() && route == expected
+        _ => info["presets"]
+            .as_array()?
+            .iter()
+            .find(|row| row["id"] == source)?["label"]
+            .as_str()?,
+    })
 }
 
 #[cfg(test)]
@@ -242,7 +258,8 @@ fn sections<'a>(models: &'a [Value], query: &str, recent: &[&str]) -> [Vec<Model
     groups
 }
 
-pub(super) fn show(
+#[cfg(test)]
+fn show(
     ui: &mut Ui,
     t: Theme,
     models: &[Value],
@@ -250,13 +267,23 @@ pub(super) fn show(
     recent: &[&str],
     active: Option<&str>,
 ) -> Option<String> {
-    draw(ui, t, models, query, recent, active, Mode::Pick)
+    let edits = Edits::default();
+    match pick(ui, t, models, query, recent, active, None, ("", &edits)) {
+        Some(Choice::Pick(id)) => Some(id),
+        _ => None,
+    }
+}
+
+pub(crate) enum Choice {
+    Pick(String),
+    Edit(String, serde_json::Map<String, Value>),
 }
 
 enum Mode<'a> {
-    Pick,
+    /// The models added since the last refresh of a custom catalog.
+    Pick(Option<&'a BTreeSet<String>>),
+    /// The models to hide.
     Preview(&'a mut BTreeSet<String>),
-    Custom(&'a BTreeSet<String>),
 }
 
 pub(crate) fn preview(
@@ -265,20 +292,29 @@ pub(crate) fn preview(
     models: &[Value],
     query: &str,
     hidden: &mut BTreeSet<String>,
+    edits: &mut Edits,
 ) {
-    draw(ui, t, models, query, &[], None, Mode::Preview(hidden));
+    let mode = Mode::Preview(hidden);
+    if let Some(Choice::Edit(model, patch)) =
+        draw(ui, t, models, query, (&[], None), mode, ("", edits))
+    {
+        edits.add("", &model, patch);
+    }
 }
 
-pub(super) fn custom(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn pick(
     ui: &mut Ui,
     t: Theme,
     models: &[Value],
     query: &str,
     recent: &[&str],
     active: Option<&str>,
-    added: &BTreeSet<String>,
-) -> Option<String> {
-    draw(ui, t, models, query, recent, active, Mode::Custom(added))
+    added: Option<&BTreeSet<String>>,
+    edits: (&str, &Edits),
+) -> Option<Choice> {
+    let mode = Mode::Pick(added);
+    draw(ui, t, models, query, (recent, active), mode, edits)
 }
 
 fn draw(
@@ -286,10 +322,10 @@ fn draw(
     t: Theme,
     models: &[Value],
     query: &str,
-    recent: &[&str],
-    active: Option<&str>,
+    (recent, active): (&[&str], Option<&str>),
     mut mode: Mode<'_>,
-) -> Option<String> {
+    (provider, edits): (&str, &Edits),
+) -> Option<Choice> {
     let index = cached_index(ui.ctx(), models, query, recent);
     if index.recent.is_empty() && index.others.is_empty() {
         panels::subtitle(
@@ -324,7 +360,6 @@ fn draw(
             ui.spacing_mut().item_spacing.y = shape::GAP;
             for (pos, &item_idx) in entries.iter().enumerate() {
                 let model = &index.items[item_idx];
-                let data = &models[model.index];
                 // Collapsed rows have fixed height. Avoid building offscreen
                 // icon buttons and widgets in provider catalogs of any size.
                 let open = ui.make_persistent_id(("details", model.id.as_str()));
@@ -341,9 +376,9 @@ fn draw(
                     }
                 }
                 let selected = active == Some(model.id.as_str());
-                let info = !matches!(mode, Mode::Pick) || model.reported;
+                let data = edits.over(provider, &models[model.index]);
                 let preview = matches!(mode, Mode::Preview(_)) || model.disabled_chat;
-                let new = matches!(mode, Mode::Custom(added) if added.contains(&model.id));
+                let new = matches!(mode, Mode::Pick(Some(added)) if added.contains(&model.id));
                 let title = if matches!(&mode, Mode::Preview(hidden) if hidden.contains(&model.id))
                 {
                     format!("{} · {}", tr("Hidden"), model.title)
@@ -352,10 +387,14 @@ fn draw(
                 } else {
                     model.title.clone()
                 };
-                let summary = if info {
-                    model.summary.as_str()
-                } else {
+                let edited;
+                let summary = if matches!(data, std::borrow::Cow::Owned(_)) {
+                    edited = details::summary(&data);
+                    edited.as_str()
+                } else if matches!(mode, Mode::Pick(None)) && !model.reported {
                     model.id.as_str()
+                } else {
+                    model.summary.as_str()
                 };
                 let row = preferences::Item {
                     title: &title,
@@ -378,9 +417,8 @@ fn draw(
                             mark(ui, ink, &model.id, center);
                         })
                     };
-                    let mut disclosure = None;
-                    let response = if info {
-                        ui.horizontal(|ui| {
+                    let (response, (rect, button)) = ui
+                        .horizontal(|ui| {
                             let width =
                                 (ui.available_width() - 48. - ui.spacing().item_spacing.x).max(1.);
                             let response = ui
@@ -389,19 +427,17 @@ fn draw(
                                     render(ui)
                                 })
                                 .inner;
-                            disclosure =
-                                Some(ui.allocate_exact_size(Vec2::splat(48.), Sense::click()));
-                            response
+                            (
+                                response,
+                                ui.allocate_exact_size(Vec2::splat(48.), Sense::click()),
+                            )
                         })
-                        .inner
-                    } else {
-                        render(ui)
-                    };
+                        .inner;
                     let clicked = response.clicked();
                     if clicked && !preview {
-                        picked = Some(model.id.clone());
+                        picked = Some(Choice::Pick(model.id.clone()));
                     }
-                    if let Some((rect, button)) = disclosure {
+                    {
                         // Read pointer state before taking the egui data write lock.
                         let expanded = if button.clicked() || (preview && clicked) {
                             ui.data_mut(|d| d.insert_temp(open, !expanded));
@@ -453,7 +489,9 @@ fn draw(
                                     }
                                 }
                             }
-                            details::show(ui, t, data);
+                            if let Some(patch) = details::show(ui, t, &data) {
+                                picked = Some(Choice::Edit(model.id.clone(), patch));
+                            }
                         });
                     }
                     response.on_hover_text(&model.id);
@@ -570,6 +608,25 @@ mod tests {
                 .expect("complete wire ID");
         }
         assert_eq!(picked.as_deref(), Some("second/model"));
+    }
+
+    #[test]
+    fn catalog_invalidates_when_only_capability_details_change() {
+        let row = json!({"id":"m"});
+        let before = models_hash(std::slice::from_ref(&row));
+        for (field, value) in [
+            ("input_modalities", json!(["text", "audio"])),
+            ("reasoning_levels", json!(["low", "high"])),
+            ("reasoning_protocol", json!("gemini")),
+            ("reasoning_field", json!("thinking")),
+            ("reported", json!({"audio":false})),
+            ("overrides", json!({"audio":true})),
+            ("reasoning_configurable", json!(false)),
+        ] {
+            let mut changed = row.clone();
+            changed[field] = value;
+            assert_ne!(before, models_hash(&[changed]), "{field}");
+        }
     }
 
     #[test]

@@ -8,6 +8,8 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 const MAX_TITLE: usize = 160;
+// Twice the terminal queue history the daemon keeps for a live chat.
+const MAX_HANDLED: usize = 64;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -19,6 +21,10 @@ pub(crate) struct Mark {
     // when an identical project continuation would normally replace it.
     #[serde(skip_serializing_if = "is_false")]
     pub(super) restored: bool,
+    // Queue IDs of unsent follow-ups the user has already dealt with. The
+    // daemon keeps these rows in its journal, so hide them on this device.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) handled: Vec<String>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -29,6 +35,7 @@ pub(crate) enum Change {
     Pin(bool),
     Archive(bool),
     Rename(String),
+    Handled(Vec<String>),
 }
 
 type Entries = BTreeMap<String, Mark>;
@@ -64,6 +71,7 @@ impl Marks {
             pinned: false,
             archived: false,
             restored: false,
+            handled: Vec::new(),
         };
         self.entries.get(id).unwrap_or(&EMPTY)
     }
@@ -87,6 +95,16 @@ impl Marks {
                         ));
                     }
                     item.title = (!title.is_empty()).then_some(title);
+                }
+                Change::Handled(ids) => {
+                    for qid in ids {
+                        validate_id(&qid)?;
+                        if !item.handled.contains(&qid) {
+                            item.handled.push(qid);
+                        }
+                    }
+                    let excess = item.handled.len().saturating_sub(MAX_HANDLED);
+                    item.handled.drain(..excess);
                 }
             }
             // Even an explicit reset is a decision. Keep the empty entry so
@@ -121,6 +139,7 @@ impl Marks {
                 {
                     slot.insert(Mark {
                         restored: false,
+                        handled: Vec::new(),
                         ..mark
                     });
                     changed = true;
@@ -188,6 +207,7 @@ fn read(path: &Path) -> io::Result<Entries> {
         if mark.title.as_deref().is_some_and(|s| !valid_title(s)) {
             return Err(unavailable());
         }
+        mark.handled.iter().try_for_each(|qid| validate_id(qid))?;
     }
     Ok(entries)
 }
@@ -265,6 +285,32 @@ mod tests {
         let fresh = open();
         let mark = fresh.get("s_chat");
         assert!(!mark.pinned && !mark.archived && mark.title.is_none() && mark.restored);
+    }
+
+    #[test]
+    fn handled_follow_ups_are_bounded_and_belong_to_one_chat() {
+        let home = tempfile::tempdir().unwrap();
+        let open = || Marks::load(Some(home.path().join("desktop.json"))).unwrap();
+        let mut marks = open();
+        let ids = |range: std::ops::Range<usize>| range.map(|n| format!("q_{n}")).collect();
+        marks.apply("chat", Change::Pin(true)).unwrap();
+        marks
+            .apply("chat", Change::Handled(ids(0..MAX_HANDLED)))
+            .unwrap();
+        marks.apply("chat", Change::Handled(ids(5..9))).unwrap();
+        assert_eq!(open().get("chat").handled, ids(0..MAX_HANDLED));
+        marks
+            .apply("chat", Change::Handled(ids(MAX_HANDLED..MAX_HANDLED + 3)))
+            .unwrap();
+        assert_eq!(open().get("chat").handled, ids(3..MAX_HANDLED + 3));
+        assert!(marks
+            .apply("chat", Change::Handled(vec!["../outside".into()]))
+            .is_err());
+        marks
+            .inherit_all([("project", "chat")].into_iter())
+            .unwrap();
+        let project = open().get("project").clone();
+        assert!(project.pinned && project.handled.is_empty());
     }
 
     #[test]

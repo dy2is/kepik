@@ -290,6 +290,27 @@ fn verified_original_only_collapses_in_all_recents_until_changed_or_restored() {
 }
 
 #[test]
+fn handled_follow_ups_do_not_bring_back_a_collapsed_original() {
+    let home = tempfile::tempdir().unwrap();
+    let mut marks = Marks::load(Some(home.path().join("desktop.json"))).unwrap();
+    let mut project = session("project", 52, Some("/repo"));
+    project["continued_from"] = json!("chat");
+    project["original_updated_at_ms"] = json!(40);
+    project["original_unchanged"] = json!(true);
+    let mut index = Index::default();
+    index.merge(
+        &json!({"sessions":[session("chat", 40, None), project]}),
+        "",
+        false,
+    );
+    marks
+        .apply("project", Change::Handled(vec!["q_1".into()]))
+        .unwrap();
+    let all = Filter::default();
+    assert_eq!(ids(&index.rows(&marks, &all)), ["project"]);
+}
+
+#[test]
 fn projects_are_compared_without_opening_them() {
     let mut index = Index::default();
     index.merge(

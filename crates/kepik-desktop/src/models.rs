@@ -2,8 +2,10 @@
 use super::*;
 use design::{shape, type_scale, Kind};
 mod catalog;
+mod overrides;
 use crate::design::icons as ic;
-pub(crate) use catalog::preview;
+pub(crate) use catalog::{preview, Choice};
+pub(crate) use overrides::{apply_connection_policy, Edits};
 
 #[derive(Clone, Default)]
 struct RecentModelsCache {
@@ -247,9 +249,26 @@ impl Desktop {
             // an empty catalog. A status refresh never starts a sign-in.
             self.accounts.filter = 0;
             self.open_accounts();
-        } else if sources.len() == 1 {
-            self.fetch_models(&sources[0].0);
+        } else if let Some(id) = self
+            .source_in_use(&sources)
+            .or_else(|| (sources.len() == 1).then(|| sources[0].0.clone()))
+        {
+            self.fetch_models(&id);
         }
+    }
+    /// The connection the next message goes through, if it can still be chosen.
+    fn source_in_use(&self, sources: &[(String, String)]) -> Option<String> {
+        sources
+            .iter()
+            .map(|(id, _)| id)
+            .find(|id| {
+                if self.session.is_empty() {
+                    id.is_empty()
+                } else {
+                    self.matches_provider(id)
+                }
+            })
+            .cloned()
     }
     fn fetch_models(&mut self, id: &str) {
         self.accounts.models.clear();
@@ -258,21 +277,33 @@ impl Desktop {
         self.picker.source = Some(id.into());
         self.picker.focus = true;
         if id.is_empty() {
-            self.picker.pending = self.request("models", json!({}));
+            self.picker.pending = self.request("models", json!({"prefer_provider":true}));
         } else {
             self.accounts.provider = id.into();
             self.settings(json!({"op":"connect","provider":id}));
         }
     }
     fn reload_models(&mut self, source: &str) {
-        // A refresh retains a visible catalog on failure. With no catalog
-        // yet, retry the initial load so its error stays visible and retryable.
-        if !self.accounts.models.is_empty() && !source.is_empty() && self.accounts.is_custom() {
-            self.settings(
-                json!({"op":"connect","provider":source,"refresh":true,"manual_reload":true}),
+        if self.picker.source.as_deref() != Some(source)
+            || self.picker.pending.is_some()
+            || self.accounts.request.is_some()
+        {
+            return;
+        }
+        self.picker.focus = true;
+        self.accounts.message.clear();
+        if source.is_empty() {
+            self.picker.pending = self.request(
+                "models",
+                json!({
+                    "prefer_provider":true,"manual_reload":true
+                }),
             );
         } else {
-            self.fetch_models(source);
+            self.settings(json!({
+                "op":"connect","provider":source,"refresh":true,
+                "manual_reload":true,"prefer_provider":true
+            }));
         }
     }
     fn select_model(&mut self, model: &str) {
@@ -280,6 +311,7 @@ impl Desktop {
             return;
         };
         if self.locked()
+            || self.picker.pending.is_some()
             || self.accounts.refreshing()
             || !self
                 .accounts
@@ -414,24 +446,61 @@ impl Desktop {
         source: &str,
         query: &str,
         recent: &[&str],
-    ) -> Option<String> {
+    ) -> Option<Choice> {
         let active = if self.session.is_empty() && source.is_empty() {
             self.default_model()
         } else {
             self.matches_provider(source).then_some(self.model.as_str())
         };
-        if !source.is_empty() && source == self.accounts.provider && self.accounts.is_custom() {
-            catalog::custom(
-                ui,
-                self.theme,
-                &self.accounts.models,
-                query,
-                recent,
-                active,
-                &self.accounts.watch.added,
-            )
+        let custom =
+            !source.is_empty() && source == self.accounts.provider && self.accounts.is_custom();
+        catalog::pick(
+            ui,
+            self.theme,
+            &self.accounts.models,
+            query,
+            recent,
+            active,
+            custom.then_some(&self.accounts.watch.added),
+            (source, &self.accounts.edits),
+        )
+    }
+
+    /// A phone or a second window may switch this conversation independently.
+    pub(crate) fn model_frame(&mut self, value: &Value) {
+        if self.session.is_empty() || value["session"] != self.session {
+            return;
+        }
+        let Some(model) = value["model"].as_str().filter(|s| !s.is_empty()) else {
+            return;
+        };
+        if let Some(source) = value["provider"].as_str() {
+            self.custom_route = source.starts_with("custom-").then(|| source.to_owned());
+            self.route = value["connection_name"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    catalog::route_label(&self.accounts.info, source).unwrap_or(source)
+                })
+                .into();
+            self.connection_workspace_tools = value["connection_workspace_tools"].as_bool();
+        }
+        self.model = model.into();
+        self.switched_model_state(value);
+    }
+
+    /// The switch reply and the live frame carry the same snapshot. A second
+    /// request would briefly hide the picker and discard a valid selection.
+    pub(crate) fn switched_model_state(&mut self, value: &Value) {
+        self.inputs = value["composer"]["inputs"].clone();
+        let state = &value["reasoning"];
+        if state["session_id"] == self.session
+            && state["model"] == self.model
+            && (value["provider"].is_null() || value["provider"] == state["provider"])
+        {
+            self.effort = effort::Effort::from_snapshot(state);
         } else {
-            catalog::show(ui, self.theme, &self.accounts.models, query, recent, active)
+            self.load_effort();
         }
     }
 
@@ -475,13 +544,38 @@ impl Desktop {
                 .request
                 .as_ref()
                 .is_some_and(|(_, op)| matches!(op.as_str(), "start" | "switch_model"));
-        if self.picker.pending.is_some()
+        if self.picker.pending.is_some() && self.accounts.models.is_empty()
             || self.accounts.request.is_some() && !self.accounts.refreshing() && !switching
         {
-            design::motion::waiting(ui, t, tr("Waiting for Kepik…"));
+            // The picker opens on one connection. A slow one must not hide
+            // the others.
+            let leave = self.picker.source.is_some() && sources.len() > 1;
+            ui.horizontal(|ui| {
+                if leave
+                    && design::icon_button(
+                        ui,
+                        t,
+                        ic::ARROW_LEFT,
+                        tr("Back"),
+                        Kind::Plain,
+                        Vec2::splat(32.),
+                    )
+                    .clicked()
+                {
+                    self.back();
+                }
+                design::motion::waiting(ui, t, tr("Waiting for Kepik…"));
+            });
             return;
         }
-        if !self.accounts.message.is_empty() {
+        let refreshing = self.picker.pending.is_some() || self.accounts.refreshing();
+        if refreshing {
+            ui.label(
+                RichText::new(tr("Refreshing…"))
+                    .font(type_scale::body_small())
+                    .color(t.muted),
+            );
+        } else if !self.accounts.message.is_empty() {
             ui.add(
                 Label::new(
                     RichText::new(&self.accounts.message)
@@ -500,6 +594,7 @@ impl Desktop {
                 );
                 return;
             }
+            let current = self.source_in_use(&sources);
             let used = (ui.cursor().top() - top).max(0.);
             let list_h = (max_h - used).max(56.);
             ScrollArea::vertical()
@@ -512,13 +607,20 @@ impl Desktop {
                     let w = ui.available_width();
                     for (id, name) in &sources {
                         let (rect, r) = ui.allocate_exact_size(vec2(w, 36.), Sense::click());
+                        let selected = current.as_ref() == Some(id);
                         r.widget_info(|| {
-                            WidgetInfo::labeled(WidgetType::Button, r.enabled(), name)
+                            WidgetInfo::selected(WidgetType::Button, r.enabled(), selected, name)
                         });
                         let state = design::Interaction::sample(&r, t);
                         let radius = CornerRadius::same(shape::MEDIUM);
                         let p = ui.painter();
-                        state.paint(p, rect, radius, t.text, t.primary);
+                        let (ink, quiet, accent) = if selected {
+                            p.rect_filled(rect, radius, t.accent);
+                            (t.on_accent, t.on_accent, t.on_accent)
+                        } else {
+                            (t.text, t.muted, t.primary)
+                        };
+                        state.paint(p, rect, radius, ink, accent);
                         let icon_center = rect.left_center() + vec2(18., 0.);
                         if id.is_empty() {
                             p.text(
@@ -526,27 +628,42 @@ impl Desktop {
                                 Align2::CENTER_CENTER,
                                 ic::PLUGS_CONNECTED,
                                 design::symbol(18.),
-                                t.primary,
+                                accent,
                             );
                         } else {
+                            let t = Theme {
+                                text: ink,
+                                primary: accent,
+                                ..t
+                            };
                             mark_sized(ui, t, id, icon_center, 18.);
                         }
                         let font = type_scale::label_large();
+                        let end = if selected { 82. } else { 60. };
                         let label =
-                            workspace::middle_elide(p, name, font.clone(), (w - 60.).max(0.));
+                            workspace::middle_elide(p, name, font.clone(), (w - end).max(0.));
+                        if selected {
+                            p.text(
+                                rect.right_center() - vec2(34., 0.),
+                                Align2::CENTER_CENTER,
+                                ic::CHECK,
+                                design::symbol(18.),
+                                ink,
+                            );
+                        }
                         p.text(
                             rect.left_center() + vec2(36., 0.),
                             Align2::LEFT_CENTER,
                             label,
                             font,
-                            t.text,
+                            ink,
                         );
                         p.text(
                             rect.right_center() - vec2(14., 0.),
                             Align2::CENTER_CENTER,
                             ic::CARET_RIGHT,
                             design::symbol(16.),
-                            t.muted,
+                            quiet,
                         );
                         if r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                             self.fetch_models(id);
@@ -625,7 +742,7 @@ impl Desktop {
         let used = (ui.cursor().top() - top).max(0.);
         let list_h = (max_h - used).max(72.);
 
-        if switching {
+        if switching || refreshing {
             ui.disable();
         }
         let picked = ScrollArea::vertical()
@@ -637,8 +754,10 @@ impl Desktop {
                 self.compact_model_catalog(ui, &source, &q, &recent)
             })
             .inner;
-        if let Some(model) = picked {
-            self.select_model(&model);
+        match picked {
+            Some((model, false)) => self.select_model(&model),
+            Some((model, true)) => self.open_model_facts(&source, &model),
+            None => {}
         }
     }
 
@@ -778,22 +897,14 @@ impl Desktop {
         });
     }
 
+    /// The model, and whether to open its details instead of using it.
     fn compact_model_catalog(
         &self,
         ui: &mut Ui,
         source: &str,
         query: &str,
         recent: &[&str],
-    ) -> Option<String> {
-        const FLAGS: [(&str, &str); 7] = [
-            ("vision", "Vision"),
-            ("video", "Video"),
-            ("audio", "Audio"),
-            ("tools", "Tools"),
-            ("reasoning", "Reasoning"),
-            ("streaming", "Streaming"),
-            ("structured_output", "Structured output"),
-        ];
+    ) -> Option<(String, bool)> {
         let active = if self.session.is_empty() && source.is_empty() {
             self.default_model()
         } else {
@@ -855,13 +966,12 @@ impl Desktop {
                     }
                     let selected = active == Some(model.id.as_str());
                     let disabled_chat = model.disabled_chat;
-                    let has_info = model.compact_info;
                     let title = if is_custom && self.accounts.watch.added.contains(&model.id) {
                         format!("{} · {}", tr("New"), model.title)
                     } else {
                         model.title.clone()
                     };
-                    let row_w = if has_info { (w - 30.).max(80.) } else { w };
+                    let row_w = (w - 30.).max(80.);
                     let (ink, fill, icon_theme) = if selected {
                         (
                             t.on_accent,
@@ -948,10 +1058,10 @@ impl Desktop {
                                     if disabled_chat {
                                         toggle_info = true;
                                     } else {
-                                        picked = Some(model.id.clone());
+                                        picked = Some((model.id.clone(), false));
                                     }
                                 }
-                                if has_info {
+                                {
                                     let (info_rect, info_btn) =
                                         ui.allocate_exact_size(vec2(28., 36.), Sense::click());
                                     let info_label =
@@ -1024,7 +1134,7 @@ impl Desktop {
                             if let Some(ctx_len) = data["context_length"].as_u64() {
                                 meta.push(format!("{} {ctx_len}", tr("Context")));
                             }
-                            for (field, label) in FLAGS {
+                            for (field, label) in catalog::FLAGS {
                                 if data[field] == true {
                                     meta.push(tr(label).to_owned());
                                 }
@@ -1055,6 +1165,18 @@ impl Desktop {
                                         )
                                         .wrap(),
                                     );
+                                    if design::control(
+                                        ui,
+                                        t,
+                                        ic::SLIDERS_HORIZONTAL,
+                                        tr("Change capabilities"),
+                                        Kind::Tonal,
+                                        vec2(ui.available_width(), 40.),
+                                    )
+                                    .clicked()
+                                    {
+                                        picked = Some((model.id.clone(), true));
+                                    }
                                 });
                         });
                     });
@@ -1138,6 +1260,263 @@ mod tests {
         assert_eq!(recent_models(&rows, &catalog, "custom-a"), ["c", "a"]);
         assert_eq!(brand("owner/kimi-k3.1-pro-long-name"), Some("kimi"));
         assert_eq!(brand("org/deepseek-v4.1-flash"), Some("deepseek"));
+    }
+
+    #[test]
+    fn default_picker_prefers_the_provider_catalog_on_open_and_reload() {
+        let ctx = Context::default();
+        let (bridge, mut peer) = bridge::fixture::pair();
+        let mut app = Desktop::with_bridge(&ctx, None, bridge, Preferences::default());
+        app.online = true;
+        app.accounts.info = json!({"default_available":true,"default_model":"chosen"});
+        app.start_picker();
+        for reload in [false, true] {
+            if reload {
+                app.reload_models("");
+            }
+            let (id, method, params) = peer.next().unwrap();
+            assert_eq!(method, "models");
+            assert_eq!(params["prefer_provider"], true);
+            assert_eq!(params["manual_reload"] == true, reload);
+            peer.reply(id, &method, Ok(json!({"models":[{"id":"chosen"}]})));
+            app.receive(&ctx);
+            assert_eq!(app.accounts.models[0]["id"], "chosen");
+        }
+    }
+
+    #[test]
+    fn picker_opens_on_the_connection_in_use_and_keeps_the_list_one_step_back() {
+        let ctx = Context::default();
+        design::fonts(&ctx);
+        ctx.enable_accesskit();
+        let (bridge, mut peer) = bridge::fixture::pair();
+        let mut app = Desktop::with_bridge(&ctx, None, bridge, Preferences::default());
+        app.online = true;
+        app.theme.motion = false;
+        app.accounts.info = json!({
+            "default_available":true,"default_model":"chosen","keys":["google"],
+            "presets":[{"id":"custom-lab","label":"Lab","origin":"fixture","custom":true,"anonymous":true}]
+        });
+        for (session, custom, route, source, name) in [
+            ("", None, "Default", "", tr("Default connection")),
+            ("here", None, "Default", "", tr("Default connection")),
+            (
+                "here",
+                Some("custom-lab"),
+                "Custom · Lab",
+                "custom-lab",
+                "Lab",
+            ),
+            ("here", None, "Gemini API (text)", "google", "Gemini API"),
+            ("here", None, "Gemini API", "google", "Gemini API"),
+        ] {
+            app.session = session.into();
+            app.custom_route = custom.map(str::to_owned);
+            app.route = route.into();
+            app.start_picker();
+            assert_eq!(app.picker.source.as_deref(), Some(source));
+            let (_, method, params) = peer.next().expect("load the models at once");
+            if source.is_empty() {
+                assert_eq!(method, "models");
+            } else {
+                assert_eq!(params, json!({"op":"connect","provider":source}));
+            }
+            let mut draw = || {
+                ctx.run(Default::default(), |ctx| {
+                    CentralPanel::default().show(ctx, |ui| app.model_picker(ui, 360.));
+                })
+            };
+            // A slow connection still leaves a way to the other ones.
+            let out = draw();
+            let nodes = &out.platform_output.accesskit_update.as_ref().unwrap().nodes;
+            assert!(nodes.iter().any(|(_, n)| n.label() == Some(tr("Back"))));
+            app.back();
+            assert!(app.panel == Some(Panel::Models) && app.picker.source.is_none());
+            while peer.next().is_some() {}
+            let out = ctx.run(Default::default(), |ctx| {
+                CentralPanel::default().show(ctx, |ui| app.model_picker(ui, 360.));
+            });
+            let nodes = &out.platform_output.accesskit_update.as_ref().unwrap().nodes;
+            let marked: Vec<_> = nodes
+                .iter()
+                .filter(|(_, n)| n.toggled() == Some(egui::accesskit::Toggled::True))
+                .filter_map(|(_, n)| n.label())
+                .collect();
+            assert_eq!(marked.len(), 1, "{marked:?}");
+            assert!(marked[0].starts_with(name), "{marked:?}");
+        }
+    }
+
+    #[test]
+    fn picker_labels_initial_stale_models_and_isolates_a_late_provider_error() {
+        let ctx = Context::default();
+        design::fonts(&ctx);
+        let (bridge, mut peer) = bridge::fixture::pair();
+        let mut app = Desktop::with_bridge(&ctx, None, bridge, Preferences::default());
+        app.online = true;
+        app.session = "here".into();
+        app.model = "current".into();
+        app.draft = "unsent".into();
+        app.accounts.info = json!({"presets":[
+            {"id":"custom-one","label":"First","origin":"fixture-one","custom":true,"anonymous":true},
+            {"id":"custom-two","label":"Second","origin":"fixture-two","custom":true,"anonymous":true}
+        ]});
+        app.start_picker();
+        assert!(peer.next().is_none());
+        app.fetch_models("custom-one");
+        let (id, method, params) = peer.next().unwrap();
+        assert_eq!(params, json!({"op":"connect","provider":"custom-one"}));
+        let previous = json!({"id":"shared","context_length":4096,"vision":true});
+        peer.reply(
+            id,
+            &method,
+            Ok(json!({"models":[previous],"stale":true,"partial":true})),
+        );
+        app.receive(&ctx);
+        assert_eq!(app.accounts.models, [previous]);
+        let out = ctx.run(Default::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(344.);
+                app.model_picker(ui, 360.);
+            });
+        });
+        let stale = tr("Refresh failed. Showing the previous catalog.");
+        assert!(out.shapes.iter().any(|s| matches!(
+            &s.shape, Shape::Text(txt) if txt.galley.job.text == stale
+        )));
+
+        app.reload_models("custom-one");
+        let (old, _, _) = peer.next().unwrap();
+        app.back();
+        let (cancel, _, params) = peer.next().unwrap();
+        assert_eq!(params, json!({"op":"cancel_pending","request_id":old}));
+        app.fetch_models("custom-two");
+        let (new, method, params) = peer.next().unwrap();
+        assert_eq!(params["provider"], "custom-two");
+        let fresh = json!({"id":"shared","context_length":8192,"vision":false});
+        peer.reply(
+            old,
+            &method,
+            Err("Account changed. Load models again.".into()),
+        );
+        peer.reply(cancel, &method, Ok(json!({})));
+        app.receive(&ctx);
+        assert!(app.accounts.models.is_empty() && app.accounts.message.is_empty());
+        peer.reply(new, &method, Ok(json!({"models":[fresh]})));
+        app.receive(&ctx);
+        assert_eq!(app.accounts.models, [fresh]);
+        assert!(app.accounts.message.is_empty() && app.error.is_empty());
+        assert_eq!(app.picker.source.as_deref(), Some("custom-two"));
+        assert_eq!(app.session, "here");
+        assert_eq!(app.model, "current");
+        assert_eq!(app.draft, "unsent");
+        app.select_model("shared");
+        let (_, _, choice) = peer.next().unwrap();
+        assert_eq!(
+            choice,
+            json!({"op":"switch_model","provider":"custom-two","model":"shared","session_id":"here"})
+        );
+        assert!(peer.next().is_none());
+    }
+
+    #[test]
+    fn picker_reload_keeps_filter_and_only_displays_a_confirmed_stale_list() {
+        for source in ["", "compatible", "custom-lab"] {
+            let ctx = Context::default();
+            design::fonts(&ctx);
+            let (bridge, mut peer) = bridge::fixture::pair();
+            let mut app = Desktop::with_bridge(&ctx, None, bridge, Preferences::default());
+            app.online = true;
+            app.panel = Some(Panel::Models);
+            app.picker.source = Some(source.into());
+            app.accounts.provider = source.into();
+            app.accounts.models = vec![json!({"id":"previous"})];
+            app.accounts.query = "prev".into();
+            app.reload_models(source);
+            app.reload_models(source);
+            app.select_model("previous");
+            let (id, method, params) = peer.next().unwrap();
+            assert!(peer.next().is_none());
+            assert_eq!(params["manual_reload"], true);
+            assert_eq!(params["prefer_provider"], true);
+            if !source.is_empty() {
+                assert_eq!(params["provider"], source);
+                assert_eq!(params["refresh"], true);
+            }
+            peer.reply(
+                id,
+                &method,
+                Ok(json!({"stale":true,"models":[{"id":"previous"}]})),
+            );
+            app.receive(&ctx);
+            assert_eq!(app.accounts.query, "prev");
+            assert!(app.picker.focus);
+            assert_eq!(app.accounts.models[0]["id"], "previous");
+            let output = ctx.run(RawInput::default(), |ctx| {
+                CentralPanel::default().show(ctx, |ui| app.model_picker(ui, 360.));
+            });
+            let stale = tr("Refresh failed. Showing the previous catalog.");
+            assert!(output
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, Shape::Text(txt) if txt.galley.job.text == stale)));
+            app.reload_models(source);
+            let (id, method, _) = peer.next().unwrap();
+            peer.reply(
+                id,
+                &method,
+                Err("Account changed. Load models again.".into()),
+            );
+            app.receive(&ctx);
+            assert!(app.accounts.models.is_empty());
+            assert_eq!(
+                app.accounts.message,
+                tr("Account changed. Load models again.")
+            );
+            assert_eq!(app.accounts.query, "prev");
+            for result in [
+                // Expired previous catalog on a daemon using the old diagnostic.
+                Err("Refresh failed. Showing the previous catalog.".into()),
+                Ok(json!({"stale":true,"models":[]})),
+            ] {
+                app.reload_models(source);
+                let (id, method, _) = peer.next().unwrap();
+                peer.reply(id, &method, result);
+                app.receive(&ctx);
+                assert!(app.accounts.models.is_empty());
+                assert_eq!(app.accounts.message, tr("Refresh failed. Try again."));
+            }
+        }
+    }
+
+    #[test]
+    fn picker_discloses_partial_details_until_the_next_complete_refresh() {
+        let ctx = Context::default();
+        let (bridge, mut peer) = bridge::fixture::pair();
+        let mut app = Desktop::with_bridge(&ctx, None, bridge, Preferences::default());
+        app.online = true;
+        app.panel = Some(Panel::Models);
+        app.picker.source = Some("custom-lab".into());
+        app.accounts.provider = "custom-lab".into();
+        app.accounts.query = "chat".into();
+        for partial in [true, false] {
+            app.reload_models("custom-lab");
+            let (id, method, _) = peer.next().unwrap();
+            peer.reply(
+                id,
+                &method,
+                Ok(json!({"partial":partial,"models":[{"id":"chat"}]})),
+            );
+            app.receive(&ctx);
+            assert_eq!(app.accounts.query, "chat");
+            assert_eq!(app.accounts.models[0]["id"], "chat");
+            let expected = if partial {
+                tr("Incomplete catalog. Some details or models may be missing.")
+            } else {
+                ""
+            };
+            assert_eq!(app.accounts.message, expected);
+        }
     }
 
     #[test]
@@ -1244,7 +1623,8 @@ mod tests {
 
         app.reload_models("custom-lab");
         let (retry, method, request) = peer.next().unwrap();
-        assert_eq!(request, catalog);
+        assert_eq!(request["provider"], catalog["provider"]);
+        assert_eq!(request["manual_reload"], true);
         peer.reply(retry, &method, Ok(json!({"models":[{"id":"old"}]})));
         app.receive(&ctx);
         assert!(app.accounts.message.is_empty());

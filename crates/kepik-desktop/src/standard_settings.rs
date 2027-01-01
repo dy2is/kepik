@@ -10,6 +10,14 @@ pub(super) struct Worker {
 }
 
 impl Worker {
+    #[cfg(test)]
+    pub(super) fn with_bridge(bridge: Bridge) -> Self {
+        Self {
+            bridge: Some(bridge),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn handles(&self, method: &str, p: &Value) -> bool {
         match method {
             "permissions" => p["scope"] == "global",
@@ -24,7 +32,7 @@ impl Worker {
                 Some(
                     "add_account" | "save_key" | "forget_key" | "select_account" | "remove_account"
                     | "auto_switch" | "sign_out" | "preview_provider" | "save_provider"
-                    | "remove_provider",
+                    | "remove_provider" | "set_model_override",
                 ) => true,
                 _ => false,
             },
@@ -61,7 +69,10 @@ impl Desktop {
             let worker = &mut self.standard_settings;
             match worker.bridge.as_ref().and_then(Bridge::poll) {
                 None => return,
-                Some(Notice::Ready | Notice::Frame(_)) => {}
+                Some(Notice::Frame(value)) if value["event"] == bridge::RECONNECTED => {
+                    self.discard_secret_entry();
+                }
+                Some(Notice::Ready | Notice::Frame(_) | Notice::Unsent { .. }) => {}
                 Some(Notice::Response {
                     id,
                     method,
@@ -81,6 +92,7 @@ impl Desktop {
                 Some(Notice::Offline(reason)) => {
                     let pending = std::mem::take(&mut worker.pending);
                     worker.retire();
+                    self.discard_secret_entry();
                     // No replay on a lost acknowledgement. In particular, do
                     // not reset the conversation or retry a provider change.
                     for (id, method) in pending {
@@ -186,6 +198,26 @@ mod tests {
         assert!(app.admin_active() && app.can_change_access());
         assert_eq!(app.approval_mode(), Some(PermissionMode::FullAccess));
         assert!(app.sync_permissions_on_ready && !app.error.is_empty());
+        let notice = tr("Could not confirm the new defaults. This chat still has Admin access.");
+        assert_eq!(app.error, notice);
+        app.permissions.is_override = true;
+        app.sync_global_permissions();
+        let (id, method, _) = accounts.next().unwrap();
+        accounts.reply(id, &method, Err("Could not save.".into()));
+        app.receive(&ctx);
+        assert_eq!(app.error, notice);
+        assert_eq!(app.approval_mode(), Some(PermissionMode::FullAccess));
+        // A later successful global save clears the Admin refusal notice.
+        app.sync_global_permissions();
+        let (id, method, _) = accounts.next().unwrap();
+        accounts.reply(
+            id,
+            &method,
+            Ok(json!({"scope":"global","mode":app.prefs.permission_mode.wire_name()})),
+        );
+        app.receive(&ctx);
+        assert!(!app.sync_permissions_on_ready && app.error.is_empty());
+        assert_eq!(chat.next().unwrap().1, "capabilities");
         assert!(chat.next().is_none());
     }
 

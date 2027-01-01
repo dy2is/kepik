@@ -247,6 +247,32 @@ impl NoteHeader {
 
 /// Move the same editor between the welcome illustration and the reading
 /// column. Resizing, large pastes and notices must still take effect at once.
+const IMAGE_NOTICE_H: f32 = 22.;
+
+fn image_notice(ui: &mut Ui, t: Theme, text: &str, refused: bool) {
+    let ink = if refused { t.error } else { t.muted };
+    let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, text));
+    let p = ui.painter();
+    p.text(
+        rect.left_center() + vec2(8., 0.),
+        Align2::CENTER_CENTER,
+        if refused { ic::WARNING } else { ic::INFO },
+        design::symbol(16.),
+        ink,
+    );
+    let font = design::type_scale::body_small();
+    let shown = design::elide(p, text, font.clone(), (rect.width() - 22.).max(0.));
+    p.text(
+        rect.left_center() + vec2(22., 0.),
+        Align2::LEFT_CENTER,
+        shown,
+        font,
+        ink,
+    );
+    response.on_hover_text(text);
+}
+
 fn dock_position(ctx: &Context, welcome: bool, enabled: bool, start: Vec2, end: Vec2) -> Vec2 {
     let k = Spring::Spatial.sample(ctx, Id::new("composer-dock"), !welcome, enabled);
     lerp(start..=end, k.clamp(0., 1.))
@@ -284,10 +310,24 @@ impl Desktop {
             t.motion,
             PresenceSpec::STANDARD,
         );
-        let compact_settled =
-            compact_open && compact_p.spatial >= 0.999 && compact_p.effects >= 0.999;
-        if compact_settled {
-            self.thread_view(ui, false, true);
+        // On compact screens the two transcripts share a reading surface.
+        // Fade through the midpoint instead of painting one over the other.
+        if !wide_sheet && compact_p.effects > 0.5 {
+            let page = Presence {
+                effects: 2. * compact_p.effects - 1.,
+                ..compact_p
+            };
+            let slide_x = full_rect.width() * 0.14 * (1. - page.spatial.clamp(0., 1.));
+            ui.scope_builder(
+                UiBuilder::new()
+                    .id_salt("agent_compact_view")
+                    .max_rect(full_rect.translate(vec2(slide_x, 0.))),
+                |ui| {
+                    ui.set_clip_rect(ui.clip_rect().intersect(full_rect));
+                    page.apply(ui);
+                    self.thread_view(ui, false, page.interactive);
+                },
+            );
             return;
         }
 
@@ -304,7 +344,7 @@ impl Desktop {
         }
 
         let mut side_sheet = None;
-        if sheet_p.mounted {
+        if wide_sheet && sheet_p.mounted {
             let full_sheet_w = (rect.width() * 0.42).clamp(320., 460.);
             let k = sheet_p.spatial.clamp(0., 1.);
             let slide_x = full_sheet_w * (1. - k);
@@ -313,18 +353,17 @@ impl Desktop {
                 pos2(rect.right() + slide_x, rect.bottom()),
             );
             side_sheet = Some((sheet, sheet_p));
-            rect = Rect::from_min_max(
-                rect.min,
-                pos2(
-                    (rect.right() - (full_sheet_w + 12.) * k).max(rect.left() + 1.),
-                    rect.bottom(),
-                ),
-            );
+            // Only the sheet travels. Reserve its final width until unmounted
+            // so the parent transcript never rewraps on intermediate frames.
+            rect.max.x -= full_sheet_w + 12.;
         }
 
         ui.scope(|ui| {
             if compact_open {
                 ui.disable();
+            }
+            if !wide_sheet && compact_p.mounted {
+                ui.set_opacity(ui.opacity() * (1. - 2. * compact_p.effects));
             }
 
             let active_ordinals: Vec<usize> = if !self.editor.expanded && self.conversation.busy() {
@@ -371,11 +410,23 @@ impl Desktop {
             let inline_cw = (w - 10.).min(792.);
             let expanded_cw = w - 10.;
             let cw = lerp(inline_cw..=expanded_cw, expand_k);
-            let welcome = !expand_settled && self.conversation.is_empty();
+            let queue_natural = self.follow_up_height(ui.ctx());
+            // A recovered follow-up can be the only content on a fresh replay.
+            // Dock under it instead of drawing the welcome artwork behind it.
+            let empty = self.conversation.is_empty() && queue_natural == 0.;
+            let welcome = !expand_settled && empty;
             let top = rect.top();
             let cx = rect.center().x;
 
-            let current_error = (!self.error.is_empty()).then(|| self.error.clone());
+            let reload = self.override_indeterminate_block
+                || (self.online && self.conversation.needs_reload());
+            let current_error = if !self.error.is_empty() {
+                Some(tr(&self.error).to_owned())
+            } else if reload && self.opening.is_none() {
+                Some(tr("Reload this conversation before continuing.").to_owned())
+            } else {
+                None
+            };
             let retained_error = retain(
                 ui.ctx(),
                 Id::new("workspace-error-banner"),
@@ -410,9 +461,12 @@ impl Desktop {
             };
             let error_h = err_h.max(rev_h);
             let notice_top = rect.bottom() - error_h;
-            const FOOTER_GAP: f32 = 8.;
             const FOOTER_H: f32 = 32.;
-            let bottom = notice_top - FOOTER_GAP - FOOTER_H;
+            let strip_h = self.attachment_strip_height();
+            let tight = queue_natural > 0. && strip_h > 0. && notice_top - top < 440.;
+            let gap = if tight { 4. } else { 8. };
+            let dock_gap = if tight { 4. } else { 6. };
+            let bottom = notice_top - gap - FOOTER_H;
 
             let note_p = Presence::sample(
                 ui.ctx(),
@@ -428,26 +482,39 @@ impl Desktop {
             } else {
                 note_p.spatial.clamp(0., 1.)
             };
-            let note_reserve = (note_natural_h * note_k * (1. - expand_k)).round();
+            // Expansion changes the editor geometry, never the meaning of Send.
+            let note_reserve = (note_natural_h * note_k).round();
 
-            let queue_h = self.follow_up_height(ui.ctx());
-            let queue_reserve = if queue_h > 0. { queue_h + 8. } else { 0. };
+            // Keep a readable slice of history, one line of input and the
+            // action row even when agents, a notice and attachments coexist.
+            // The queue and the editor scroll independently above these minima.
+            const HISTORY_MIN: f32 = 40.;
+            const QUEUE_MIN: f32 = 44.; // 32-point row with vertical padding
+            let editor_min = 100. + strip_h; // 15 top + 27 text + 58 bottom
+            let dock_room = bottom - top - dock_gap - note_reserve - HISTORY_MIN - gap;
+            // In a compact dock the queue can shed its heading before the
+            // attachment strip squeezes a two-line draft down to one line.
+            let editor_target = if tight { 112. + strip_h } else { editor_min };
+            let queue_h = queue_natural.min((dock_room - editor_target - gap).max(QUEUE_MIN));
+            let queue_reserve = if queue_h > 0. { queue_h + gap } else { 0. };
             let reserve = note_reserve + queue_reserve;
 
             // Measure draft height synchronously before laying out dock_position
             // and the transcript rect so draft switches, pastes, wraps, and
             // resizes never suffer a 1-frame jump.
-            let strip_h = if self.attachments.is_empty() { 0. } else { 78. };
             self.editor
                 .sync_height(ui, &self.draft, (inline_cw - 76.).max(1.));
 
-            let docked_h = self.editor.inline_height_with_strip(
-                bottom - top - reserve,
-                false,
-                narrow,
-                self.draft.is_empty(),
-                strip_h,
-            );
+            let docked_h = self
+                .editor
+                .inline_height_with_strip(
+                    bottom - top - reserve,
+                    false,
+                    narrow,
+                    self.draft.is_empty(),
+                    strip_h,
+                )
+                .min((dock_room - queue_reserve).max(editor_min));
             let welcome_h = self.editor.inline_height_with_strip(
                 bottom - top,
                 true,
@@ -467,29 +534,25 @@ impl Desktop {
             let dock_animate = t.motion && !self.editor.expanded;
             let dock = dock_position(
                 ui.ctx(),
-                self.conversation.is_empty(),
+                empty,
                 dock_animate,
                 vec2(start, welcome_h),
-                vec2(bottom - docked_h - 6., docked_h),
+                vec2(bottom - docked_h - dock_gap, docked_h),
             );
             let (intro, reading) = reading_opacity(
                 ui.ctx(),
                 ui.id().with(("reading", self.project.as_deref())),
-                self.conversation.is_empty(),
+                empty,
                 t.motion,
             );
             let fade_under = 1. - expand_k;
-            let base_edit_y = if self.conversation.is_empty() {
-                dock.x
-            } else {
-                dock.x - note_reserve
-            };
+            let base_edit_y = if empty { dock.x } else { dock.x - note_reserve };
             let expanded_y = top + 6. + queue_reserve;
             let edit_y = lerp(base_edit_y..=expanded_y, expand_k);
             // Dock against the actual queue edge. Only the transcript viewport
             // changes, never the width or row identities in its layout cache.
             let plan_slot = Rect::from_min_max(
-                pos2(cx - cw / 2., top),
+                pos2(cx - cw / 2., top + HISTORY_MIN + gap),
                 pos2(cx + cw / 2., edit_y - queue_reserve),
             );
             let plan_reserve = plan_card::show(
@@ -512,7 +575,7 @@ impl Desktop {
                         .rect_filled(banner.expand(2.), 0, t.surface.gamma_multiply(cover));
                 }
             }
-            let base_edit_h = if self.conversation.is_empty() {
+            let base_edit_h = if empty {
                 dock.y
             } else {
                 let edge = if plan_reserve > 0. {
@@ -522,7 +585,7 @@ impl Desktop {
                 };
                 let history = Rect::from_min_max(
                     pos2(rect.left(), top),
-                    pos2(rect.right(), (edge - 8.).max(top + 1.)),
+                    pos2(rect.right(), (edge - gap).max(top + 1.)),
                 );
                 if !expand_settled && fade_under > 0.01 {
                     area(ui, "transcript", history, |ui| {
@@ -601,16 +664,14 @@ impl Desktop {
             let edit = Rect::from_min_size(pos2(cx - cw / 2., edit_y), vec2(cw, edit_h));
             if queue_h > 0. {
                 let mut queue_rect = Rect::from_min_size(
-                    pos2(edit.left(), edit.top() - queue_h - 8.),
+                    pos2(edit.left(), edit.top() - queue_reserve),
                     vec2(cw, queue_h),
                 );
                 self.follow_up_bar(ui, &mut queue_rect);
             }
             self.composer(ui, edit, note, note_p, note_reserve);
-            let footer = Rect::from_min_size(
-                pos2(edit.left(), edit.bottom() + FOOTER_GAP),
-                vec2(cw, FOOTER_H),
-            );
+            let footer =
+                Rect::from_min_size(pos2(edit.left(), edit.bottom() + gap), vec2(cw, FOOTER_H));
             if footer.bottom() <= notice_top + 1. {
                 self.composer_footer(ui, footer, welcome, narrow);
             }
@@ -683,12 +744,12 @@ impl Desktop {
                             );
                             let action = if self.offline {
                                 tr("Reconnect")
-                            } else if self.override_indeterminate_block {
+                            } else if reload {
                                 tr("Reload")
                             } else {
                                 tr("Dismiss")
                             };
-                            let compact = cw < 376. && !self.override_indeterminate_block;
+                            let compact = cw < 376. && !reload;
                             let button_w = if compact {
                                 40.
                             } else {
@@ -741,8 +802,10 @@ impl Desktop {
                                         std::mem::replace(&mut self.bridge, next).retire();
                                         self.offline = false;
                                         self.error.clear();
-                                    } else if self.override_indeterminate_block {
-                                        self.attach(&self.session.clone());
+                                    } else if reload {
+                                        if self.request_attachment(&self.session.clone()) {
+                                            self.error.clear();
+                                        }
                                     } else {
                                         self.error.clear();
                                     }
@@ -782,26 +845,6 @@ impl Desktop {
                     area(ui, "agent_side_sheet", inner, |ui| {
                         self.thread_view(ui, true, sheet_p.interactive)
                     });
-                },
-            );
-        }
-
-        if compact_p.mounted {
-            let slide_x = full_rect.width() * 0.14 * (1. - compact_p.spatial.clamp(0., 1.));
-            let view_rect = full_rect.translate(vec2(slide_x, 0.));
-            ui.scope_builder(
-                UiBuilder::new()
-                    .id_salt("agent_compact_overlay")
-                    .max_rect(view_rect),
-                |ui| {
-                    ui.set_clip_rect(ui.clip_rect().intersect(full_rect));
-                    ui.painter().rect_filled(
-                        view_rect,
-                        0,
-                        t.surface.gamma_multiply(compact_p.effects),
-                    );
-                    compact_p.apply(ui);
-                    self.thread_view(ui, false, compact_p.interactive);
                 },
             );
         }
@@ -958,7 +1001,9 @@ impl Desktop {
             let font = type_scale::body_small();
             let checking_access =
                 self.permissions.pending.is_some() || self.global_permissions_pending.is_some();
+            let unconfirmed = self.access_unconfirmed();
             if !checking_access
+                && !unconfirmed
                 && self.prefs.show_path
                 && self.explicit_project().is_some()
                 && welcome
@@ -987,10 +1032,12 @@ impl Desktop {
             let keys = self.editor.bindings(self.prefs);
             let busy = self.conversation.busy();
             let configured = !self.model.is_empty() || self.default_model().is_some();
-            let hint = if self.stopping {
+            let hint = if self.stopping() {
                 Some(tr("Stopping…"))
             } else if checking_access {
                 Some(tr("Checking access with Kepik…"))
+            } else if unconfirmed {
+                Some(tr("Choose an access mode again before sending."))
             } else if busy
                 || !self.online
                 || self.conversation.blocked()
@@ -1037,14 +1084,25 @@ impl Desktop {
         });
     }
 
-    fn folder_button(&mut self, ui: &mut Ui, configured: bool) {
+    /// Room above the text for the attachments and what the model does with them.
+    fn attachment_strip_height(&self) -> f32 {
+        if self.attachments.is_empty() {
+            0.
+        } else if attachments::image_notice(&self.inputs, &self.attachments).is_some() {
+            78. + IMAGE_NOTICE_H
+        } else {
+            78.
+        }
+    }
+
+    fn folder_button(&mut self, ui: &mut Ui, configured: bool, extra_actions: f32) {
         let t = self.theme;
         let label = tr("Attach files or folders");
         let height = 36.;
         let reserve =
             if configured { 176. } else { 216. } + if self.has_effort() { 44. } else { 0. };
-        let max_w = (ui.available_width() - reserve).clamp(height, 168.);
-        let can_attach = self.online && !self.controls_locked() && self.accounts.request.is_none();
+        let max_w = (ui.available_width() - reserve - extra_actions).clamp(height, 168.);
+        let can_attach = self.can_add_to_conversation();
         let action = ui
             .add_enabled_ui(can_attach, |ui| {
                 if self.explicit_project().is_some() && max_w >= 96. {
@@ -1135,6 +1193,7 @@ impl Desktop {
             .rect(r, radius, t.paper, stroke, StrokeKind::Inside);
 
         let header = note_reserve;
+        let mut cancel_override = false;
         if let Some(notice) = note {
             if note_reserve > 0.5 {
                 let clip_r = Rect::from_min_size(r.min, vec2(r.width(), note_reserve + 4.));
@@ -1157,11 +1216,7 @@ impl Desktop {
                         },
                     )
                     .inner;
-                if clicked && note_p.interactive {
-                    self.pending_override = None;
-                    self.focus = true;
-                    ui.ctx().request_repaint();
-                }
+                cancel_override = clicked && note_p.interactive;
             }
         }
         let keys = self.editor.bindings(self.prefs);
@@ -1186,16 +1241,17 @@ impl Desktop {
             toggle_clicked =
                 icon_button(ui, t, glyph, &tip, Kind::Plain, Vec2::splat(48.)).clicked();
         });
-        let strip_h = if self.attachments.is_empty() { 0. } else { 78. };
+        let can_edit = self.scope.pending.is_none()
+            && self.edit_draft.is_none()
+            && self.submitting.is_none()
+            && !self.send_on_attach
+            && !self.permissions.submitting_draft();
+        let strip_h = self.attachment_strip_height();
         if !self.attachments.is_empty() {
             let strip_rect = Rect::from_min_max(
                 pos2(r.left() + 14., r.top() + 8. + header),
                 pos2(r.right() - 55., r.top() + 8. + header + 76.),
             );
-            let can_remove = self.scope.pending.is_none()
-                && self.edit_draft.is_none()
-                && self.submitting.is_none()
-                && !self.send_on_attach;
             let mut strip_action = attachments::ComposerStripAction::default();
             area(ui, "composer_attachments", strip_rect, |ui| {
                 strip_action = attachments::render_composer_strip(
@@ -1203,9 +1259,22 @@ impl Desktop {
                     t,
                     &self.attachments,
                     &self.thumbnails,
-                    can_remove,
+                    can_edit,
+                    self.text_only_connection(),
+                    &self.inputs,
                 );
             });
+            if let Some((text, refused)) =
+                attachments::image_notice(&self.inputs, &self.attachments)
+            {
+                let line = Rect::from_min_size(
+                    pos2(r.left() + 20., strip_rect.bottom() + 2.),
+                    vec2(r.width() - 40., IMAGE_NOTICE_H),
+                );
+                area(ui, "composer_image_notice", line, |ui| {
+                    image_notice(ui, t, text, refused)
+                });
+            }
             if let Some(idx) = strip_action.remove_index {
                 if idx < self.attachments.len() {
                     let removed = self.attachments.remove(idx);
@@ -1220,8 +1289,15 @@ impl Desktop {
                 }
             }
         }
+        // Use the space below the attachment strip for a 47-point text
+        // viewport (two lines plus margins) before reducing the line count.
+        let text_gap = if strip_h > 0. {
+            (r.height() - header - strip_h - 58. - 47.).clamp(7., 15.)
+        } else {
+            15.
+        };
         let mut text = Rect::from_min_max(
-            r.min + vec2(21., 15. + header + strip_h),
+            r.min + vec2(21., text_gap + header + strip_h),
             r.max - vec2(55., 58.),
         );
         if self.editor.expanded && text.width() > 900. {
@@ -1233,38 +1309,34 @@ impl Desktop {
             if focused && active && keys.consume_send(ui.ctx()) {
                 send = true;
             }
-            ui.add_enabled_ui(
-                self.scope.pending.is_none()
-                    && self.edit_draft.is_none()
-                    && self.submitting.is_none()
-                    && !self.send_on_attach,
-                |ui| {
-                    ScrollArea::vertical()
-                        .max_height(text.height())
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            let hint = if text.width() < 450. {
-                                tr("Message…")
-                            } else if busy {
-                                tr("Add instructions without stopping…")
-                            } else {
-                                tr("Message Kepik…")
-                            };
-                            let response =
-                                self.editor
-                                    .edit(ui, id, &mut self.draft, keys.ctrl_enter, hint);
-                            ui.ctx().accesskit_node_builder(id, |node| {
-                                node.set_label(tr("Message Kepik"))
-                            });
-                            if self.focus && active && ui.is_enabled() {
-                                // egui remembers the modal layer from the preceding pass.
-                                // Queue focus now so the first keystroke reaches the editor.
-                                response.request_focus();
-                                self.focus = false;
-                            }
-                        });
-                },
-            );
+            ui.add_enabled_ui(can_edit, |ui| {
+                ScrollArea::vertical()
+                    .min_scrolled_height(0.)
+                    .max_height(text.height())
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        let hint = if busy && text.width() < 450. {
+                            tr("Add without stopping…")
+                        } else if text.width() < 450. {
+                            tr("Message…")
+                        } else if busy {
+                            tr("Add instructions without stopping…")
+                        } else {
+                            tr("Message Kepik…")
+                        };
+                        let response =
+                            self.editor
+                                .edit(ui, id, &mut self.draft, keys.ctrl_enter, hint);
+                        ui.ctx()
+                            .accesskit_node_builder(id, |node| node.set_label(tr("Message Kepik")));
+                        if self.focus && active && ui.is_enabled() {
+                            // egui remembers the modal layer from the preceding pass.
+                            // Queue focus now so the first keystroke reaches the editor.
+                            response.request_focus();
+                            self.focus = false;
+                        }
+                    });
+            });
         });
         let bottom = Rect::from_min_max(
             pos2(r.left() + 14., r.bottom() - 54.),
@@ -1274,7 +1346,17 @@ impl Desktop {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.;
                 let configured = !self.model.is_empty() || self.default_model().is_some();
-                self.folder_button(ui, configured);
+                let draft_empty = self.draft.trim().is_empty() && self.attachments.is_empty();
+                let follow_up = busy && !draft_empty;
+                let size = Vec2::splat(44.);
+                // Keep Send at the same edge throughout editing. Reserve the adjacent
+                // Stop target before either long project or model labels claim it.
+                let extra = if follow_up {
+                    size.x + ui.spacing().item_spacing.x
+                } else {
+                    0.
+                };
+                self.folder_button(ui, configured, extra);
                 let room = ui.available_width();
                 let can_choose = self.online && !self.locked() && self.accounts.request.is_none();
                 if !configured && !busy {
@@ -1322,13 +1404,13 @@ impl Desktop {
                         if compact_effort {
                             44.
                         } else {
-                            132.
+                            effort::BUTTON_MAX + 8.
                         }
                     } else {
                         0.
                     };
-                    let right_reserve = 54.;
-                    let model_max = (room - right_reserve - effort_reserve).clamp(84., 340.);
+                    let right_reserve = 54. + extra;
+                    let model_max = (room - right_reserve - effort_reserve).clamp(36., 340.);
                     self.model_button(ui, model_max);
                     if self.has_effort() {
                         self.effort_button(ui, compact_effort);
@@ -1343,7 +1425,6 @@ impl Desktop {
                         Stop,
                         Send,
                     }
-                    let draft_empty = self.draft.trim().is_empty() && self.attachments.is_empty();
                     let mode = if self.play_target().is_some() && draft_empty && !busy {
                         ComposerAction::Play
                     } else if busy && draft_empty {
@@ -1351,28 +1432,36 @@ impl Desktop {
                     } else {
                         ComposerAction::Send
                     };
+                    let can_stop = self.online && !self.stopping();
+                    let stop_tip = if self.stopping() {
+                        tr("Stopping…")
+                    } else if self.threads.inspecting() {
+                        tr("Stop entire reply")
+                    } else {
+                        tr("Stop this turn")
+                    };
                     let enabled = match mode {
-                        ComposerAction::Stop => !self.stopping && self.online,
+                        ComposerAction::Stop => can_stop,
                         ComposerAction::Play | ComposerAction::Send => self.ready_to_send(),
                     };
                     let tip = match mode {
-                        ComposerAction::Stop => {
-                            if self.stopping {
-                                tr("Stopping…")
-                            } else {
-                                tr("Stop this turn")
-                            }
-                        }
+                        ComposerAction::Stop => stop_tip,
                         ComposerAction::Play => tr("Resume this turn"),
                         ComposerAction::Send if busy => tr("Send without stopping"),
                         ComposerAction::Send if keys.ctrl_enter => tr("Ctrl + Enter to send"),
                         ComposerAction::Send => tr("Send message   Enter"),
                     };
                     ui.add_enabled_ui(enabled, |ui| {
-                        let size = Vec2::splat(44.);
                         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
                         let action_id = Id::new("composer-primary-action");
-                        let r = ui.interact(rect, action_id, Sense::click());
+                        // A turn may finish between press and release. Never carry a
+                        // Stop gesture over to the newly available Send or Resume.
+                        let hit_id = if mode == ComposerAction::Stop {
+                            action_id.with("stop")
+                        } else {
+                            action_id
+                        };
+                        let r = ui.interact(rect, hit_id, Sense::click());
                         r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, r.enabled(), tip));
                         ui.ctx()
                             .accesskit_node_builder(r.id, |node| node.set_label(tip));
@@ -1446,10 +1535,24 @@ impl Desktop {
                             }
                         }
                     });
+                    if follow_up {
+                        let stop = ui.add_enabled_ui(can_stop, |ui| {
+                            icon_button(ui, t, ic::STOP, stop_tip, Kind::Stop, size)
+                        });
+                        if stop.inner.clicked() {
+                            send = false;
+                            self.stop();
+                        }
+                    }
                 });
             });
         });
-        if toggle_clicked {
+        // A coincident send shortcut must not spend a cancelled note as chat.
+        if cancel_override {
+            self.pending_override = None;
+            self.focus = true;
+            ui.ctx().request_repaint();
+        } else if toggle_clicked {
             self.editor.toggle();
             self.focus = true;
             ui.ctx().request_repaint();
@@ -1867,10 +1970,22 @@ fn subagent_inspection_uses_side_sheet_on_wide_and_breadcrumb_on_compact() {
         "Oak heading should appear in trailing side sheet"
     );
     assert!(find_text(&out, ic::X).is_some());
-    assert!(find_text(&out, ic::ARROW_UP).is_some());
-    assert!(find_text(&out, ic::STOP).is_none());
+    assert!(find_text(&out, tr("Messages go to the main conversation.")).is_some());
+    let tree = out.platform_output.accesskit_update.as_ref().unwrap();
+    assert_eq!(
+        tree.nodes
+            .iter()
+            .filter(|(_, node)| node.label() == Some(tr("Stop entire reply")))
+            .count(),
+        1,
+        "the main composer owns the only Stop action in the wide layout"
+    );
+    let send = find_text(&out, ic::ARROW_UP).expect("send the parent follow-up");
+    let stop = find_text(&out, ic::STOP).expect("interrupt the parent without clearing its draft");
+    assert!(stop.right() < send.left() && send.right() < sheet_left);
+    assert_eq!(app.draft, "keep drafting");
 
-    // Clearing the draft while busy morphs the single composer action into Stop.
+    // Clearing the busy draft leaves just Stop in the parent composer.
     app.draft.clear();
     let out = render(&mut app, 1040., vec![]);
     assert!(find_text(&out, ic::STOP).is_some());
@@ -1997,6 +2112,352 @@ fn docked_follow_up_queue_and_error_card_render_cleanly_around_composer() {
         .expect("error_container card");
     assert!(error_card.top() > composer_rect.bottom());
     assert!((error_card.width() - composer_rect.width()).abs() < 2.);
+}
+
+#[test]
+fn busy_draft_keeps_stop_and_send_separate_through_interrupt_and_completion() {
+    use egui::accesskit::{Action, ActionRequest};
+    for (width, attachment, expanded) in [
+        (460., false, false),
+        (460., true, false),
+        (460., true, true),
+        (1050., false, true),
+    ] {
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        fonts(&ctx);
+        let (bridge, mut peer) = bridge::fixture::pair();
+        let project = PathBuf::from("Project with a deliberately long folder name");
+        let mut app = Desktop::with_bridge(&ctx, project, bridge, Preferences::default());
+        app.online = true;
+        app.theme.motion = false;
+        app.session = "work".into();
+        app.model = "a-model-with-a-long-name-and-adjustable-effort".into();
+        app.effort = effort::Effort::from_snapshot(&json!({
+            "session_id":"work","model":app.model,"supported":true,"levels":["high"]
+        }));
+        app.editor.expanded = expanded;
+        app.conversation.attach(&json!({
+            "session":{"session_id":"work"},"running":true,
+            "replay":[
+                {"event":"turn_start","session":"work","turn_id":"t"},
+                {"event":"user","session":"work","turn_id":"t","text":"Check the report"}
+            ]
+        }));
+        let window = Rect::from_min_size(Pos2::ZERO, vec2(width, 530.));
+        let render = |app: &mut Desktop, events| {
+            ctx.run(
+                RawInput {
+                    screen_rect: Some(window),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.paint(ctx),
+            )
+        };
+        let button = |out: &FullOutput, label: &str| {
+            let tree = out.platform_output.accesskit_update.as_ref().unwrap();
+            let (id, node) = tree
+                .nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(tr(label)))?;
+            let r = node.bounds()?;
+            let rect = Rect::from_min_max(
+                pos2(r.x0 as f32, r.y0 as f32),
+                pos2(r.x1 as f32, r.y1 as f32),
+            );
+            Some((*id, rect))
+        };
+        let click = |pos, pressed| {
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ]
+        };
+        render(&mut app, vec![]);
+        let empty = render(&mut app, vec![]);
+        let (_, single) = button(&empty, "Stop this turn").unwrap();
+        assert!(button(&empty, "Send without stopping").is_none());
+        if !expanded && !attachment {
+            assert!(empty
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, Shape::Text(txt)
+                if txt.galley.job.text == tr("Add without stopping…")
+                    && txt.pos.x + txt.galley.size().x <= s.clip_rect.right() + 0.5)));
+        }
+        // A newly available upload or keystroke can change the primary action
+        // while Stop is pressed. Releasing it must not submit the new draft.
+        render(&mut app, click(single.center(), true));
+        if attachment {
+            app.attachments.push(
+                attachments::from_wire_json(
+                    None,
+                    &json!({"relative_path":"attachments-abcdef1234/1/notes.txt"}),
+                )
+                .unwrap(),
+            );
+        } else {
+            app.draft = "Keep this draft".into();
+        }
+        let draft = app.draft.clone();
+        let files = app.attachments.clone();
+        render(&mut app, click(single.center(), false));
+        assert!(peer.next().is_none());
+        let out = render(&mut app, vec![]);
+        let (target, stop) = button(&out, "Stop this turn").expect("Stop alongside the draft");
+        let (_, send) = button(&out, "Send without stopping").unwrap();
+        assert!(app.ready_to_send());
+        assert_eq!(stop.size(), Vec2::splat(44.));
+        assert_eq!(send.size(), stop.size());
+        assert!(window.contains_rect(stop) && window.contains_rect(send));
+        assert!(app.effort_anchor.unwrap().right() < stop.left() && stop.right() < send.left());
+        assert_eq!(stop.center().y, send.center().y);
+        if expanded {
+            render(
+                &mut app,
+                vec![Event::AccessKitActionRequest(ActionRequest {
+                    action: Action::Click,
+                    target,
+                    data: None,
+                })],
+            );
+        } else {
+            render(&mut app, click(stop.center(), true));
+            render(&mut app, click(stop.center(), false));
+        }
+        let (id, method, params) = peer.next().expect("interrupt from Stop");
+        assert_eq!(method, "interrupt");
+        assert_eq!(params, json!({"session_id":"work","mode":"now"}));
+        peer.reply(
+            id,
+            &method,
+            Ok(json!({"session_id":"work","delivery":"accepted"})),
+        );
+        app.receive(&ctx);
+        let pending = render(&mut app, vec![]);
+        assert_eq!(button(&pending, "Stopping…").unwrap().1, stop);
+        assert!(app.stopping() && !app.ready_to_send());
+        render(&mut app, click(stop.center(), true));
+        render(&mut app, click(stop.center(), false));
+        assert!(peer.next().is_none());
+        peer.push(Notice::Frame(json!({
+            "event":"turn_end","session":"work","turn_id":"t","reason":"interrupted"
+        })));
+        app.receive(&ctx);
+        let idle = render(&mut app, vec![]);
+        assert!(button(&idle, "Stop this turn").is_none());
+        assert!(button(&idle, "Stopping…").is_none());
+        let send_label = if expanded {
+            "Ctrl + Enter to send"
+        } else {
+            "Send message   Enter"
+        };
+        assert_eq!(button(&idle, send_label).unwrap().1, send);
+        assert_eq!(app.draft, draft);
+        assert_eq!(app.attachments, files);
+        assert!(app.ready_to_send());
+        while let Some((_, method, _)) = peer.next() {
+            assert_eq!(method, "library");
+        }
+        if !attachment {
+            app.conversation.frame(&json!({
+                "event":"turn_start","session":"work","turn_id":"next"
+            }));
+            let next = render(&mut app, vec![]);
+            let (_, follow_up) = button(&next, "Send without stopping").unwrap();
+            render(&mut app, click(follow_up.center(), true));
+            render(&mut app, click(follow_up.center(), false));
+            let (_, method, params) = peer.next().unwrap();
+            assert_eq!(method, "queue");
+            assert_eq!(params["text"], draft);
+            assert!(peer.next().is_none());
+        }
+    }
+}
+
+#[test]
+fn compact_attachment_queue_scrolls_between_agents_and_editor() {
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    fonts(&ctx);
+    let (bridge, _peer) = bridge::fixture::pair();
+    let mut app = Desktop::with_bridge(&ctx, None, bridge, Preferences::default());
+    app.online = true;
+    app.theme.motion = false;
+    app.theme.apply(&ctx);
+    app.session = "root".into();
+    app.model = "fixture-model".into();
+    app.draft = "Keep these notes.\nSave the originals too.".into();
+    app.attachments.push(
+        attachments::from_wire_json(
+            None,
+            &json!({"relative_path":"attachments-abcdef1234/1/notes.txt"}),
+        )
+        .unwrap(),
+    );
+    app.conversation.attach(&json!({
+        "session":{"session_id":"root","running":true},
+        "running":true,
+        "replay":[
+            {"event":"turn_start","session":"root","turn_id":"t1"},
+            {"event":"subagent_spawn","session":"root","child_session_id":"child",
+             "handle":"alpha","name":"Oak"}
+        ],
+        "queue":[
+            {"qid":"first","text":"Recover me","state":"expired",
+             "origin_session":"root","reason":"promote_failed"},
+            {"qid":"second","text":"In progress","state":"injecting"},
+            {"qid":"last","text":"Last item","state":"queued"}
+        ]
+    }));
+
+    let render = |app: &mut Desktop, size: Vec2, events: Vec<Event>| {
+        ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                app.title_strip(ctx, size.x >= 840.);
+                // Outer and inner margins of the actual workspace.
+                CentralPanel::default()
+                    .frame(Frame::NONE.inner_margin(Margin {
+                        left: 28,
+                        right: 28,
+                        top: 14,
+                        bottom: 24,
+                    }))
+                    .show(ctx, |ui| app.workspace(ui));
+            },
+        )
+    };
+    let bounds = |out: &FullOutput, label: &str| {
+        let tree = out.platform_output.accesskit_update.as_ref().unwrap();
+        let rect = tree.nodes.iter().find_map(|(_, node)| {
+            node.label()
+                .filter(|text| text.starts_with(label))
+                .and_then(|_| node.bounds())
+        });
+        let r = rect.unwrap_or_else(|| panic!("missing {label}"));
+        Rect::from_min_max(
+            pos2(r.x0 as f32, r.y0 as f32),
+            pos2(r.x1 as f32, r.y1 as f32),
+        )
+    };
+    // At minimum size a short draft and all three queue rows fit together.
+    // Check the paint clips: an allocated but clipped text row is unreadable.
+    let out = render(&mut app, vec2(460., 530.), vec![]);
+    let visible = |text: &str| {
+        out.shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(line) if line.galley.text() == text => {
+                    let r = Rect::from_min_size(line.pos, line.galley.size());
+                    assert!(
+                        s.clip_rect.contains_rect(r),
+                        "{text}: {r:?} in {:?}",
+                        s.clip_rect
+                    );
+                    Some(r)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {text}"))
+    };
+    let last = visible("Last item");
+    let draft = visible(&app.draft);
+    assert!(
+        last.bottom() < draft.top() && draft.bottom() < bounds(&out, tr("Stop this turn")).top()
+    );
+    let heading = format!("{} (3)", tr("Follow-ups"));
+    let tree = out.platform_output.accesskit_update.as_ref().unwrap();
+    assert!(tree.nodes.iter().any(|(_, node)| {
+        node.label() == Some("Recover me") && node.description() == Some(heading.as_str())
+    }));
+
+    app.draft = "Keep this draft.\n".repeat(12);
+    app.error = "Missing copy".into();
+    for (size, expanded) in [
+        (vec2(920., 810.), false),
+        (vec2(460., 530.), true),
+        (vec2(920., 530.), false),
+        (vec2(460., 530.), false),
+    ] {
+        app.editor.expanded = expanded;
+        let out = render(&mut app, size, vec![]);
+        let restore = bounds(&out, tr("Restore draft"));
+        let send = bounds(&out, tr("Send without stopping"));
+        let stop = bounds(&out, tr("Stop this turn"));
+        let card = |color, anchor: Rect| {
+            out.shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Rect(r)
+                        if r.fill == color
+                            && r.rect.width() > 300.
+                            && r.rect.intersect(s.clip_rect).contains(anchor.center()) =>
+                    {
+                        Some(r.rect)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing card around {anchor:?} at {size:?}"))
+        };
+        let queue = card(app.theme.container, restore);
+        let editor = card(app.theme.paper, send);
+        let notice = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Rect(r) if r.fill == app.theme.error_container && r.rect.width() > 300. => {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .expect("error card");
+        if !expanded {
+            let agent = bounds(&out, "Oak,");
+            assert!(
+                agent.bottom() + 40. <= queue.top(),
+                "{size:?}: agent {agent:?}, queue {queue:?}"
+            );
+        }
+        assert!(queue.contains_rect(restore));
+        assert!(queue.bottom() < editor.top() && editor.bottom() < notice.top());
+        assert!(editor.contains_rect(bounds(&out, tr("Remove attachment"))));
+        assert!(editor.contains_rect(send) && editor.contains_rect(stop));
+        assert!(stop.right() < send.left());
+        assert!(notice.bottom() <= size.y);
+        if size.y == 810. {
+            assert_eq!(queue.height(), 132.);
+        }
+        if size == vec2(460., 530.) && !expanded {
+            let wheel = Event::MouseWheel {
+                unit: MouseWheelUnit::Point,
+                delta: vec2(0., -200.),
+                modifiers: Modifiers::NONE,
+            };
+            render(
+                &mut app,
+                size,
+                vec![Event::PointerMoved(queue.center()), wheel],
+            );
+            for _ in 0..12 {
+                render(&mut app, size, vec![]);
+            }
+            let out = render(&mut app, size, vec![]);
+            assert!(queue.contains_rect(bounds(&out, tr("Remove queued message"))));
+        }
+    }
+    assert_eq!(app.attachments.len(), 1);
+    assert_eq!(app.draft, "Keep this draft.\n".repeat(12));
 }
 
 #[test]

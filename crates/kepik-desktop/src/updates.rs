@@ -605,11 +605,13 @@ impl Updates {
 
         self.hero_card(ui, t, *channel);
 
-        let err_open = self.error.is_some();
+        // The card itself reports a failed check when no release is known.
+        let banner = self.error.as_ref().filter(|_| !self.check_failed());
+        let err_open = banner.is_some();
         if let Some(retained_err) = design::motion::retain(
             ui.ctx(),
             Id::new("updates-error-banner-data"),
-            self.error.as_ref(),
+            banner,
             t.motion,
             design::motion::PresenceSpec::FAST,
         ) {
@@ -665,6 +667,10 @@ impl Updates {
         }
     }
 
+    fn check_failed(&self) -> bool {
+        self.status == Status::Failed && self.release.is_none()
+    }
+
     fn hero_card(&mut self, ui: &mut Ui, t: Theme, channel: Channel) {
         let highlight = self.error.is_none()
             && matches!(
@@ -698,6 +704,17 @@ impl Updates {
                             )
                             .wrap(),
                         );
+                        if let Some(err) = self.error.as_ref().filter(|_| self.check_failed()) {
+                            ui.add(
+                                Label::new(
+                                    RichText::new(err.description(self.next.is_some()))
+                                        .font(type_scale::body_medium())
+                                        .color(muted_ink),
+                                )
+                                .wrap()
+                                .selectable(true),
+                            );
+                        }
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = vec2(6., 4.);
                             info_chip(
@@ -909,7 +926,6 @@ impl Updates {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8., 8.);
             match self.status {
-                Status::Failed if release.is_none() => {}
                 Status::Checking => {}
                 Status::Download(_) => {
                     let cancel_label = tr("Cancel");
@@ -998,7 +1014,11 @@ impl Updates {
                     }
                 }
                 _ => {
-                    let check_label = tr("Check for updates");
+                    let check_label = if self.check_failed() {
+                        tr("Retry")
+                    } else {
+                        tr("Check for updates")
+                    };
                     let w = action_width(ui, check_label, 164.);
                     if design::control(
                         ui,
@@ -1596,6 +1616,38 @@ mod tests {
         );
         assert_eq!(updates.next, Some(deadline));
         assert!(updates.rx.is_none());
+    }
+
+    #[test]
+    fn a_failed_check_is_said_once_with_its_reason_and_a_retry() {
+        let ctx = Context::default();
+        design::fonts(&ctx);
+        let theme = Theme::new(egui::Color32::BLUE, false, false);
+        theme.apply(&ctx);
+        let mut updates = Updates {
+            channel: Some(Channel::Stable),
+            status: Status::Failed,
+            error: Some(Failure::Check { rate_limited: true }),
+            ..Default::default()
+        };
+        let mut channel = Channel::Stable;
+        let out = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(480.);
+                updates.settings(ui, theme, &mut channel);
+            });
+        });
+        let count = |needle: &str| {
+            let has = |s: &egui::epaint::ClippedShape| match &s.shape {
+                Shape::Text(txt) => txt.galley.job.text.contains(needle),
+                _ => false,
+            };
+            out.shapes.iter().filter(|s| has(s)).count()
+        };
+        assert_eq!(count(tr("Update check failed")), 1);
+        assert_eq!(count(tr("GitHub temporarily limited update requests.")), 1);
+        assert_eq!(count(tr("Retry")), 1);
+        assert_eq!(count(tr("Check for updates")), 0);
     }
 
     #[test]

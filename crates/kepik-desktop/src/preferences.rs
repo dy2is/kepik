@@ -18,6 +18,9 @@ use panels::{action, group, subtitle};
 use serde::{Deserialize, Serialize};
 use typography::Typeface;
 
+const LATER_LAUNCH: &str =
+    "Other replies are running. Settings that require a restart will apply at the next launch.";
+
 pub(crate) fn typeface_key(ctx: &Context) -> Option<u8> {
     ctx.data(|d| d.get_temp::<Typeface>(Id::new("desktop_typeface")))
         .map(|face| face as u8)
@@ -32,7 +35,9 @@ pub(super) fn settings_message(op: &str, message: &str) -> String {
     // operation only render the daemon's fixed messages, including plan hints.
     let safe = match (op, message) {
         ("preview_provider" | "save_provider" | "compatible_template",
-            "" | "Invalid key. Paste one line only."
+            "" | crate::bridge::INTERRUPTED
+            | crate::bridge::DISCONNECTED
+            | "Invalid key. Paste one line only."
             | "Vault unavailable. Check saved accounts. New access may be temporary."
             | "Cannot read the model catalog. Check the API base or add a manual model ID."
             | "Remove this provider and its saved keys? Its conversations will need a new connection."
@@ -54,6 +59,9 @@ pub(super) fn settings_message(op: &str, message: &str) -> String {
             | "Choose a different provider name."
             | "Keep at least one model visible."
             | "Provider saved. Choose a model or add another key."
+            | "Provider saved. The old model settings were removed."
+            | "Provider saved. The old model settings could not be removed."
+            | "Provider saved. The model settings could not be saved. Set them in model details."
             | "Check the model ID."
         ) => message,
         ("preview_provider" | "save_provider" | "compatible_template", _) =>
@@ -216,7 +224,9 @@ pub(super) struct Preferences {
     pub(super) ctrl_enter: bool,
     pub keys: keys::Keys,
     pub smooth: bool,
+    /// Off hides all reasoning, whatever the view says.
     pub summaries: bool,
+    pub reasoning_view: crate::conversation::ReasoningView,
     pub expand_tools: bool,
     pub hints: bool,
     pub show_path: bool,
@@ -236,6 +246,7 @@ pub(super) struct Preferences {
     pub(super) exec_root_machine: Option<bool>,
     pub(super) subagents_enabled: Option<bool>,
     pub(super) context_spine_enabled: Option<bool>,
+    pub(super) model_compaction_enabled: Option<bool>,
     /// Leave the operator's review policy alone until the first explicit edit.
     #[serde(default)]
     pub(super) review_enabled: Option<bool>,
@@ -259,6 +270,7 @@ impl Default for Preferences {
             keys: Default::default(),
             smooth: true,
             summaries: true,
+            reasoning_view: Default::default(),
             expand_tools: false,
             hints: true,
             show_path: true,
@@ -272,6 +284,7 @@ impl Default for Preferences {
             exec_root_machine: None,
             subagents_enabled: None,
             context_spine_enabled: None,
+            model_compaction_enabled: None,
             review_enabled: None,
             channel: Default::default(),
             accent: Accent::System,
@@ -355,6 +368,7 @@ impl Preferences {
                 || other.effective_access() == AccessLevel::ReadOnly
                 || self.review_enabled != other.review_enabled
                 || self.subagents_enabled != other.subagents_enabled
+                || self.model_compaction_enabled != other.model_compaction_enabled
                 || self.context_spine_enabled != other.context_spine_enabled)
     }
 
@@ -481,16 +495,41 @@ impl Desktop {
         true
     }
 
-    /// Call only after the desktop preferences have been saved successfully.
-    pub(super) fn apply_saved_access(&mut self, before: Preferences, restart: bool) {
-        if !before.permissions_differ(&self.prefs) {
-            return;
+    fn defer_worker_restart(&self) -> bool {
+        self.online
+            && !self.elevation.paired()
+            && self.library.has_background_running(&self.session)
+    }
+
+    fn restart_notice(&self, ui: &mut Ui) {
+        if self.defer_worker_restart() {
+            subtitle(ui, self.theme, tr(LATER_LAUNCH));
         }
-        if restart || !self.online {
-            self.sync_permissions_on_ready = true;
-        } else {
-            self.sync_global_permissions();
+    }
+
+    pub(super) fn preferences_need_restart(&self, before: &Preferences) -> bool {
+        // A folderless worker also owns the model compaction policy. An
+        // administrator connection stays attached until the user leaves it.
+        let compaction_changed =
+            before.model_compaction_enabled != self.prefs.model_compaction_enabled;
+        (self.project.is_some() || compaction_changed)
+            && !self.elevation.paired()
+            && (!self.online || before.needs_relaunch(&self.prefs))
+    }
+
+    /// Once the change is saved, return whether to replace the current worker.
+    /// Launch-only settings can wait for the next launch without interrupting
+    /// other conversations. Live permission updates still go to this daemon.
+    pub(super) fn apply_saved_access(&mut self, before: Preferences, restart: bool) -> bool {
+        let restart = restart && !self.defer_worker_restart();
+        if before.permissions_differ(&self.prefs) {
+            if restart || !self.online {
+                self.sync_permissions_on_ready = true;
+            } else {
+                self.sync_global_permissions();
+            }
         }
+        restart
     }
 
     pub(super) fn zoom_shortcuts(&mut self, ctx: &Context) {
@@ -602,6 +641,9 @@ impl Desktop {
 
     pub(super) fn reset_preferences_button(&mut self, ui: &mut Ui, compact: bool) {
         let t = self.theme;
+        if !compact {
+            self.restart_notice(ui);
+        }
         let confirm = ui.id().with("reset-preferences");
         let deadline = ui.data(|d| d.get_temp::<f64>(confirm));
         let armed = deadline.is_some_and(|until| design::motion::before_deadline(ui.ctx(), until));
@@ -611,16 +653,24 @@ impl Desktop {
             tr("Reset preferences")
         };
         let clicked = if compact {
-            control(
+            // The side list is narrow: one word, with the full name on hover
+            // and for a screen reader.
+            let button = control(
                 ui,
                 t,
                 ic::ARROW_COUNTER_CLOCKWISE,
-                label,
+                if armed { tr("Confirm") } else { tr("Reset") },
                 if armed { Kind::Tonal } else { Kind::Plain },
                 vec2(ui.available_width(), 44.),
-            )
-            .on_hover_text(tr("Keeps your accounts, conversations and step limit."))
-            .clicked()
+            );
+            ui.ctx()
+                .accesskit_node_builder(button.id, |node| node.set_label(label));
+            let detail = if self.defer_worker_restart() {
+                tr(LATER_LAUNCH)
+            } else {
+                tr("Keeps your accounts, conversations and step limit.")
+            };
+            button.on_hover_text(format!("{label}\n{detail}")).clicked()
         } else {
             action(ui, t, ic::ARROW_COUNTER_CLOCKWISE, label)
         };
@@ -673,17 +723,62 @@ impl Desktop {
             if !t.motion {
                 subtitle(ui, t, tr("Disabled while reduced motion is on."));
             }
-            toggle(
-                ui,
-                t,
-                &mut self.prefs.summaries,
-                tr("Show reasoning summaries"),
-            );
-            subtitle(ui, t, tr("Only shown when the provider shares a summary."));
+            toggle(ui, t, &mut self.prefs.summaries, tr("Show reasoning"));
+            subtitle(ui, t, tr("Only shown when the provider shares it."));
+            if self.prefs.summaries {
+                use crate::conversation::ReasoningView;
+                ui.add_space(4.);
+                segments(
+                    ui,
+                    t,
+                    &mut self.prefs.reasoning_view,
+                    [
+                        (ReasoningView::Auto, tr("Automatic")),
+                        (ReasoningView::Open, tr("Always open")),
+                        (ReasoningView::Folded, tr("Always folded")),
+                    ],
+                );
+                subtitle(ui, t, tr("Automatic opens the reasoning while the model thinks and folds it when the answer or a tool starts. A block you fold or unfold yourself stays that way."));
+            }
         });
         ui.add_space(6.);
         group(ui, t, |ui| {
-            heading(ui, t, ic::BRAIN, tr("Reasoning effort"));
+            heading(ui, t, ic::CLOCK, tr("Long conversations"));
+            let admin = self.elevation.paired();
+            let editable = !admin && self.can_change_access() && !self.defer_worker_restart();
+            ui.add_enabled_ui(editable, |ui| {
+                let mut enabled = self.launch_prefs().model_compaction();
+                if toggle(
+                    ui,
+                    t,
+                    &mut enabled,
+                    tr("Summarize earlier messages with the model"),
+                ) {
+                    self.prefs.model_compaction_enabled = Some(enabled);
+                }
+            });
+            subtitle(
+                ui,
+                t,
+                tr("Writing and checking a summary may use extra requests to the active model. Your history stays available. If this fails or is turned off, Kepik shortens the context locally."),
+            );
+            if admin {
+                subtitle(
+                    ui,
+                    t,
+                    tr("Return to a standard chat to change this setting."),
+                );
+            } else if !editable {
+                subtitle(
+                    ui,
+                    t,
+                    tr("Wait for current requests to finish to change this setting."),
+                );
+            }
+        });
+        ui.add_space(6.);
+        group(ui, t, |ui| {
+            heading(ui, t, ic::BRAIN, tr("Reasoning"));
             self.effort_options(ui);
         });
     }
@@ -692,10 +787,13 @@ impl Desktop {
         let t = self.theme;
         group(ui, t, |ui| {
             heading(ui, t, ic::FOLDER_OPEN, tr("Project"));
-            let open_label = if let Some(project) = &self.project {
+            // A chat without a folder works in one that Kepik manages. It is
+            // not a choice of the user, so its path is not shown here.
+            let project = self.explicit_project().map(scope::display_path);
+            let open_label = if let Some(project) = project {
                 ui.add(
                     Label::new(
-                        RichText::new(scope::display_path(project))
+                        RichText::new(project)
                             .font(type_scale::body_medium())
                             .color(t.muted),
                     )
@@ -710,7 +808,7 @@ impl Desktop {
                 );
                 tr("Open another folder")
             } else {
-                subtitle(ui, t, tr("No folder attached"));
+                subtitle(ui, t, tr("No folder chosen"));
                 tr("Open folder")
             };
             if action(ui, t, ic::FOLDER_OPEN, open_label) {
@@ -764,10 +862,21 @@ impl Desktop {
             if !self.online {
                 subtitle(ui, t, tr("Waiting for Kepik…"));
             } else {
-                subtitle(ui, t, self.folder_capability());
-                if !self.tools.is_empty() && !self.text_only_connection() {
+                let (summary, tools) = self.folder_capability();
+                subtitle(ui, t, &format!("{} · {summary}", tr("This chat")));
+                if !tools.is_empty() {
                     ui.collapsing(tr("Tools reported by the daemon"), |ui| {
-                        subtitle(ui, t, &self.tools.join(", "))
+                        let mut names: Vec<_> = tools
+                            .iter()
+                            .map(|id| conversation::tool_label(id))
+                            .collect();
+                        names.dedup();
+                        let shown = Label::new(
+                            RichText::new(names.join(", "))
+                                .font(type_scale::body_medium())
+                                .color(t.muted),
+                        );
+                        ui.add(shown.wrap()).on_hover_text(tools.join(", "));
                     });
                 }
             }
@@ -1080,16 +1189,32 @@ pub(super) fn segments<T: Copy + PartialEq, const N: usize>(
     value: &mut T,
     choices: [(T, &str); N],
 ) {
+    named_segments(ui, t, "", 0., value, choices);
+}
+
+/// Several groups with the same options need `name` to tell them apart
+/// without looking at the screen.
+pub(super) fn named_segments<T: Copy + PartialEq, const N: usize>(
+    ui: &mut Ui,
+    t: Theme,
+    name: &str,
+    first_min: f32,
+    value: &mut T,
+    choices: [(T, &str); N],
+) {
     // Measure all labels in the selected state. Changing a preference must
     // never move the next target or hide the check mark in a narrow dialog.
     let available = ui.available_width();
     let font = type_scale::emphasized(type_scale::label_large());
-    let natural = choices.map(|(_, label)| {
+    let mut natural = choices.map(|(_, label)| {
         ui.painter()
             .layout_no_wrap(label.to_owned(), font.clone(), t.text)
             .size()
             .x
     });
+    if let Some(first) = natural.first_mut() {
+        *first = first.max(first_min);
+    }
     let columns =
         if natural.iter().sum::<f32>() + (32. + shape::GAP) * N as f32 - shape::GAP <= available {
             N
@@ -1121,7 +1246,13 @@ pub(super) fn segments<T: Copy + PartialEq, const N: usize>(
             let (choice, label) = choices[i];
             let selected = *value == choice;
             response.widget_info(|| {
-                WidgetInfo::selected(WidgetType::RadioButton, response.enabled(), selected, label)
+                let kind = WidgetType::RadioButton;
+                if name.is_empty() {
+                    WidgetInfo::selected(kind, response.enabled(), selected, label)
+                } else {
+                    let label = format!("{name}, {label}");
+                    WidgetInfo::selected(kind, response.enabled(), selected, label)
+                }
             });
             let state = Interaction::sample(&response, t);
             let k = Spring::FastEffects.sample(

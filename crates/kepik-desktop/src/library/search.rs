@@ -90,6 +90,10 @@ impl Desktop {
     pub(super) fn navigation_hint(&self) -> &'static str {
         if !self.online {
             tr("Disconnected")
+        } else if self.can_switch_in_scope()
+            && (self.conversation.busy() || self.library.has_running())
+        {
+            tr("Wait for replies to finish before changing folders.")
         } else if self.conversation.busy()
             || self.submitting.is_some()
             || self.library.has_running()
@@ -325,6 +329,14 @@ impl Desktop {
             return;
         }
         let waiting = self.library.loading();
+        if waiting
+            && !self.library.filter.query.trim().is_empty()
+            && self.can_navigate()
+            && !self.library.has_running()
+        {
+            // The live status above the list already announces the search.
+            return;
+        }
         let (glyph, title) = if waiting {
             (ic::SEARCH, tr("Searching…"))
         } else if !self.library.filter.query.trim().is_empty() {

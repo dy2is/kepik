@@ -4,15 +4,21 @@ use kepik_types::command::{
     failures, file_observation, file_summary, process_meta, CommandOutcome, Failure, FileChecks,
     WindowsAccessHint,
 };
+use kepik_types::InputImageOmission;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 mod agents;
 mod delivery;
+mod reasoning;
 mod render;
+mod tools;
 pub(crate) use agents::Agent;
+pub(crate) use reasoning::ReasoningView;
+use reasoning::{ends_reasoning, Reasoning};
 pub(crate) use render::markdown;
+pub(crate) use tools::tool_label;
 #[cfg(test)]
 mod tests;
 
@@ -23,45 +29,160 @@ fn error_detail(event: &Value) -> Option<&str> {
         .find_map(|key| event[key].as_str().filter(|s| !s.is_empty()))
 }
 
+/// Longest raw provider text kept under "Technical details".
+const DETAIL_CHARS: usize = 400;
+
 #[derive(PartialEq)]
 struct TerminalIssue {
     stage: String,
     classification: String,
     provider_code: Option<String>,
     detail: String,
+    /// Only a terminal error with a stage and a classification can prove
+    /// that two attempts failed in the same way.
+    comparable: bool,
+    /// The row shows a plain sentence in place of `detail`.
+    explained: bool,
 }
 
 impl TerminalIssue {
-    fn from_event(event: &Value) -> Option<Self> {
-        if event["terminal"] == false {
-            return None;
+    /// The sentence to show and the details safe to display and copy.
+    fn read(event: &Value) -> (String, Option<Self>) {
+        let Some(raw) = error_detail(event) else {
+            return (tr("The daemon reported an error.").into(), None);
+        };
+        let text = |key: &str| event[key].as_str().map(str::to_owned);
+        let (stage, classification) = (text("stage"), text("classification"));
+        let payload = provider_text(raw);
+        let http = http_error(payload);
+        // Old live errors can carry the service JSON without an HTTP prefix.
+        let body = http.map_or(payload, |(_, body)| body).trim_start();
+        let parsed = if body.starts_with(['{', '[']) {
+            serde_json::from_str::<Value>(body).unwrap_or_default()
+        } else {
+            Value::Null
+        };
+        // A service may return an array. Check every item before exposing
+        // the original diagnostic, even if an earlier error looks harmless.
+        let entries = parsed
+            .as_array()
+            .map_or(std::slice::from_ref(&parsed), Vec::as_slice);
+        let number = |v: &Value| v.as_u64().or_else(|| v.as_str()?.parse().ok());
+        let mut statuses = [
+            number(&event["http_status"]),
+            number(&event["status"]),
+            http.map(|(n, _)| n),
+            number(&event["error"]["status"]),
+            number(&event["error"]["code"]),
+        ]
+        .into_iter()
+        .chain(entries.iter().flat_map(|item| {
+            [
+                number(&item["status"]),
+                number(&item["code"]),
+                number(&item["error"]["status"]),
+                number(&item["error"]["code"]),
+            ]
+        }))
+        .flatten();
+        let status = statuses
+            .clone()
+            .find(|n| matches!(n, 401 | 403))
+            .or_else(|| statuses.next());
+        let code = event["provider_code"].as_str();
+        let mut codes = [
+            code,
+            event["error"]["code"].as_str(),
+            event["error"]["type"].as_str(),
+        ]
+        .into_iter()
+        .chain(entries.iter().flat_map(|item| {
+            [
+                item["error"]["code"].as_str(),
+                item["error"]["type"].as_str(),
+                item["code"].as_str(),
+                item["type"].as_str(),
+            ]
+        }))
+        .flatten();
+        // An access refusal can quote an arbitrary credential, even without
+        // a recognizable prefix. A conflicting code must not hide a denial.
+        let access = codes.clone().find(|c| access_error(c));
+        let denied = matches!(status, Some(401 | 403)) || access.is_some();
+        // The engine only reports this checked code when the service named it.
+        let unavailable =
+            access.is_none() && status == Some(403) && code == Some("model_not_found");
+        let known = if unavailable {
+            code
+        } else if denied {
+            access
+        } else {
+            codes.find(|c| code_notice(c).is_some())
+        };
+        let provider_code = if denied { known } else { code }.map(str::to_owned);
+        let mut comparable =
+            event["terminal"] != false && stage.is_some() && classification.is_some();
+        let context = comparable
+            && !denied
+            && provider_code.is_none()
+            && stage.as_deref() == Some("context_spine")
+            && classification.as_deref() == Some("engine");
+        let notice = if context {
+            Some(tr("Could not prepare conversation history"))
+        } else {
+            known
+                .and_then(code_notice)
+                .or_else(|| status.and_then(status_notice))
+                .or_else(|| provider_notice(event, raw, status, parsed.is_array()))
+        };
+        let mut detail = if denied {
+            comparable = false;
+            match (status, known) {
+                (Some(n), Some(code)) => format!("HTTP {n} · {code}"),
+                (Some(n), None) => format!("HTTP {n}"),
+                (None, _) => known.unwrap_or("invalid_api_key").to_owned(),
+            }
+        } else {
+            raw.to_owned()
+        };
+        if notice.is_some() && !context && !denied {
+            if let Some(code) = provider_code.as_deref().filter(|code| !raw.contains(code)) {
+                detail = format!("{code}: {detail}");
+            }
+            if let Some((end, _)) = detail.char_indices().nth(DETAIL_CHARS) {
+                detail.truncate(end);
+                detail.push('…');
+                comparable = false;
+            }
         }
-        Some(Self {
-            stage: event["stage"].as_str()?.into(),
-            classification: event["classification"].as_str()?.into(),
-            provider_code: event["provider_code"].as_str().map(str::to_owned),
-            detail: error_detail(event)?.into(),
-        })
-    }
-
-    fn is_context(&self) -> bool {
-        self.stage == "context_spine"
-            && self.classification == "engine"
-            && self.provider_code.is_none()
+        let issue = Self {
+            stage: stage.unwrap_or_default(),
+            classification: classification.unwrap_or_default(),
+            provider_code,
+            detail,
+            comparable,
+            explained: notice.is_some(),
+        };
+        (notice.unwrap_or_else(|| tr(raw)).to_owned(), Some(issue))
     }
 }
 
-fn error_notice(event: &Value) -> String {
-    let detail = error_detail(event).unwrap_or(tr("The daemon reported an error."));
-    let Some(code) = event["provider_code"].as_str() else {
-        return match detail {
-            "provider stream failed: Responses stream reported an error"
-            | "provider stream failed: Responses response failed" =>
-                tr("The model stopped without a recognized error code. You can continue in this conversation.").into(),
-            _ => detail.to_owned(),
-        };
-    };
-    let hint = match code {
+fn access_error(code: &str) -> bool {
+    matches!(
+        code,
+        "invalid_api_key"
+            | "authentication_error"
+            | "permission_error"
+            | "subscription_sharing_invalid_user"
+            | "subscription_sharing_user_not_eligible"
+            | "chatpass_v2_scope_not_authorized"
+            | "chatpass_v2_invalid_authorization_context"
+    )
+}
+
+/// Plain words for a code reported by the engine or found in an error body.
+fn code_notice(code: &str) -> Option<&'static str> {
+    Some(match code {
         "server_error" | "internal_error" | "server_is_overloaded" | "service_unavailable_error"
         | "subscription_sharing_usage_unavailable" | "subscription_sharing_user_unavailable" =>
             tr("The service is temporarily unavailable. Continue here in a moment."),
@@ -73,17 +194,141 @@ fn error_notice(event: &Value) -> String {
         "max_output_tokens" => tr("The response reached its length limit. Ask the model to continue here."),
         "invalid_encrypted_content" => tr("The model could not reuse its previous state. Continue with a new message here."),
         "model_not_found" => tr("This model is unavailable for the active account. Check the selected model."),
-        "invalid_api_key" | "subscription_sharing_invalid_user" | "subscription_sharing_user_not_eligible"
-        | "chatpass_v2_scope_not_authorized" | "chatpass_v2_invalid_authorization_context" =>
-            tr("The service denied access. Check the active account and its permissions."),
+        code if access_error(code) =>
+            tr("The service denied access. Check your key or the active account."),
         "invalid_request_error" | "invalid_prompt" | "subscription_sharing_unsupported_capability"
         | "subscription_sharing_route_not_supported" => tr("The service rejected this request. Check the model and its options."),
         "content_filter" => tr("The service stopped this response because of a content filter."),
-        _ => return detail.to_owned(),
-    };
-    format!("{hint} ({code})")
+        _ => return None,
+    })
 }
 
+fn status_notice(status: u64) -> Option<&'static str> {
+    code_notice(match status {
+        401 | 403 => "invalid_api_key",
+        402 => {
+            return Some(tr(
+                "Usage limit reached. Check the active account's usage before continuing.",
+            ))
+        }
+        404 => "model_not_found",
+        408 | 500..=599 => "server_error",
+        429 => "rate_limit_exceeded",
+        400..=499 => "invalid_request_error",
+        _ => return None,
+    })
+}
+
+/// Drop the exact words that the engine puts before a provider error.
+fn provider_text(detail: &str) -> &str {
+    let Some((head, error)) = detail.split_once(": ") else {
+        return detail;
+    };
+    let wrapped = ["provider stream could not start", "provider stream failed"]
+        .into_iter()
+        .filter_map(|start| head.strip_prefix(start))
+        .any(|tail| {
+            tail.is_empty()
+                || tail
+                    .strip_prefix(" after ")
+                    .and_then(|tail| tail.strip_suffix(" retries"))
+                    .is_some_and(|n| n.parse::<u32>().is_ok())
+        })
+        || (head.starts_with("retry ceiling reached for this objective (")
+            && head.ends_with(" in total)"));
+    if wrapped {
+        error
+    } else {
+        detail
+    }
+}
+
+/// Older rows have only text. Read the status and body from the exact format
+/// of `ProviderError`, never from a number elsewhere in a message.
+fn http_error(text: &str) -> Option<(u64, &str)> {
+    let rest = text
+        .strip_prefix("provider HTTP ")
+        .or_else(|| text.strip_prefix("Responses HTTP "))?;
+    let (status, rest) = rest.split_at_checked(3)?;
+    if !status.bytes().all(|b| b.is_ascii_digit())
+        || !(rest.is_empty() || rest.starts_with(':') || rest.starts_with(" ("))
+    {
+        return None;
+    }
+    let body = rest.split_once(": ").map_or("", |(_, body)| body);
+    Some((status.parse().ok()?, body))
+}
+
+/// One sentence that says what happened and what to do. `None` when the error
+/// does not come from the model service.
+fn provider_notice(
+    event: &Value,
+    detail: &str,
+    status: Option<u64>,
+    array: bool,
+) -> Option<&'static str> {
+    let text = provider_text(detail);
+    let code = event["provider_code"].as_str();
+    let starts = |known: &[&str]| known.iter().any(|start| text.starts_with(start));
+    let class = event["classification"].as_str().unwrap_or_default();
+    if text.starts_with("Gemini content blocked: ") {
+        return code_notice("content_filter");
+    }
+    if class == "transport" || starts(&["provider transport error: "]) {
+        return Some(tr(
+            "Kepik lost its connection to the service. Check your connection, then continue here.",
+        ));
+    }
+    if class == "stall" || starts(&["provider stream stalled during "]) {
+        return Some(tr(
+            "The service stopped answering. Continue here to try again.",
+        ));
+    }
+    match class {
+        "rate_limit" if starts(&["provider stream usage limit ("]) => return status_notice(402),
+        "rate_limit" => return status_notice(429),
+        "server" => return status_notice(500),
+        _ => {}
+    }
+    if starts(&["provider stream usage limit ("]) {
+        return status_notice(402);
+    }
+    if starts(&[
+        "provider configuration error: ",
+        "provider request configuration error: ",
+    ]) {
+        return Some(tr(
+            "This connection is not set up correctly. Check its address and key in the settings.",
+        ));
+    }
+    if starts(&["provider did not complete normally: Some(Length)"]) {
+        return code_notice("max_output_tokens");
+    }
+    if starts(&[
+        "Responses ",
+        "incomplete provider stream: ",
+        "provider protocol error: ",
+        "provider stream ended without a finish event",
+        "provider requested tool continuation without any completed calls",
+        "missing or repeated tool call id",
+    ]) {
+        return Some(tr("The model stopped without a recognized error code. You can continue in this conversation."));
+    }
+    (code.is_some()
+        || status.is_some()
+        || array
+        || text != detail
+        || event["terminal"] == false
+        || matches!(event["stage"].as_str(), Some("provider" | "stream"))
+        || text.trim_start().starts_with('{'))
+    .then(|| tr("The service returned an error. Continue here to try again."))
+}
+
+const TIMEOUT_RETRY: &str = "The service is slow to answer, trying again in {} s";
+const TIMEOUT_NOTE: &str =
+    "The service is slow to answer. Kepik will retry automatically. You can stop at any time.";
+const OLD_TIMEOUT_NOTE: &str =
+    "The provider timed out (HTTP 524). Kepik will retry automatically. You can stop at any time.";
 const PROGRESS_LOOP_NOTICE: &str =
     "Kepik stopped to avoid looping without progress. Clarify the next step or try a different approach.";
 const REPEATED_ERROR_NOTICE: &str =
@@ -349,16 +594,30 @@ impl PlanState {
     }
 }
 
+#[derive(Clone, Copy)]
+struct PendingImageInput {
+    original: u64,
+    latest: u64,
+    /// Only a complete, image-only list can identify a missing prefix.
+    total: Option<u64>,
+}
+
 #[derive(Default)]
 pub struct Conversation {
     plan: Option<PlanState>,
     pub(crate) queue: crate::follow_up::Queue,
     session: String,
+    usage: Option<SessionUsage>,
     turn: Option<String>,
     turn_start: usize,
     can_group_retry: bool,
-    provider_retry: Option<(u32, u64)>,
+    /// Only explicit nonterminal warnings expire on the next dispatch.
+    temporary_errors: Vec<usize>,
+    /// Words for the kind of wait, attempt number and seconds.
+    provider_retry: Option<(&'static str, u32, u64)>,
+    /// Start of the current silence: the request, or the last piece of reply.
     waiting_since: Option<std::time::Instant>,
+    replying: bool,
     running: bool,
     ended: bool,
     view_only: bool,
@@ -381,6 +640,9 @@ pub struct Conversation {
     seen: HashSet<String>,
     rows: Vec<Row>,
     user_attachments: HashMap<usize, Vec<crate::attachments::Attachment>>,
+    /// A marker without verified counts still gets the generic note.
+    omitted_image_rows: HashMap<usize, Option<InputImageOmission>>,
+    pending_image_input: Option<PendingImageInput>,
     project_root: Option<std::path::PathBuf>,
     thumbnails: crate::attachments::ThumbnailCache,
     layout_cache: render::LayoutCache,
@@ -399,14 +661,26 @@ pub struct Conversation {
     activities: HashMap<(bool, String), usize>,
     requests: HashSet<String>,
     agents: Vec<Agent>,
+    // Earlier than turn_start only when Play explicitly linked the turns.
+    command_start: usize,
     command_failures: Option<Vec<Failure>>,
     reveal_command: Option<usize>,
     streaming: Option<usize>,
+    open_request: Option<String>,
+    // Keep interrupted attempts visible until the daemon commits a replacement.
+    interrupted_streams: Vec<usize>,
     thread_tail: String,
     assignment: Option<String>,
     jump: bool,
     show_latest: bool,
-    summaries: HashMap<String, usize>,
+    /// Reasoning rows of this turn, by kind (raw or not) and request ID.
+    summaries: HashMap<(bool, String), usize>,
+    /// The row the model is writing its reasoning into.
+    thinking: Option<usize>,
+    /// Finished blocks whose fold state is not settled yet.
+    ended_reasoning: Vec<usize>,
+    folds: reasoning::Folds,
+    reasoning_ink: render::Ink,
     open_bursts: HashSet<usize>,
     options: DisplayOptions,
     ink: render::Ink,
@@ -417,6 +691,7 @@ struct DisplayOptions {
     smooth: bool,
     reasoning: bool,
     expand_tools: bool,
+    view: ReasoningView,
 }
 
 impl Default for DisplayOptions {
@@ -425,6 +700,7 @@ impl Default for DisplayOptions {
             smooth: true,
             reasoning: true,
             expand_tools: false,
+            view: ReasoningView::Folded,
         }
     }
 }
@@ -455,6 +731,7 @@ enum Row {
     Summary {
         text: String,
         open: bool,
+        note: Reasoning,
     },
     Activity(Activity),
     Exchange {
@@ -481,6 +758,8 @@ struct Activity {
     command: Option<CommandReport>,
     output: String,
     console: Option<std::ops::Range<usize>>,
+    /// The result of `wait_agent`, written for a person.
+    reports: Option<String>,
     truncated: bool,
     receipt: Option<String>,
     open: bool,
@@ -491,6 +770,12 @@ impl Activity {
         let path = field(args, "path").lines().next().unwrap_or_default();
         let pattern = field(args, "pattern").lines().next().unwrap_or_default();
         match tool {
+            "mcp_call" => ["server", "tool"]
+                .map(|key| field(args, key))
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · "),
             "load_skill" => field(args, "name")
                 .lines()
                 .next()
@@ -672,6 +957,9 @@ impl Activity {
     }
 
     fn displayed_output(&self) -> &str {
+        if let Some(reports) = &self.reports {
+            return reports;
+        }
         self.console
             .clone()
             .and_then(|range| self.output.get(range))
@@ -815,13 +1103,13 @@ impl CommandReport {
 impl Status {
     fn from_result(event: &Value, agent: bool) -> Self {
         match field(event, "status") {
-            "rejected"
-                if !agent
-                    && event["tool"] == "exec"
-                    && event["executed"] == false
-                    && event["error_kind"] == "environment" =>
-            {
-                Self::NotStarted
+            "rejected" if !agent && event["tool"] == "exec" && event["executed"] == false => {
+                match field(event, "error_kind") {
+                    // Stopping during Windows preflight never started a process.
+                    "cancelled" => Self::Skipped,
+                    "environment" => Self::NotStarted,
+                    _ => Self::Refused,
+                }
             }
             "refused" | "denied" | "deny" | "rejected" => Self::Refused,
             "timeout" | "timed_out" => Self::Timeout,
@@ -829,7 +1117,11 @@ impl Status {
             "cached" => Self::Cached,
             "slate" => Self::Succeeded,
             "failed" | "failure" | "error" => Self::Failed,
-            "interrupted" | "cancelled" | "aborted" if event["executed"] == true => {
+            // The child finish event has no executed flag. An aborted
+            // delegation may already have completed work before stopping.
+            "interrupted" | "cancelled" | "aborted"
+                if event["executed"] == true || (agent && event["executed"] != false) =>
+            {
                 Self::Interrupted
             }
             "interrupted" | "cancelled" | "not_executed" | "not_started" | "aborted"
@@ -859,7 +1151,31 @@ fn gate_id(event: &Value) -> &str {
         .unwrap_or_default()
 }
 
+/// Cumulative measurements from the daemon. A missing measurement
+/// never means zero and cached tokens already count toward input.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+pub(crate) struct SessionUsage {
+    pub attempts: u64,
+    pub observations: u64,
+    pub input_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub partial: bool,
+}
+
+impl SessionUsage {
+    fn from_wire(value: &Value) -> Option<Self> {
+        let usage: Self = serde_json::from_value(value.clone()).ok()?;
+        (usage.attempts > 0 && usage.observations <= usage.attempts).then_some(usage)
+    }
+}
+
 impl Conversation {
+    pub(crate) fn usage_for(&self, session: &str) -> Option<SessionUsage> {
+        self.usage
+            .filter(|_| !session.is_empty() && session == self.session)
+    }
+
     pub(crate) fn plan(&self) -> Option<&PlanState> {
         self.plan.as_ref()
     }
@@ -909,6 +1225,7 @@ impl Conversation {
             smooth: smooth_streaming,
             reasoning: show_reasoning,
             expand_tools,
+            ..self.options
         };
     }
 
@@ -933,6 +1250,17 @@ impl Conversation {
 
     pub fn latest_closed_turn(&self) -> Option<&str> {
         self.latest_closed_turn.as_deref()
+    }
+
+    /// Only the first user row of a closed turn owns its edit action.
+    /// Later steering messages may have their own, unrelated files.
+    pub(super) fn edit_attachments(&self, turn: &str) -> Vec<crate::attachments::Attachment> {
+        self.user_attachments
+            .iter()
+            .find_map(|(row, items)| {
+                (self.branch_points.get(row)?.as_str() == turn).then(|| items.clone())
+            })
+            .unwrap_or_default()
     }
 
     /// Schedule one scroll after attaching the session. Journal turn IDs are
@@ -1013,7 +1341,9 @@ impl Conversation {
 
     fn model_wait(&self) -> Option<String> {
         let seconds = self.waiting_since?.elapsed().as_secs();
-        (self.running && !self.ended && seconds >= 5)
+        // A reply often pauses for a moment. Only a longer silence is news.
+        let limit = if self.replying { 10 } else { 5 };
+        (self.running && !self.ended && seconds >= limit)
             .then(|| format!("{} · {seconds} s", tr("Waiting for model")))
     }
 
@@ -1025,12 +1355,13 @@ impl Conversation {
             // The next objective is active, but its turn_start has not arrived.
             return None;
         }
-        if let Some((attempt, seconds)) = self.provider_retry.filter(|_| self.running) {
-            return Some(format!(
-                "HTTP 524 · {} {attempt} · {} {seconds} s",
-                tr("Retry number"),
-                tr("Wait time")
-            ));
+        if let Some((words, attempt, seconds)) = self.provider_retry.filter(|_| self.running) {
+            let wait = tr(words).replacen("{}", &seconds.to_string(), 1);
+            return Some(if attempt > 1 {
+                format!("{wait} ({} {attempt})", tr("attempt"))
+            } else {
+                wait
+            });
         }
         let calls = self
             .activities
@@ -1073,6 +1404,10 @@ impl Conversation {
         self.blocked_reason().is_some()
     }
 
+    pub(super) fn needs_reload(&self) -> bool {
+        self.resync
+    }
+
     pub(crate) fn can_extend_approval(&self, session: &str, gate_id: &str) -> bool {
         self.session == session
             && !self.resync
@@ -1096,9 +1431,7 @@ impl Conversation {
 
     pub fn blocked_reason(&self) -> Option<&'static str> {
         if self.resync {
-            Some(tr(
-                "Updates were lost. Reconnect to load the latest session state.",
-            ))
+            Some(tr("Reload this conversation before continuing."))
         } else if self.recovery && !self.recovery_ui.folderless {
             Some(if self.project_review {
                 tr("Review the interrupted turn before sending another message.")
@@ -1172,11 +1505,14 @@ impl Conversation {
             .flatten()
             .filter(|s| !s.is_empty())
             .map(std::path::PathBuf::from);
+        let session = field(&result["session"], "session_id");
         *self = Self {
-            session: field(&result["session"], "session_id").into(),
+            session: session.into(),
+            folds: std::mem::take(&mut self.folds).keep(session),
             view_only: result["view_only"] == true || result["session"]["view_only"] == true,
             options: self.options,
             offers_report: true,
+            layout_cache: render::LayoutCache::for_attachment(),
             project_root,
             thumbnails: self.thumbnails.clone(),
             ..Self::default()
@@ -1201,9 +1537,11 @@ impl Conversation {
             self.frame(event);
         }
         // The daemon snapshot is newer than replay, even when both arrays are empty.
+        self.usage = SessionUsage::from_wire(&result["session_usage"]);
         self.update_plan(&result["todo"], &result["working_notes"]);
         self.queue.update(result);
         self.ink = render::Ink::default();
+        self.reasoning_ink = render::Ink::default();
         // A historical suspension may have been settled since it occurred.
         self.recovery_ui = crate::recovery::Recovery::from_snapshot(result, self.latest_turn());
         // The journal can already contain turn_end before the actor clears its
@@ -1218,6 +1556,15 @@ impl Conversation {
         self.recovery = result["recovery_required"] == true && !self.running;
         if !self.running {
             self.finish_pending();
+        } else if different_turn
+            || result["pending_gates"]
+                .as_array()
+                .is_some_and(|gates| !gates.is_empty())
+        {
+            self.waiting_since = None;
+            self.provider_retry = None;
+        } else if self.in_current_turn(&result["active_retry"]) {
+            self.set_retry(&result["active_retry"]);
         }
         self.pending_gates = result["pending_gates"]
             .as_array()
@@ -1233,9 +1580,23 @@ impl Conversation {
             .collect();
     }
 
+    fn retire_temporary_errors(&mut self) {
+        for index in self.temporary_errors.drain(..) {
+            if let Row::Error { superseded, .. } = &mut self.rows[index] {
+                *superseded = true;
+                self.layout_cache.invalidate_from(index);
+            }
+        }
+    }
+
     fn finish_pending(&mut self) {
+        self.end_reasoning();
+        self.temporary_errors.clear();
+        self.provider_retry = None;
         self.waiting_since = None;
         self.streaming = None;
+        self.open_request = None;
+        self.interrupted_streams.clear();
         let changed: Vec<usize> = self
             .activities
             .values()
@@ -1277,7 +1638,7 @@ impl Conversation {
         else {
             return;
         };
-        if prior == next {
+        if prior == next && next.comparable {
             *attempts += 1;
             *superseded = false;
             self.rows.pop();
@@ -1297,6 +1658,35 @@ impl Conversation {
         }
     }
 
+    fn in_current_turn(&self, event: &Value) -> bool {
+        let turn = event["turn_id"].as_str();
+        self.running
+            && !self.ended
+            && turn.is_some_and(|id| !id.is_empty())
+            && turn == self.turn.as_deref()
+    }
+
+    fn set_retry(&mut self, event: &Value) {
+        if let (Some(attempt), Some(ms)) = (
+            event["attempt"]
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|n| *n > 0),
+            event["delay_ms"].as_u64().filter(|ms| *ms >= 1000),
+        ) {
+            let words = match event["class"].as_str() {
+                Some("rate_limit") => "Too many requests, trying again in {} s",
+                Some("transport") => "No connection, trying again in {} s",
+                Some("timeout") => TIMEOUT_RETRY,
+                // Older daemons only announced a slow start.
+                None if event["status"] == 524 => TIMEOUT_RETRY,
+                _ => "Service busy, trying again in {} s",
+            };
+            self.provider_retry = Some((words, attempt, ms.div_ceil(1000)));
+            self.waiting_since = None;
+        }
+    }
+
     pub fn frame(&mut self, event: &Value) {
         if self.session.is_empty() || event["session"].as_str() != Some(&self.session) {
             return;
@@ -1306,12 +1696,33 @@ impl Conversation {
         if kind != "turn_start" && self.turn.as_deref().zip(turn).is_some_and(|(t, u)| t != u) {
             return;
         }
+        // A late completion of a previous attempt cannot end a newer wait.
+        // Terminal errors still close the whole turn, regardless of request ID.
+        if (matches!(
+            kind,
+            "provider_done" | "provider_error" | "provider_cancelled"
+        ) || (kind == "error" && event["terminal"] == false))
+            && event["request_id"].as_str().is_some_and(|id| {
+                !id.is_empty()
+                    && (self.provider_retry.is_some()
+                        || self.open_request.as_deref().is_some_and(|open| open != id))
+            })
+        {
+            return;
+        }
         if let Some(id) = event["event_id"].as_str() {
             if !self.seen.insert(id.into()) {
                 return;
             }
         }
         let text = field(event, "text");
+        let current_turn = self.in_current_turn(event);
+        let live_turn =
+            current_turn && event.get("journal_n").is_none() && event["replayed"] != true;
+        // A full attach interleaves journal requests with unfinished live-tail
+        // text. Restore the attempt before applying any remaining wait.
+        let request_frame =
+            live_turn || (current_turn && event["journal_n"].as_u64().is_some_and(|n| n > 0));
         if matches!(
             kind,
             "turn_start"
@@ -1322,14 +1733,41 @@ impl Conversation {
                 | "provider_error"
                 | "provider_cancelled"
                 | "thinking"
+                | "stream_thinking"
                 | "assistant"
                 | "assistant_committed"
                 | "assistant_delta"
                 | "text"
+                | "action"
                 | "tool"
+                | "tool_result"
+                | "result"
         ) {
             self.provider_retry = None;
             self.waiting_since = None;
+        }
+        // A live tail also has journal positions. Only restart its timer
+        // while the matching provider request is still open.
+        if (live_turn || (request_frame && self.open_request.is_some()))
+            && matches!(
+                kind,
+                "thinking" | "stream_thinking" | "assistant_delta" | "text"
+            )
+        {
+            // The connection can die in the middle of a reply. Watch the
+            // silence after each piece as well as the one before the first.
+            self.waiting_since = Some(std::time::Instant::now());
+            self.replying = true;
+        }
+        if matches!(kind, "user" | "user_accepted") {
+            // Steering may replace the objective without a new turn. Keep the
+            // old receipts in the transcript, outside the active shortcuts.
+            self.command_start = self.rows.len();
+            self.command_failures = None;
+            self.reveal_command = None;
+        }
+        if ends_reasoning(kind, text) {
+            self.end_reasoning();
         }
         match kind {
             "queue_state" | "queue_added" | "queue_updated" | "queue_cancelled"
@@ -1345,15 +1783,21 @@ impl Conversation {
                 self.finish_pending();
                 self.activities.clear();
                 self.requests.clear();
+                self.pending_image_input = None;
                 self.command_failures = None;
                 self.reveal_command = None;
                 self.summaries.clear();
-                self.can_group_retry = self.resumable
+                let linked = self.ended
+                    && turn.is_some_and(|id| !id.is_empty())
                     && event["continued_from_turn"].as_str().is_some_and(|id| {
                         !id.is_empty()
                             && Some(id) == self.latest_closed_turn()
                             && Some(id) == self.latest_turn()
                     });
+                if !linked {
+                    self.command_start = self.rows.len();
+                }
+                self.can_group_retry = self.resumable && linked;
                 self.turn = turn.map(str::to_owned);
                 self.resumable = false;
                 self.budget_error_signature = None;
@@ -1385,17 +1829,24 @@ impl Conversation {
                 self.pending_approvals.retain(|g| g.gate_id != id);
             }
             "error" => {
-                let issue = TerminalIssue::from_event(event).map(Box::new);
-                let text = if issue.as_deref().is_some_and(TerminalIssue::is_context) {
-                    tr("Could not prepare conversation history").to_owned()
+                let (mut text, issue) = TerminalIssue::read(event);
+                if event["terminal"] == false {
+                    // Both catalogs put the recovery action after the first
+                    // sentence. The turn is still active, so omit that advice.
+                    if let Some(end) = text.find(". ") {
+                        text.truncate(end + 1);
+                    }
+                    self.temporary_errors.push(self.rows.len());
                 } else {
-                    error_notice(event)
-                };
+                    // A final error replaces the warning. An older daemon
+                    // may end the turn with no other explanation.
+                    self.retire_temporary_errors();
+                }
                 self.rows.push(Row::Error {
                     text,
                     chatgpt_usage: event["provider_code"] == kepik_types::CHATGPT_USAGE_LIMIT
                         && event["terminal"] != false,
-                    issue,
+                    issue: issue.map(Box::new),
                     attempts: 1,
                     expanded: false,
                     superseded: false,
@@ -1422,6 +1873,9 @@ impl Conversation {
                         }
                     }
                     self.latest_closed_turn = self.turn.clone().filter(|turn| !turn.is_empty());
+                    if let Some(snapshot) = SessionUsage::from_wire(&event["session_usage"]) {
+                        self.usage = Some(snapshot);
+                    }
                 }
                 let budget_sig = self.budget_error_signature.take();
                 self.running = false;
@@ -1445,7 +1899,7 @@ impl Conversation {
                             .rows
                             .push(Row::Note(budget_note(event, budget_sig.as_deref()))),
                         "unverified" => self.rows.push(Row::Note(tr("Kepik could not verify the reported result. Check it before relying on it.").into())),
-                        _ if matches!(self.rows[self.turn_start..].last(), Some(Row::Error { .. })) => {}
+                        _ if matches!(self.rows[self.turn_start..].last(), Some(Row::Error { superseded: false, .. })) => {}
                         "" => self
                             .rows
                             .push(Row::Note(tr("Turn ended without a reason").into())),
@@ -1519,35 +1973,44 @@ impl Conversation {
                     }
                 }
                 self.record_message(event, row_idx);
+                self.accept_image_input(event, row_idx);
                 self.rows.push(row);
             }
-            "provider_retry"
-                if self.running && !self.ended && turn.is_some() && event["status"] == 524 =>
-            {
-                if let (Some(attempt), Some(ms)) = (
-                    event["attempt"]
-                        .as_u64()
-                        .and_then(|n| u32::try_from(n).ok())
-                        .filter(|n| *n > 0),
-                    event["delay_ms"].as_u64(),
-                ) {
-                    self.provider_retry = Some((attempt, ms.div_ceil(1000)));
-                    self.waiting_since = None;
-                }
-            }
+            "provider_retry" if current_turn => self.set_retry(event),
             "provider_request" => {
                 // Older requests may have no ID. Dispatch still separates attempts.
                 self.can_group_retry = false;
                 let id = field(event, "request_id");
                 if id.is_empty() || self.requests.insert(id.into()) {
+                    self.retire_temporary_errors();
+                    // A transport retry can start without a provider_retry event.
+                    // A successful pre-tool segment has a matching provider_done.
+                    if live_turn && !id.is_empty() && self.open_request.is_some() {
+                        self.interrupted_streams.extend(self.streaming);
+                    }
+                    self.open_request = (request_frame && !id.is_empty()).then(|| id.to_owned());
+                    self.record_image_omission(event);
                     self.provider_retry = None;
-                    self.waiting_since = (self.running && !self.ended && event["replayed"] != true)
+                    self.waiting_since = (self.running
+                        && !self.ended
+                        && (request_frame || event["replayed"] != true))
                         .then(std::time::Instant::now);
+                    self.replying = false;
                     self.streaming = None;
                 }
             }
-            "thinking" | "stream_thinking" => self.summary(event),
+            "provider_done"
+                if request_frame
+                    && self.open_request.as_deref() == event["request_id"].as_str() =>
+            {
+                self.open_request = None;
+            }
+            "thinking" | "stream_thinking" => self.reasoning(event),
             "assistant_delta" | "text" if !text.is_empty() => {
+                if !current_turn {
+                    // Legacy deltas without a turn cannot prove which attempt failed.
+                    self.open_request = None;
+                }
                 // A summary may be interleaved with text from the same
                 // request. Keep that iteration in one replaceable segment.
                 if self.streaming.is_some_and(|i| {
@@ -1572,6 +2035,7 @@ impl Conversation {
             }
             "assistant" if !text.is_empty() => {
                 // Journal commits contain only one provider iteration.
+                self.open_request = None;
                 let row = if let Some(i) = self.streaming.take() {
                     self.rows[i] = Row::Assistant(text.into());
                     self.pinned_rows.insert(i);
@@ -1582,8 +2046,12 @@ impl Conversation {
                 };
                 self.record_message(event, row);
             }
-            "assistant_committed" if !text.is_empty() => self.commit_turn(text),
-            "action" | "tool" | "tool_result" | "result" => self.activity(event, false),
+            "assistant_committed" if event["text"].is_string() => self.commit_turn(text, live_turn),
+            "action" | "tool" | "tool_result" | "result" => {
+                // Older providers can omit provider_done before a tool.
+                self.open_request = None;
+                self.activity(event, false);
+            }
             "subagent_message" => self.exchange(event),
             "subagent_progress" => self.progress(event),
             "subagent_spawn" | "subagent_finish" | "subagent_terminal" => {
@@ -1592,6 +2060,14 @@ impl Conversation {
             "budget" if matches!(event["axis"].as_str(), None | Some("progress")) => {
                 if let Some(sig) = budget_error_signature(event) {
                     self.budget_error_signature = Some(sig.to_owned());
+                }
+            }
+            "note" if matches!(text, TIMEOUT_NOTE | OLD_TIMEOUT_NOTE) => {
+                // The durable note and the live wait describe one attempt.
+                // Keep one status until the next request, never a stale row.
+                if self.running {
+                    self.provider_retry.get_or_insert((TIMEOUT_NOTE, 1, 0));
+                    self.waiting_since = None;
                 }
             }
             "note" if !text.is_empty() => self.rows.push(Row::Note(tr(text).into())),
@@ -1607,42 +2083,96 @@ impl Conversation {
         }
     }
 
-    fn summary(&mut self, event: &Value) {
-        // The journal spool nests its payload. Never project raw assistant
-        // thinking, signatures or unmarked deltas into the transcript.
-        let payload = event.get("payload").unwrap_or(event);
-        let id = field(payload, "response_id");
-        let text = field(payload, "text");
-        if payload["summary"] != true
-            || id.trim().is_empty()
-            || text.is_empty()
-            || self
-                .turn
-                .as_deref()
-                .zip(payload["turn_id"].as_str())
-                .is_some_and(|(t, u)| t != u)
+    fn accept_image_input(&mut self, event: &Value, row: usize) {
+        let previous = self.pending_image_input.take();
+        let Some(n) = event["journal_n"]
+            .as_u64()
+            .filter(|n| self.message_rows.get(n) == Some(&row))
+        else {
+            return;
+        };
+        if let Some(items) = self
+            .user_attachments
+            .get(&row)
+            .filter(|items| items.iter().any(|item| item.is_image))
+        {
+            let total = event["attachments"]
+                .as_array()
+                .filter(|raw| raw.len() == items.len() && items.iter().all(|item| item.is_image))
+                .map(|raw| raw.len() as u64);
+            self.pending_image_input = Some(PendingImageInput {
+                original: n,
+                latest: n,
+                total,
+            });
+        } else if event["steer"] == true
+            && !field(event, "steer_qid").trim().is_empty()
+            && !field(event, "text").trim().is_empty()
+            && event["has_media"] != true
+            && event.get("attachments").is_none()
+        {
+            self.pending_image_input = previous
+                .filter(|input| n > input.latest)
+                .map(|input| PendingImageInput { latest: n, ..input });
+        }
+    }
+
+    fn record_image_omission(&mut self, event: &Value) {
+        let Some(input) = self.pending_image_input else {
+            return;
+        };
+        if event["turn_id"].as_str() != self.turn.as_deref()
+            || event["context_n"]
+                .as_u64()
+                .or_else(|| event["journal_n"].as_u64())
+                .is_some_and(|n| n <= input.latest)
         {
             return;
         }
-        if let Some(&i) = self.summaries.get(id) {
-            if let Row::Summary { text: s, open } = &mut self.rows[i] {
-                s.push_str(text);
-                if *open && self.options.reasoning {
-                    self.pinned_rows.insert(i);
-                }
-            }
-        } else if !text.trim().is_empty() {
-            self.summaries.insert(id.into(), self.rows.len());
-            self.rows.push(Row::Summary {
-                text: text.into(),
-                open: false,
-            });
+        // Consume even when the first dispatch carries no marker. A retry
+        // cannot retroactively change what the model received.
+        self.pending_image_input = None;
+        let Some(&row) = self.message_rows.get(&input.original) else {
+            return;
+        };
+        if event["omitted_input_media_n"].as_u64() != Some(input.original)
+            || row < self.turn_start
+            || !matches!(self.rows.get(row), Some(Row::User(_)))
+        {
+            return;
+        }
+        if let std::collections::hash_map::Entry::Vacant(slot) = self.omitted_image_rows.entry(row)
+        {
+            slot.insert(
+                InputImageOmission::parse(&event["input_image_omission"])
+                    .filter(|counts| Some(counts.total) == input.total),
+            );
+            self.layout_cache.invalidate_from(row);
         }
     }
 
     /// A live commit covers the *whole* turn, including prose before tool calls.
     /// Keep each segment at its original position when replacing streamed text.
-    fn commit_turn(&mut self, text: &str) {
+    fn commit_turn(&mut self, text: &str, live_turn: bool) {
+        if live_turn {
+            self.open_request = None;
+            if text.is_empty() {
+                self.interrupted_streams.extend(self.streaming.take());
+            }
+            // Preserve row identities, including tool receipts and journal
+            // messages. An explicit empty commit withdraws provisional text.
+            if let Some(&first) = self.interrupted_streams.first() {
+                for i in self.interrupted_streams.drain(..) {
+                    if let Row::Assistant(segment) = &mut self.rows[i] {
+                        segment.clear();
+                    }
+                }
+                self.layout_cache.invalidate_from(first);
+            }
+        }
+        if text.is_empty() {
+            return;
+        }
         let mut remaining = text;
         let mut replace_from = self.streaming.take();
         for (index, row) in self.rows.iter().enumerate().skip(self.turn_start) {
@@ -1671,15 +2201,22 @@ impl Conversation {
         }
     }
 
-    /// Rebuild lazily after command receipts. A full attach folds the latest
-    /// turn once and streaming text never rescans earlier commands.
+    /// Rebuild lazily after command receipts. A full attach folds the linked
+    /// turns once and streaming text never rescans earlier commands.
     fn failed_commands(&mut self) -> &[Failure] {
+        if self.running && self.ended {
+            // Acceptance can precede turn_start. Until the parent is known,
+            // the previous turn's shortcuts do not belong to this request.
+            self.command_failures = None;
+            self.reveal_command = None;
+            return &[];
+        }
         self.command_failures.get_or_insert_with(|| {
             failures(
                 self.rows
                     .iter()
                     .enumerate()
-                    .skip(self.turn_start)
+                    .skip(self.command_start)
                     .filter_map(|(i, row)| {
                         let Row::Activity(item) = row else {
                             return None;
@@ -1725,6 +2262,7 @@ impl Conversation {
                 command: None,
                 output: String::new(),
                 console: None,
+                reports: None,
                 truncated: false,
                 receipt: None,
                 open: self.options.expand_tools,
@@ -1750,12 +2288,21 @@ impl Conversation {
                     .unwrap_or_default()
                     .into()
             } else {
-                Activity::tool_target(&item.label, &event["arguments"])
+                let args = &event["arguments"];
+                tools::agent_target(&self.agents, &item.label, args)
+                    .unwrap_or_else(|| Activity::tool_target(&item.label, args))
             };
             self.layout_cache.invalidate_from(index);
             return;
         }
-        // Never upgrade a refused or inconclusive result using a later spool copy.
+        // A successful launch acknowledges the handle. Only the child finish
+        // settles the linked activity, including during journal replay.
+        let launched = !agent && event["meta"]["launched"] == true;
+        if launched && item.agent.is_some() {
+            return;
+        }
+        // Never upgrade a refused or inconclusive result using a later spool
+        // copy. A skipped command cannot retire an earlier failed attempt.
         if matches!(
             item.status,
             Status::Refused
@@ -1766,10 +2313,14 @@ impl Conversation {
                 | Status::Interrupted
                 | Status::CheckFiles
                 | Status::Exited
-        ) {
+        ) || (item.status == Status::Skipped && item.label == "exec" && !agent)
+        {
             return;
         }
-        let status = Status::from_result(event, agent);
+        let mut status = Status::from_result(event, agent);
+        if launched && status == Status::Succeeded {
+            status = Status::Started;
+        }
         if item.agent.is_some()
             && !agent
             && item.status != Status::Pending
@@ -1803,6 +2354,9 @@ impl Conversation {
                 .flatten()
         });
         item.console = item.console_range(event);
+        if item.label == "wait_agent" && !agent {
+            item.reports = tools::waited(&self.agents, &item.output);
+        }
         self.layout_cache.invalidate_from(index);
     }
 }

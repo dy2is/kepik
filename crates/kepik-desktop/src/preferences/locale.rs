@@ -1,3 +1,4 @@
+use kepik_types::InputImageOmission;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -41,6 +42,75 @@ pub(super) fn translate(label: &str) -> &str {
     }
 }
 
+pub(crate) fn stale_catalog_message(has_rows: bool) -> String {
+    translate(if has_rows {
+        "Refresh failed. Showing the previous catalog."
+    } else {
+        "Refresh failed. Try again."
+    })
+    .into()
+}
+
+pub(crate) fn image_omission(counts: Option<InputImageOmission>) -> String {
+    match counts {
+        Some(counts) => image_omission_text(counts, is_french()),
+        None => translate("Some images did not fit. Send fewer at once.").into(),
+    }
+}
+
+fn image_omission_text(counts: InputImageOmission, in_french: bool) -> String {
+    let InputImageOmission { omitted, total } = counts;
+    match (in_french, omitted) {
+        (true, _) if total == 1 => {
+            "Cette image n’a pas été envoyée. Essayez un modèle avec un contexte plus large.".into()
+        }
+        (false, _) if total == 1 => {
+            "This image did not fit. Try a model with a larger context window.".into()
+        }
+        (true, 1) => format!(
+            "La première des {total} images n’a pas été envoyée. Envoyez-la séparément."
+        ),
+        (false, 1) => format!(
+            "The first of {total} images was not sent. Send it separately."
+        ),
+        (true, _) if omitted == total => {
+            format!("Aucune des {total} images n’a été envoyée. Envoyez-les séparément.")
+        }
+        (false, _) if omitted == total => {
+            format!("None of the {total} images were sent. Send them separately.")
+        }
+        (true, _) => format!(
+            "Les {omitted} premières images sur {total} n’ont pas été envoyées. Envoyez-les séparément."
+        ),
+        (false, _) => format!(
+            "The first {omitted} of {total} images were not sent. Send them separately."
+        ),
+    }
+}
+
+/// Older daemons used a stale-list notice on errors even when the catalog
+/// had expired. Only a stale response with rows can claim it is visible.
+pub(crate) fn catalog_message(message: &str) -> String {
+    catalog_text(message, is_french())
+}
+
+fn catalog_text(message: &str, in_french: bool) -> String {
+    let message = match message {
+        "Refresh failed. Showing the previous catalog." => "Refresh failed. Try again.",
+        _ => message,
+    };
+    if !in_french {
+        return message.into();
+    }
+    if let Some(status) = message
+        .strip_prefix("provider catalog request failed: HTTP ")
+        .filter(|s| s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return format!("Échec du chargement du catalogue (HTTP {status}).");
+    }
+    french(message).into()
+}
+
 pub(crate) fn french(label: &str) -> &str {
     match label {
         "Show in model picker" => "Afficher dans le sélecteur de modèles",
@@ -70,11 +140,25 @@ pub(crate) fn french(label: &str) -> &str {
         "Incomplete catalog. Some details or models may be missing." => "Catalogue incomplet. Certains modèles ou détails peuvent manquer.",
         "Replace provider" => "Remplacer",
         "Save provider" => "Enregistrer",
-        "Select a model for details. Capabilities come from the provider. Kepik sends text only here." => "Sélectionnez un modèle pour voir ses capacités déclarées. Ici, Kepik envoie uniquement du texte.",
-        "Search models or capabilities" => "Rechercher un modèle ou une capacité",
+        "Select a model to review and adjust its capabilities." => "Sélectionnez un modèle pour vérifier et ajuster ses capacités.",
+        "Search models or capabilities" => "Modèle ou capacité",
         "Cannot read the model catalog. Check the API base or add a manual model ID." => "Catalogue illisible. Vérifiez l’adresse de l’API ou ajoutez un identifiant manuellement.",
         "Refreshing…" => "Actualisation…",
         "Refresh failed. Showing the previous catalog." => "Échec de l’actualisation. Le catalogue précédent reste affiché.",
+        "Refresh failed. Try again." => "Échec de l’actualisation. Réessayez.",
+        "Direct provider catalog unavailable." => "Le catalogue du fournisseur est indisponible.",
+        "provider catalog returned no usable model" => "Le catalogue ne contient aucun modèle utilisable.",
+        "provider catalog request timed out" => "Le fournisseur a mis trop de temps à envoyer le catalogue.",
+        "provider catalog request failed: connection error" => "Impossible de se connecter au fournisseur pour charger le catalogue.",
+        "provider catalog request failed: transport error" => "La connexion a échoué pendant le chargement du catalogue.",
+        "provider catalog response was invalid" => "Le fournisseur a envoyé un catalogue invalide.",
+        "provider catalog request failed" => "Impossible de charger le catalogue du fournisseur.",
+        "provider configuration error: no provider endpoint is configured" => "Aucune adresse de fournisseur n’est configurée.",
+        "provider configuration error: KEPIK_BASE_URL is not a valid URL" => "KEPIK_BASE_URL ne contient pas une URL valide.",
+        "provider configuration error: KEPIK_BASE_URL must use http or https" => "KEPIK_BASE_URL doit utiliser HTTP ou HTTPS.",
+        "provider configuration error: KEPIK_BASE_URL must not embed credentials; set KEPIK_API_KEY instead" => "Retirez les identifiants de KEPIK_BASE_URL et définissez KEPIK_API_KEY.",
+        "provider configuration error: KEPIK_API_KEY contains control characters" => "KEPIK_API_KEY contient des caractères de contrôle.",
+        "provider configuration error: provider settings are invalid" => "Les paramètres du fournisseur sont invalides.",
         "Updates every minute while open" => "Actualisation chaque minute dans cette vue",
         "Not a text chat model" => "Sans conversation textuelle",
         "Manual ID" => "Identifiant ajouté",
@@ -88,7 +172,8 @@ pub(crate) fn french(label: &str) -> &str {
         "Embedding" => "Plongement vectoriel",
         "Decision" => "Décision",
         "Other" => "Autre",
-        "Provider capabilities · Kepik sends text only here." => "Capacités déclarées · Ici, Kepik envoie uniquement du texte.",
+        "Formats and limits" => "Formats et limites",
+        "The service reports no limits for this model." => "Le service n’indique aucune limite pour ce modèle.",
         "tokens" => "jetons",
         "Input formats" => "Formats d’entrée",
         "Output formats" => "Formats de sortie",
@@ -121,11 +206,14 @@ pub(crate) fn french(label: &str) -> &str {
         "Provider unavailable. Reopen Accounts & models." => "Fournisseur indisponible. Rouvrez Comptes et modèles.",
         "Choose a different provider name." => "Choisissez un autre nom pour ce fournisseur.",
         "Provider saved. Choose a model or add another key." => "Fournisseur enregistré. Choisissez un modèle ou ajoutez une autre clé.",
+        "Provider saved. The old model settings were removed." => "Fournisseur enregistré. Les anciens réglages de modèles ont été supprimés.",
+        "Provider saved. The old model settings could not be removed." => "Fournisseur enregistré. Les anciens réglages de modèles n’ont pas pu être supprimés.",
+        "Provider saved. The model settings could not be saved. Set them in model details." => "Fournisseur enregistré. Les réglages du modèle n’ont pas pu être enregistrés. Définissez-les dans les détails du modèle.",
+        "Install an external tool" => "Installer un outil externe",
         "Context window" => "Fenêtre de contexte",
         "Maximum input" => "Entrée maximale",
         "Maximum output" => "Sortie maximale",
-        "Vision" => "Vision",
-        "Reasoning" => "Raisonnement",
+        "Reasoning" => "Réflexion",
         "Streaming" => "Diffusion en continu",
         "Structured output" => "Sortie structurée",
         "Could not update this provider. Check the address, key and local vault." => "Impossible de mettre à jour ce fournisseur. Vérifiez l’adresse, la clé et le coffre local.",
@@ -138,7 +226,7 @@ pub(crate) fn french(label: &str) -> &str {
         "Edit" => "Modifier",
         "Find files" => "Rechercher des fichiers",
         "List files" => "Lister les fichiers",
-        "This connection only supports text. Choose a connection with tools to work on files." => "Cette connexion accepte uniquement du texte. Pour travailler sur les fichiers, choisissez une connexion avec des outils.",
+        "Choose a connection with file tools to open files or run commands in this folder." => "Pour ouvrir des fichiers ou exécuter des commandes dans ce dossier, choisissez une connexion avec des outils.",
         "An unfinished answer may disappear." => "La partie inachevée de la réponse risque de disparaître.",
         "Unfinished reply" => "Réponse inachevée",
         "The last reply may still be running in another window. Reload to check." => "La réponse est peut-être encore en cours dans une autre fenêtre. Actualisez pour vérifier.",
@@ -153,12 +241,21 @@ pub(crate) fn french(label: &str) -> &str {
         "Folder" => "Dossier",
         "Fonts and icons" => "Polices et icônes",
         "Wait for the reply or stop it before switching conversations." => "Pour changer de conversation, attendez la fin de la réponse ou arrêtez-la.",
+        "Wait for replies to finish before changing folders." => "Pour changer de dossier, attendez la fin des réponses.",
         "All chats" => "Toutes",
         "Conversation archived" => "Conversation archivée",
         "Undo" => "Annuler",
         "Some conversations could not be loaded." => "Certaines conversations n’ont pas pu être chargées.",
+        "This conversation is too large to open in full." => "Cette conversation est trop longue pour être ouverte en entier.",
         "The search is taking too long. Try again." => "La recherche prend trop de temps. Réessayez.",
         "No folder attached" => "Aucun dossier associé",
+        "No folder chosen" => "Aucun dossier choisi",
+        "A reply is running. Wait for it or stop it." => "Une réponse est en cours. Attendez la fin ou arrêtez-la.",
+        "Another conversation is still replying. Wait for it to finish." => "Une autre conversation répond encore. Attendez la fin.",
+        "Replies are still running. Wait for them to finish." => "Des réponses sont en cours. Attendez la fin.",
+        "Stop" => "Arrêter",
+        "Show" => "Voir",
+        "Search in messages" => "Rechercher dans les messages",
         "Clear search" => "Effacer la recherche",
         "More models" => "Autres modèles",
         "Key available" => "Clé disponible",
@@ -179,6 +276,16 @@ pub(crate) fn french(label: &str) -> &str {
         "Conversation title" => "Titre de la conversation",
         "Conversation options" => "Options de la conversation",
         "Copy conversation ID" => "Copier l’identifiant",
+        "Token usage" => "Consommation",
+        "No measurements available." => "Aucune mesure disponible.",
+        "Unavailable" => "Indisponible",
+        "Request attempts" => "Requêtes tentées",
+        "Input tokens" => "Jetons en entrée",
+        "Cached input" => "Dont en cache",
+        "Output tokens" => "Jetons en sortie",
+        "Totals update after each turn and include any context reviews and sub-agent requests." => "Les totaux de cette conversation sont actualisés à chaque tour. Ils incluent les éventuelles relectures du contexte et les requêtes des sous-agents.",
+        "Partial totals. Some requests have missing measurements." => "Totaux partiels. Certaines mesures manquent.",
+        "Cached tokens are part of the input. Your provider determines credit usage." => "Les jetons en cache sont inclus dans l’entrée. Le fournisseur calcule les crédits consommés.",
         "Clear the title to use the first message." => "Effacez le titre pour reprendre le premier message.",
         "Save" => "Enregistrer",
         "Cancel" => "Annuler",
@@ -201,6 +308,10 @@ pub(crate) fn french(label: &str) -> &str {
         "You" => "Vous",
         "Add a folder to this conversation" => "Associer un dossier à cette conversation",
         "Switch folders" => "Changer de dossier",
+        "Stop and switch" => "Arrêter et changer",
+        "Changing folders will stop replies in other conversations." => "Changer de dossier arrêtera les réponses en cours dans les autres conversations.",
+        "Another reply started. Kepik kept the current workspace open." => "Une autre réponse a commencé. Kepik a gardé l’espace de travail actuel ouvert.",
+        "Other replies are running. Settings that require a restart will apply at the next launch." => "Des réponses sont en cours ailleurs. Les réglages qui nécessitent un redémarrage s’appliqueront au prochain lancement.",
         "Reopen folder" => "Rouvrir le dossier",
         "Add this folder?" => "Ajouter ce dossier ?",
         "Switch folders?" => "Changer de dossier ?",
@@ -499,7 +610,7 @@ pub(crate) fn french(label: &str) -> &str {
         "Font unavailable. Using DM Sans." => "Police indisponible. Kepik utilise DM Sans.",
         "Forget local access. Revoke the key in OpenRouter." => "Supprimez l’accès local, puis révoquez la clé dans OpenRouter.",
         "Forget saved key" => "Supprimer la clé enregistrée",
-        "Gemini API (text)" => "API Gemini (texte)",
+        "Gemini API (text)" => "API Gemini (sans outils)",
         "Gemini API" => "API Gemini",
         "Incomplete session snapshot." => "Les données de la session sont incomplètes.",
         "Insert a file reference" => "Insérer une référence à un fichier",
@@ -552,6 +663,7 @@ pub(crate) fn french(label: &str) -> &str {
         "Reload" => "Actualiser",
         "Remove access on this device" => "Supprimer l’accès sur cet appareil",
         "Reset preferences" => "Réinitialiser les préférences",
+        "Reset" => "Réinitialiser",
         "Reset zoom" => "Réinitialiser le zoom",
         "Restore" => "Restaurer",
         "Review project access" => "Vérifier les accès au projet",
@@ -583,10 +695,37 @@ pub(crate) fn french(label: &str) -> &str {
         "Your next message will share conversation context with this provider." => "Au prochain envoi, le contexte de la conversation sera partagé avec ce fournisseur.",
         "Steps per turn" => "Étapes par réponse",
         "Stop this turn" => "Arrêter la réponse",
+        "Stop entire reply" => "Arrêter toute la réponse",
+        "Includes the main reply and all running sub-agents." => "L’arrêt concerne la réponse principale et tous les sous-agents actifs.",
+        "Back to conversation" => "Retour à la conversation",
+        "Back to parent sub-agent" => "Retour au sous-agent parent",
+        "Read-only view" => "Vue en lecture seule",
+        "Agent can edit files" => "Le sous-agent peut modifier les fichiers",
+        "Agent has read-only file access" => "Le sous-agent peut uniquement lire les fichiers",
+        "Last tool" => "Dernier outil",
+        "Messages go to the main conversation." => "Les messages vont à la conversation principale.",
+        "Could not load sub-agent messages." => "Impossible de charger les messages du sous-agent.",
+        "Reload messages" => "Recharger les messages",
         "Stopped" => "Arrêté",
         "Stopping…" => "Arrêt…",
         "Sub-agent" => "Sous-agent",
-        "spawn" => "Sous-agent",
+        "Message between agents" => "Message entre agents",
+        "External tool" => "Outil externe",
+        "Search external tools" => "Rechercher des outils externes",
+        "Background command" => "Commande en arrière-plan",
+        "Read a web page" => "Lire une page web",
+        "Use the computer" => "Utiliser l’ordinateur",
+        "Question" => "Question",
+        "Reports received" => "Rapports reçus",
+        "Reports received:" => "Rapports reçus :",
+        "Still running:" => "Encore en cours :",
+        "Also finished:" => "Aussi terminés :",
+        "No new report." => "Aucun nouveau rapport.",
+        "The wait ended early because you wrote a message." => "L’attente s’est arrêtée plus tôt car vous avez écrit un message.",
+        "The time limit of this wait was reached." => "La durée maximale de cette attente est atteinte.",
+        "These reports cannot be shown here. Copy the receipt to read them." => "Impossible d’afficher ces rapports ici. Copiez le reçu pour les lire.",
+        "Wait for reports" => "Attendre les rapports",
+        "All sub-agents" => "Tous les sous-agents",
         "Show sub-agents" => "Afficher les sous-agents",
         "Try again" => "Réessayer",
         "Full assignment" => "Consigne complète",
@@ -605,7 +744,12 @@ pub(crate) fn french(label: &str) -> &str {
         "The issue page is prefilled in your browser. Nothing was sent." => "La page de signalement est préremplie dans votre navigateur. Rien n’a été envoyé.",
         "The daemon returned no usable issue link." => "Le service n’a renvoyé aucun lien de signalement utilisable.",
         "Open a conversation before reporting a problem." => "Ouvrez une conversation avant de signaler un problème.",
-        "The selected connection only supports text." => "Cette connexion accepte uniquement du texte.",
+        "This connection cannot use file tools or run commands." => "Cette connexion ne peut ni ouvrir de fichiers locaux ni exécuter de commandes.",
+        "Path only" => "Chemin seul",
+        "No file tools" => "Sans accès au fichier",
+        "This connection receives the folder path but cannot browse its contents." => "Cette connexion reçoit le chemin du dossier mais ne peut pas en parcourir le contenu.",
+        "This connection cannot open the file. The message may include a text excerpt." => "Cette connexion ne peut pas ouvrir le fichier. Le message peut inclure un extrait de texte.",
+        "Some images did not fit. Send fewer at once." => "Faute de place, certaines images n’ont pas été transmises. Envoyez-en moins à la fois.",
         "This session is view-only. Start a new conversation to send a message." => "Cette session est en lecture seule. Démarrez une nouvelle conversation pour envoyer un message.",
         "Review the interrupted turn before sending another message." => "Vérifiez la réponse interrompue avant d’envoyer un autre message.",
         "This session needs review. Open it in the terminal and run /recover before continuing." => "Cette session nécessite une vérification. Ouvrez-la dans le terminal et lancez /recover avant de continuer.",
@@ -634,11 +778,11 @@ pub(crate) fn french(label: &str) -> &str {
         "Kepik stopped to avoid looping without progress. Clarify the next step or try a different approach." => "Kepik s'est arrêté pour éviter de tourner en rond sans progrès. Précisez la suite ou changez d'approche.",
         "Kepik stopped after repeating the same error ({}). Fix the blocker or guide the next step." => "Kepik s'est arrêté après avoir répété la même erreur ({}). Corrigez le blocage ou indiquez la suite.",
         "Turn limit reached" => "Limite du tour atteinte",
-        "The provider timed out (HTTP 524). Kepik will retry automatically. You can stop at any time." => "Le fournisseur a mis trop de temps à répondre (HTTP 524). Kepik réessaie automatiquement. Cliquez sur « Arrêter » pour annuler.",
+        "The provider timed out (HTTP 524). Kepik will retry automatically. You can stop at any time."
+        | "The service is slow to answer. Kepik will retry automatically. You can stop at any time." => "Le service tarde à répondre. Kepik réessaie automatiquement. Cliquez sur « Arrêter » pour annuler.",
         "Untitled conversation" => "Conversation sans titre",
         "Unverified" => "Non vérifié",
         "Kepik could not verify the reported result. Check it before relying on it." => "Kepik n’a pas pu confirmer le résultat annoncé. Vérifiez-le avant de vous y fier.",
-        "Updates were lost. Reconnect to load the latest session state." => "Des mises à jour ont été perdues. Reconnectez-vous pour récupérer le dernier état de la session.",
         "Using ChatGPT plan" => "Abonnement ChatGPT actif",
         "Waiting for Kepik" => "En attente de Kepik",
         "Waiting for Kepik…" => "En attente de Kepik…",
@@ -649,60 +793,116 @@ pub(crate) fn french(label: &str) -> &str {
         "tool calls" => "appels d’outil",
         "model request" => "requête au modèle",
         "model requests" => "requêtes au modèle",
-        "Retry number" => "Relance n°",
-        "Wait time" => "Délai de",
+        "Service busy, trying again in {} s" => "Service surchargé, nouvel essai dans {} s",
+        "Too many requests, trying again in {} s" => "Trop de demandes, nouvel essai dans {} s",
+        "No connection, trying again in {} s" => "Connexion coupée, nouvel essai dans {} s",
+        "The service is slow to answer, trying again in {} s" => "Le service tarde à répondre, nouvel essai dans {} s",
+        "attempt" => "essai",
         "Waiting for model" => "En attente du modèle",
         "Partial output" => "Résultat partiel",
         "No text reply was recorded." => "Aucune réponse textuelle enregistrée.",
         "Working…" => "En cours…",
+        "Add without stopping…" => "Précisez sans interrompre…",
         "Add instructions without stopping…" => "Précisez la demande sans arrêter la réponse…",
         "Send without stopping" => "Envoyer sans interrompre",
         "Queued" => "En attente",
+        "Not sent" => "Non envoyé",
+        "Follow-ups" => "Messages de suivi",
+        "Restore draft" => "Restaurer le brouillon",
+        "Follow-up was not sent. Review your draft and try again." => "Message non envoyé. Vérifiez le brouillon et réessayez.",
+        "Finish your current draft before restoring this message." => "Terminez votre brouillon avant de restaurer ce message.",
+        "Cannot restore this message with its attachments." => "Impossible de restaurer ce message avec ses pièces jointes.",
         "Remove queued message" => "Retirer le message en attente",
         "Sending follow-up…" => "Envoi en cours…",
         "Your Windows profile protects saved keys. If encryption is unavailable, the key stays in memory for this session." => "Votre profil Windows protège les clés enregistrées. Si le chiffrement est indisponible, la clé reste en mémoire pour cette session uniquement.",
         "Zoom in" => "Agrandir",
         "Zoom out" => "Réduire",
         "Add a connection to choose a model." => "Ajoutez une connexion pour choisir un modèle.",
-        "Add connection" => "Ajouter une connexion",
+        "Add connection" => "Nouvelle connexion",
         "After the included quota, MiniMax may use your remaining credits." => "Après épuisement du forfait, MiniMax peut utiliser vos crédits restants.",
         "All" => "Tous",
         "Already used" => "Déjà utilisé",
         "Animate incoming text" => "Animer le texte reçu",
-        "Applies to this conversation. Higher levels may increase time and cost." => "Pour cette conversation. Un effort plus élevé peut augmenter le délai et le coût.",
+        "Applies to this conversation. Higher levels may increase time and cost." => "Pour cette conversation. Un niveau plus élevé peut augmenter le délai et le coût.",
         "Choose a model to start a conversation first." => "Choisissez d’abord un modèle pour ouvrir une conversation.",
         "Choose your own key combinations" => "Personnalisez les combinaisons de touches",
         "Composer" => "Saisie",
         "Confirm reset" => "Confirmer la réinitialisation",
+        "Confirm" => "Confirmer",
         "Connected" => "Connectés",
         "Conversation" => "Conversation",
         "Disabled while reduced motion is on." => "Désactivé quand les animations sont réduites.",
         "Edit shortcuts" => "Modifier les raccourcis",
+        "Shortcuts" => "Raccourcis",
         "Expand tool details" => "Déplier les détails des outils",
         "Find a shortcut" => "Rechercher un raccourci",
         "Folder, tool details and step limit" => "Dossier, détails des outils et limite d’étapes",
         "In the expanded editor, Enter always adds a line." => "Dans l’éditeur agrandi, Entrée ajoute toujours une ligne.",
         "Language, theme, text and motion" => "Langue, thème, texte et animations",
         "Manage plan" => "Gérer l’abonnement",
-        "Only shown when the provider shares a summary." => "Visible uniquement si le fournisseur transmet un résumé.",
+        "Only shown when the provider shares it." => "Visible uniquement si le fournisseur la transmet.",
         "Plan key" => "Clé d’abonnement",
         "Plans" => "Forfaits",
         "Press a shortcut or Esc to cancel." => "Tapez un raccourci ou Échap pour annuler.",
         "Preview" => "Aperçu",
         "Project and tools" => "Projet et outils",
         "Quick settings" => "Réglages rapides",
-        "Reasoning effort" => "Effort de raisonnement",
-        "Reasoning summary" => "Résumé du raisonnement",
+        "Reasoning summary" => "Résumé de la réflexion",
+        "Reasoned for" => "A réfléchi",
         "Replies" => "Réponses",
         "Reset shortcuts" => "Réinitialiser les raccourcis",
         "Select a shortcut to change it. Use Ctrl with a letter, optionally Shift, or F2 to F9." => "Cliquez sur un raccourci puis tapez Ctrl avec une lettre, avec ou sans Maj, ou une touche de F2 à F9.",
-        "Sending, streaming and reasoning" => "Envoi, affichage progressif et raisonnement",
+        "Sending, streaming and reasoning" => "Envoi, affichage progressif et réflexion",
         "Show path on welcome screen" => "Afficher le chemin sur l’accueil",
-        "Show reasoning summaries" => "Afficher les résumés du raisonnement",
+        "Show reasoning" => "Afficher la réflexion",
+        "Automatic" => "Automatique",
+        "No reasoning" => "Sans réflexion",
+        "Minimal" => "Minimal",
+        "On" => "Activé",
+        "Decided by the model" => "Au choix du modèle",
+        "The connection determines which reasoning levels are available." => "Cette connexion détermine les niveaux de réflexion disponibles.",
+        "Standard levels" => "Niveaux standard",
+        "If this field cannot send your levels, changing it resets the levels to Auto." => "Si le champ choisi ne peut pas transmettre vos niveaux, ils repasseront en mode Auto.",
+        "Levels verified for this connection." => "Niveaux vérifiés pour cette connexion.",
+        "Levels listed by the service." => "Niveaux indiqués par le service.",
+        "The service lists no levels. These are the standard ones." => "Le service n’indique aucun niveau. Voici les niveaux standard.",
+        "Levels set by you." => "Niveaux définis par vous.",
+        "The service lists no reasoning level for this model." => "Le service n’indique aucun niveau de réflexion pour ce modèle.",
+        "Set reasoning levels…" => "Définir les niveaux…",
+        "What this model accepts" => "Ce que ce modèle accepte",
+        "Yes lets Kepik try a feature. The service must still support it." => "« Oui » permet à Kepik d’essayer cette fonction. Le service doit aussi la prendre en charge.",
+        "Images" => "Images",
+        "PDF files" => "Fichiers PDF",
+        "service:" => "service :",
+        "yes" => "oui",
+        "no" => "non",
+        "Set by you" => "Défini par vous",
+        "Reported by the service" => "Indiqué par le service",
+        "Not reported" => "Non indiqué",
+        "Reasoning levels" => "Niveaux de réflexion",
+        "Set Reasoning to Yes to choose its levels." => "Choisissez « Oui » pour Réflexion afin de définir ses niveaux.",
+        "Request field for the reasoning level" => "Champ de requête du niveau de réflexion",
+        "Change this only if the service documents another field." => "À modifier seulement si la documentation du service indique un autre champ.",
+        "Change capabilities" => "Modifier les capacités",
+        "Reset to Auto" => "Tout remettre sur Auto",
+        "Could not save this choice. Try again." => "Impossible d’enregistrer ce choix. Réessayez.",
+        "You said this model cannot read images, so they will be refused." => "Vous avez indiqué que ce modèle ne lit pas les images. Elles seront refusées.",
+        "This connection cannot send images." => "Cette connexion ne peut pas envoyer d’images.",
+        "The service says this model cannot read images." => "Selon le service, ce modèle ne lit pas les images.",
+        "Name and size only" => "Nom et taille seulement",
+        "The message carries the name and size of this file, not its content." => "Le message contient le nom et la taille de ce fichier, pas son contenu.",
+        "Always open" => "Toujours dépliée",
+        "Always folded" => "Toujours repliée",
+        "Automatic opens the reasoning while the model thinks and folds it when the answer or a tool starts. A block you fold or unfold yourself stays that way." => "En mode automatique, la réflexion s’ouvre pendant que le modèle réfléchit, puis se replie quand la réponse ou un outil démarre. Un bloc que vous dépliez ou repliez vous-même reste dans cet état.",
+        "Long conversations" => "Conversations longues",
+        "Summarize earlier messages with the model" => "Résumer les anciens messages avec le modèle",
+        "Writing and checking a summary may use extra requests to the active model. Your history stays available. If this fails or is turned off, Kepik shortens the context locally." => "Kepik peut envoyer des requêtes supplémentaires au modèle actif pour rédiger et relire le résumé. L’historique reste disponible. En cas d’échec ou si l’option est désactivée, Kepik réduit le contexte localement.",
+        "Return to a standard chat to change this setting." => "Revenez à une conversation sans droits d’administration pour modifier ce réglage.",
+        "Wait for current requests to finish to change this setting." => "Attendez la fin des requêtes en cours pour modifier ce réglage.",
         "Show shortcut hints" => "Afficher les astuces de saisie",
         "Subscriptions, keys and providers" => "Abonnements, clés et fournisseurs",
         "The quick brown fox jumps over the lazy dog." => "Un hérisson apparaît à l’orée de la forêt.",
-        "This connection has no adjustable reasoning level for this model." => "Cette connexion ne permet pas de régler l’effort de ce modèle.",
+        "This connection has no adjustable reasoning level for this model." => "Cette connexion ne permet pas de régler la réflexion de ce modèle.",
         "Tools" => "Outils",
         "Unsupported here. Remove saved access." => "Non pris en charge. Supprimez la clé enregistrée.",
         "Use the dedicated plan key. Check your plan’s overage settings before use." => "Utilisez la clé du forfait. Vérifiez les frais de dépassement avant utilisation.",
@@ -710,21 +910,46 @@ pub(crate) fn french(label: &str) -> &str {
         "Low" => "Faible",
         "Medium" => "Moyen",
         "High" => "Élevé",
-        "Very high" => "Très élevé",
+        "Very high" => "Très élevée",
         "Maximum" => "Maximum",
-        "Model controlled" => "Géré par le modèle",
         "Shift" => "Maj",
         "The model stopped without a recognized error code. You can continue in this conversation." => "La réponse s’est interrompue sans code d’erreur reconnu. Vous pouvez reprendre dans cette conversation.",
         "The service is temporarily unavailable. Continue here in a moment." => "Le service est temporairement indisponible. Reprenez ici dans un instant.",
-        "Too many requests. Wait a little before continuing here." => "Trop de requêtes. Patientez un instant avant de reprendre ici.",
+        "Too many requests. Wait a little before continuing here." => "Trop de demandes. Patientez un instant avant de reprendre ici.",
         "Usage limit reached. Check the active account's usage before continuing." => "Limite d’utilisation atteinte. Vérifiez la consommation du compte actif avant de reprendre.",
         "The model's context is full. Shorten the input or choose a model with a larger context." => "Le contexte du modèle est plein. Raccourcissez votre message ou choisissez un modèle avec plus de contexte.",
         "The response reached its length limit. Ask the model to continue here." => "La réponse a atteint sa longueur maximale. Demandez au modèle de continuer ici.",
         "The model could not reuse its previous state. Continue with a new message here." => "Le modèle n’a pas pu réutiliser son état précédent. Reprenez avec un nouveau message ici.",
         "This model is unavailable for the active account. Check the selected model." => "Ce modèle est indisponible pour le compte actif. Vérifiez le modèle sélectionné.",
-        "The service denied access. Check the active account and its permissions." => "Le service a refusé l’accès. Vérifiez le compte actif et ses autorisations.",
+        "The service denied access. Check your key or the active account." => "Le service a refusé l’accès. Vérifiez votre clé ou le compte actif.",
         "The service rejected this request. Check the model and its options." => "Le service a rejeté cette demande. Vérifiez le modèle et ses options.",
         "The service stopped this response because of a content filter." => "Le filtre de contenu du service a interrompu la réponse.",
+        "Kepik lost its connection to the service. Check your connection, then continue here." => "Kepik a perdu la connexion au service. Vérifiez votre connexion, puis reprenez ici.",
+        "The service stopped answering. Continue here to try again." => "Le service ne répond plus. Reprenez ici pour réessayer.",
+        "This connection is not set up correctly. Check its address and key in the settings." => "Cette connexion est mal configurée. Vérifiez son adresse et sa clé dans les paramètres.",
+        "The service returned an error. Continue here to try again." => "Le service a renvoyé une erreur. Reprenez ici pour réessayer.",
+        "Cannot send empty media. Remove the empty attachment." => "Une pièce jointe est vide. Retirez-la pour envoyer le message.",
+        "A turn allows up to six images of 8 MiB each." => "Un message peut contenir jusqu’à six images de 8 Mio chacune.",
+        "Combined media exceeds 48 MiB for one turn." => "Les pièces jointes dépassent 48 Mio au total. Retirez-en une partie.",
+        "Attachment storage is unavailable." => "Le dossier des pièces jointes est inaccessible.",
+        "Attachment not found." => "Pièce jointe introuvable. Ajoutez-la de nouveau.",
+        "Images are disabled for this model. Change the model settings or remove the image." => "Les images sont désactivées pour ce modèle. Modifiez ses réglages ou retirez l’image.",
+        "Cannot change effort during a turn." => "Attendez la fin de la réponse pour changer le niveau de réflexion.",
+        "Finish session recovery before changing effort." => "Vérifiez d’abord la réponse interrompue, puis changez le niveau de réflexion.",
+        "This effort is not supported by the session model and provider." => "Ce niveau de réflexion n’est pas disponible pour ce modèle.",
+        "Finish or review the current turn first." => "Terminez ou vérifiez d’abord la réponse en cours.",
+        "Finish the current turn before branching." => "Attendez la fin de la réponse pour créer une branche.",
+        "Continuation needs a stopped turn and no new text." => "Seule une réponse arrêtée peut être reprise, sans nouveau message.",
+        "Set OPENAI_API_KEY before launching Kepik." => "Définissez OPENAI_API_KEY avant de lancer Kepik.",
+        "Set GEMINI_API_KEY before launching Kepik." => "Définissez GEMINI_API_KEY avant de lancer Kepik.",
+        "Set ANTHROPIC_API_KEY before launching Kepik." => "Définissez ANTHROPIC_API_KEY avant de lancer Kepik.",
+        "OpenAI is unavailable. Check your connection and try again." => "OpenAI est injoignable. Vérifiez votre connexion et réessayez.",
+        "Invalid sign-in callback. Start sign-in again." => "La connexion n’a pas abouti. Recommencez.",
+        "ChatGPT plan usage was not granted. Check account eligibility and consent." => "L’accès à l’abonnement ChatGPT n’a pas été accordé. Vérifiez que le compte y a droit et que vous avez donné votre accord.",
+        "ChatGPT authorization expired or was rejected. Sign in again." => "L’accès à ChatGPT a expiré ou a été refusé. Reconnectez-vous.",
+        "Conversation library unavailable." => "La liste des conversations est indisponible.",
+        "Choose at least one reasoning level." => "Choisissez au moins un niveau de réflexion.",
+        "Conversation search is busy. Try again." => "Une recherche est déjà en cours. Réessayez.",
         "More actions" => "Plus d’actions",
         "Force a response (override a refusal)" => "Forcer une réponse (outrepasser un refus)",
         "Force with an operator note…" => "Forcer avec une note de l’opérateur…",
@@ -739,6 +964,28 @@ pub(crate) fn french(label: &str) -> &str {
         "Permissions" => "Permissions",
         "Ask" => "Demander",
         "Auto" => "Auto",
+        "The local engine stopped. Reconnect to continue." => "Moteur local arrêté. Reconnectez-vous.",
+        "The connection to Kepik was interrupted. Try again." => "La connexion à Kepik a été interrompue. Réessayez.",
+        "Your request was not sent during reconnection. Try again." => "Demande non envoyée pendant la reconnexion. Réessayez.",
+        "Invalid reply from Kepik. Check that the desktop and daemon are from the same build." => "Réponse de Kepik invalide. Vérifiez que l’application et le moteur utilisent la même version.",
+        "Could not start the desktop worker." => "Impossible de démarrer le service de l’application.",
+        "Administrator mode requires Windows." => "Le mode Admin nécessite Windows.",
+        "Expected RPC parameters." => "Les paramètres de la requête sont manquants ou invalides.",
+        "Request ID limit reached. Reopen the conversation." => "Limite d’identifiants de requête atteinte. Rouvrez la conversation.",
+        "Kepik is busy. This request was not sent." => "Kepik est occupé. La demande n’a pas été envoyée.",
+        "Cannot open this project. Choose an accessible folder." => "Impossible d’ouvrir ce projet. Choisissez un dossier accessible.",
+        "The selected folder changed. Choose it again." => "Le dossier choisi a changé. Sélectionnez-le à nouveau.",
+        "Choose a project folder with a valid name." => "Choisissez un dossier de projet dont le nom est valide.",
+        "Could not locate the desktop executable." => "Impossible de trouver le fichier exécutable de l’application.",
+        "Cannot start kepik-daemon. Install it next to kepik-desktop." => "Impossible de démarrer kepik-daemon. Installez-le dans le même dossier que kepik-desktop.",
+        "Missing daemon startup pipe." => "Le canal de démarrage du moteur est indisponible.",
+        "Missing daemon lifetime pipe." => "Le canal de contrôle du moteur est indisponible.",
+        "Kepik stopped. Check the state directory and provider configuration." => "Kepik s’est arrêté. Vérifiez le dossier de données et la configuration du fournisseur.",
+        "Kepik startup timed out. Check that the daemon is up to date." => "Le délai de démarrage de Kepik a expiré. Vérifiez que le moteur est à jour.",
+        "Kepik could not start a chat. Check the installed daemon version." => "Impossible de démarrer la conversation. Vérifiez la version du moteur installé.",
+        "Check the daemon version and choose a folder separate from Kepik's state." => "Vérifiez la version du moteur et choisissez un dossier distinct du dossier de données de Kepik.",
+        "Could not connect to the local daemon." => "Impossible de se connecter au moteur local.",
+        "No reply from the engine. Reconnect to continue." => "Le moteur ne répond pas. Reconnectez-vous.",
         "Windows administrator" => "Droits administrateur Windows",
         "Windows could not read the administrator process ID." => "Windows n’a pas pu identifier le processus administrateur.",
         "The administrator daemon did not stop in time." => "Le moteur administrateur n’a pas pu s’arrêter à temps.",
@@ -746,10 +993,13 @@ pub(crate) fn french(label: &str) -> &str {
         "Administrator mode requires Windows host commands for this project." => "Le mode Admin nécessite l’exécution des commandes Windows dans ce projet.",
         "Admin" => "Admin",
         "Change permissions" => "Modifier les permissions",
+        "Check access" => "Vérifier l’accès",
+        "Choose an access mode again before sending." => "Resélectionnez un mode d’accès avant l’envoi.",
         "Collapse permissions" => "Replier les permissions",
         "Request Windows administrator access for this chat" => "Demander les droits administrateur Windows pour cette conversation",
         "Windows administrator access is active for this chat" => "Les droits administrateur Windows sont actifs pour cette conversation",
         "Could not confirm the new defaults. This chat still has Admin access." => "Impossible de confirmer les nouveaux réglages par défaut. Cette conversation garde ses droits admin.",
+        "Could not confirm the new defaults. This chat keeps the access you chose." => "Impossible de confirmer les nouveaux réglages par défaut. Cette conversation garde l’accès que vous avez choisi.",
         "These defaults apply outside Admin. This chat keeps its current access." => "Ces réglages s’appliquent hors du mode Admin. Cette conversation garde ses droits actuels.",
         "Admin on send" => "Admin à l’envoi",
         "Admin can change protected files and system settings for all users. Only use it in trusted chats." => "Le mode Admin peut modifier les fichiers protégés et les paramètres de tous les utilisateurs. Réservez-le aux conversations de confiance.",
@@ -764,7 +1014,8 @@ pub(crate) fn french(label: &str) -> &str {
         "Windows will ask for consent on the first send in each new chat. Kepik will skip this warning. Choose a standard mode before sending to skip the Windows prompt." => "Windows demandera votre accord au premier envoi de chaque nouvelle conversation. Kepik ne répétera pas cet avertissement. Choisissez un mode standard avant l’envoi pour éviter la demande de Windows.",
         "This request does not belong to the active administrator chat." => "Cette demande ne concerne pas la conversation active en mode Admin.",
         "Only the daemon for this chat will change. Switching chats ends administrator access. No failed command will be replayed." => "Seul le moteur de cette conversation va changer. Les droits administrateur prennent fin quand vous changez de conversation. Aucune commande en échec ne sera relancée.",
-        "Admin gives this chat full access with Windows administrator rights. A mistake can delete files, change security settings or stop Windows from starting. Use it only with trusted content." => "Admin donne à cette conversation l’accès complet avec les droits administrateur Windows. Une erreur peut supprimer des fichiers, modifier la sécurité du PC ou empêcher Windows de démarrer. Réservez ce mode aux contenus de confiance.",
+        "Admin includes Full access. A mistake can delete files, change security settings or stop Windows from starting. Use Admin only with trusted content." => "Le mode Admin inclut l’accès complet. Une erreur peut supprimer des fichiers, modifier la sécurité du PC ou empêcher Windows de démarrer. Réservez ce mode aux contenus de confiance.",
+        "Commands run directly on Windows as administrator. They can read or change private files outside the project. Kepik’s file tools still restrict access to its internal data." => "Les commandes s’exécutent directement sous Windows avec les droits administrateur. Elles peuvent lire ou modifier des fichiers privés hors du projet. Les outils de fichiers de Kepik limitent l’accès à ses données internes.",
         "Use for new chats" => "Activer pour les nouvelles conversations",
         "Authorize and send" => "Autoriser et envoyer",
         "Continue to Windows" => "Continuer avec Windows",
@@ -772,13 +1023,13 @@ pub(crate) fn french(label: &str) -> &str {
         "Full" => "Complet",
         "Ask before changing project files. Commands are off." => "Kepik demande votre accord avant de modifier les fichiers du projet. Les commandes sont désactivées.",
         "Allow project edits and sandboxed commands. Some actions still need approval." => "Kepik peut modifier le projet et exécuter des commandes dans le bac à sable. Certaines actions nécessitent votre accord.",
-        "Allow changes outside the project and network access. Commands run directly on Windows with your account’s current permissions. Kepik grants no administrator rights. High-risk actions still require approval." => "Kepik peut modifier des fichiers hors du projet et accéder au réseau. Les commandes s’exécutent directement sous Windows avec les droits actuels de votre compte. Kepik n’accorde aucun droit administrateur. Les actions à risque nécessitent toujours votre accord.",
-        "Allow file changes outside the project and network access. Commands stay in the project sandbox and use your existing permissions. High-risk actions still require approval." => "Kepik peut modifier des fichiers hors du projet et accéder au réseau. Les commandes restent dans le bac à sable du projet et conservent les droits de votre compte. Les actions à risque nécessitent toujours votre accord.",
+        "Commands run directly on Windows with your account’s current permissions. They can use the network and read or change private files outside the project. Kepik grants no administrator rights. Its file tools still restrict access to its internal data. High-risk actions still require approval." => "Les commandes s’exécutent directement sous Windows avec les droits actuels de votre compte. Elles peuvent utiliser le réseau et lire ou modifier des fichiers privés hors du projet. Kepik n’accorde aucun droit administrateur. Ses outils de fichiers limitent l’accès à ses données internes. Les actions à risque nécessitent toujours votre accord.",
+        "Kepik’s file tools can change private files outside the project. They still restrict access to Kepik’s internal data. Commands stay in the project sandbox with network access. High-risk actions still require approval." => "Les outils de fichiers de Kepik peuvent modifier des fichiers privés hors du projet. Ils limitent l’accès aux données internes de Kepik. Les commandes restent dans le bac à sable du projet avec accès au réseau. Les actions à risque nécessitent toujours votre accord.",
         "Applies to chats that use the default. Choose a different mode in the composer for one chat." => "Ce mode s’applique par défaut. Pour le changer dans une seule conversation, utilisez le sélecteur sous le message.",
         "This chat" => "Cette conversation",
         "Windows account · Local folders · Full network" => "Compte Windows · Dossiers locaux · Réseau complet",
         "Windows permissions unchanged" => "Droits Windows inchangés",
-        "Kepik could not confirm this access mode. Check permissions before sending." => "Kepik n’a pas pu confirmer ce mode d’accès. Vérifiez les autorisations avant l’envoi.",
+        "Kepik could not confirm this access mode. Check permissions before sending." => "Accès non confirmé. Vérifiez le mode.",
         "Advanced" => "Avancé",
         "Allow network access in Auto mode" => "Autoriser le réseau en mode Auto",
         "Allow reading files outside the project" => "Autoriser la lecture de fichiers hors du projet",
@@ -815,12 +1066,15 @@ pub(crate) fn french(label: &str) -> &str {
         "Changes apply to this window and future chats on this device." => "Ces réglages s’appliquent à cette fenêtre et aux prochaines conversations sur cet appareil.",
         "The model can read and change files in other local folders without asking. File contents may reach the provider." => "Le modèle peut lire et modifier des fichiers dans d’autres dossiers locaux sans confirmation. Leur contenu peut être transmis au fournisseur.",
         "Allow commands outside the project folder" => "Autoriser les commandes à accéder à d’autres dossiers",
-        "Commands start in the project and can change files in other local folders. Kepik state stays protected." => "Les commandes démarrent dans le projet et peuvent modifier des fichiers dans d’autres dossiers locaux. Les données internes de Kepik restent protégées.",
+        "Commands start in the project and run directly on Windows with your account’s permissions. They can read or change private files elsewhere. Kepik’s file tools still restrict access to its internal data." => "Les commandes démarrent dans le projet et s’exécutent directement sous Windows avec les droits de votre compte. Elles peuvent lire ou modifier des fichiers privés ailleurs. Les outils de fichiers de Kepik limitent l’accès à ses données internes.",
+        "Windows MXC runs commands in a sandbox that can read or change private files in permitted folders outside the project." => "Le bac à sable Windows MXC permet aux commandes de lire ou de modifier des fichiers privés dans les dossiers autorisés hors du projet.",
         "File tools can use other folders. Commands stay in the project." => "Les outils de fichiers ont accès à d’autres dossiers. Les commandes restent limitées au projet.",
         "Select Whole PC to allow commands outside the project." => "Choisissez « Tout le PC » pour autoriser les commandes à accéder à d’autres dossiers.",
         "On this platform, commands stay in the project." => "Sur ce système, les commandes restent limitées au projet.",
         "Disconnected. Access is unconfirmed." => "Connexion interrompue. Droits non confirmés.",
         "Wait for the current operation to finish before changing access." => "Attendez la fin de l’opération en cours pour modifier les accès.",
+        "Wait for the reply in “{}” to finish before changing access." => "Attendez la fin de la réponse dans « {} » pour modifier les accès.",
+        "Remove the queued message before changing access." => "Retirez le message en attente pour modifier les accès.",
         "Checking access with Kepik…" => "Vérification des accès en cours…",
         "Read only" => "Lecture seule",
         "Project folder" => "Dossier du projet",
@@ -829,6 +1083,11 @@ pub(crate) fn french(label: &str) -> &str {
         "The model can read and change files in this project, and run commands in the project sandbox." => "Le modèle peut lire et modifier les fichiers de ce projet, et lancer des commandes dans le bac à sable du projet.",
         "Allow commands full network access" => "Autoriser les commandes à accéder à tout le réseau",
         "Allow sub-agents" => "Autoriser les sous-agents",
+        "The model can delegate independent tasks. This may cost more. Start a message with /solo to skip delegation for one turn." => "Le modèle peut déléguer des tâches indépendantes, ce qui peut coûter plus cher. Commencez un message par /solo pour qu’il travaille seul sur cette demande.",
+        "Sub-agents are off in read-only projects." => "Les sous-agents sont désactivés dans les projets en lecture seule.",
+        "Sub-agents are off in Admin mode. This choice applies to standard chats." => "Les sous-agents sont désactivés en mode Admin. Ce choix concerne les conversations standard.",
+        "Currently off. Saved as on for the next launch." => "Désactivés pour le moment. Ils seront activés au prochain lancement.",
+        "Currently on. Saved as off for the next launch." => "Activés pour le moment. Ils seront désactivés au prochain lancement.",
         "Context spine (advanced)" => "Gestion du contexte (avancé)",
         "Critical diff reviewer (large changes)" => "Relecteur critique (gros changements)",
         "Reviews large or uncertain changes. Extra model calls may incur charges." => "Relit les changements importants ou incertains. Les appels supplémentaires au modèle peuvent être facturés.",
@@ -852,6 +1111,9 @@ pub(crate) fn french(label: &str) -> &str {
         "available" => "disponible",
         "unavailable" => "indisponible",
         "Enter an API base URL to preview its models." => "Saisissez l’URL de base de l’API pour prévisualiser ses modèles.",
+        "The connection was interrupted. Enter the key again to continue." => "La connexion a été interrompue. Saisissez à nouveau la clé pour continuer.",
+        "The connection was interrupted. This provider may already be saved. Check the list before saving it again." => "La connexion a été interrompue. Ce fournisseur est peut-être déjà enregistré. Vérifiez la liste avant de l’enregistrer à nouveau.",
+        "The connection was interrupted. Preview the models again." => "La connexion a été interrompue. Affichez à nouveau les modèles.",
         "A connection request is still in progress. Try again in a moment." => "Une demande de connexion est encore en cours. Réessayez dans un instant.",
         "Increase steps" => "Augmenter les étapes",
         "Decrease steps" => "Réduire les étapes",
@@ -895,6 +1157,169 @@ mod tests {
     use super::*;
 
     #[test]
+    fn omitted_input_media_labels_distinguish_one_some_and_all_images() {
+        for (omitted, total, en, fr) in [
+            (
+                1,
+                1,
+                "This image did not fit. Try a model with a larger context window.",
+                "Cette image n’a pas été envoyée. Essayez un modèle avec un contexte plus large.",
+            ),
+            (
+                1,
+                4,
+                "The first of 4 images was not sent. Send it separately.",
+                "La première des 4 images n’a pas été envoyée. Envoyez-la séparément.",
+            ),
+            (
+                2,
+                4,
+                "The first 2 of 4 images were not sent. Send them separately.",
+                "Les 2 premières images sur 4 n’ont pas été envoyées. Envoyez-les séparément.",
+            ),
+            (
+                4,
+                4,
+                "None of the 4 images were sent. Send them separately.",
+                "Aucune des 4 images n’a été envoyée. Envoyez-les séparément.",
+            ),
+        ] {
+            let counts = InputImageOmission { omitted, total };
+            assert_eq!(image_omission_text(counts, false), en);
+            assert_eq!(image_omission_text(counts, true), fr);
+        }
+        let fallback = "Some images did not fit. Send fewer at once.";
+        assert_ne!(french(fallback), fallback);
+    }
+
+    #[test]
+    fn picker_localizes_catalog_details_and_keeps_unknown_diagnostics() {
+        let http = "provider catalog request failed: HTTP 503";
+        assert_eq!(catalog_text(http, false), http);
+        assert_eq!(
+            catalog_text(http, true),
+            "Échec du chargement du catalogue (HTTP 503)."
+        );
+        let custom = "provider catalog request failed: HTTP 503 (fixture 41)";
+        assert_eq!(catalog_text(custom, true), custom);
+        assert_eq!(
+            catalog_text("Account changed. Load models again.", true),
+            "Le compte a changé. Rechargez les modèles."
+        );
+        let legacy = "Refresh failed. Showing the previous catalog.";
+        assert_eq!(
+            catalog_text(legacy, true),
+            "Échec de l’actualisation. Réessayez."
+        );
+        assert_eq!(catalog_text(legacy, false), "Refresh failed. Try again.");
+        for label in [
+            "Check access",
+            "Choose an access mode again before sending.",
+            "Direct provider catalog unavailable.",
+            "provider catalog request timed out",
+            "provider catalog response was invalid",
+        ] {
+            assert_ne!(catalog_text(label, true), label);
+        }
+    }
+
+    #[test]
+    fn french_transport_errors_preserve_unknown_diagnostics() {
+        for label in [
+            "The local engine stopped. Reconnect to continue.",
+            "The connection to Kepik was interrupted. Try again.",
+            "Invalid reply from Kepik. Check that the desktop and daemon are from the same build.",
+            "This conversation is too large to open in full.",
+            "The selected folder changed. Choose it again.",
+            "Kepik startup timed out. Check that the daemon is up to date.",
+            "No reply from the engine. Reconnect to continue.",
+            "Could not connect to the local daemon.",
+            "Kepik is busy. This request was not sent.",
+            "Administrator request cancelled. Your draft and permissions are unchanged.",
+            "Windows could not verify the administrator daemon for this account.",
+        ] {
+            assert_ne!(french(label), label);
+            let diagnostic = format!("{label} (fixture 41)");
+            assert_eq!(french(&diagnostic), diagnostic);
+        }
+    }
+
+    #[test]
+    fn service_errors_and_waits_are_in_french() {
+        for label in [
+            "The service denied access. Check your key or the active account.",
+            "This model is unavailable for the active account. Check the selected model.",
+            "The model's context is full. Shorten the input or choose a model with a larger context.",
+            "Too many requests. Wait a little before continuing here.",
+            "Usage limit reached. Check the active account's usage before continuing.",
+            "The service is temporarily unavailable. Continue here in a moment.",
+            "The service rejected this request. Check the model and its options.",
+            "Kepik lost its connection to the service. Check your connection, then continue here.",
+            "The service stopped answering. Continue here to try again.",
+            "This connection is not set up correctly. Check its address and key in the settings.",
+            "The service returned an error. Continue here to try again.",
+        ] {
+            assert_ne!(french(label), label, "missing French arm for {label:?}");
+        }
+        for (label, expected) in [
+            (
+                "Service busy, trying again in {} s",
+                "Service surchargé, nouvel essai dans {} s",
+            ),
+            (
+                "Too many requests, trying again in {} s",
+                "Trop de demandes, nouvel essai dans {} s",
+            ),
+            (
+                "No connection, trying again in {} s",
+                "Connexion coupée, nouvel essai dans {} s",
+            ),
+            (
+                "The service is slow to answer, trying again in {} s",
+                "Le service tarde à répondre, nouvel essai dans {} s",
+            ),
+            (
+                "The service is slow to answer. Kepik will retry automatically. You can stop at any time.",
+                "Le service tarde à répondre. Kepik réessaie automatiquement. Cliquez sur « Arrêter » pour annuler.",
+            ),
+            ("attempt", "essai"),
+        ] {
+            assert_eq!(french(label), expected);
+        }
+    }
+
+    #[test]
+    fn reachable_daemon_refusals_are_in_french() {
+        for label in [
+            "Cannot send empty media. Remove the empty attachment.",
+            "A turn allows up to six images of 8 MiB each.",
+            "Combined media exceeds 48 MiB for one turn.",
+            "Attachment storage is unavailable.",
+            "Attachment not found.",
+            "Images are disabled for this model. Change the model settings or remove the image.",
+            "Cannot change effort during a turn.",
+            "Finish session recovery before changing effort.",
+            "This effort is not supported by the session model and provider.",
+            "Finish or review the current turn first.",
+            "Finish the current turn before branching.",
+            "Continuation needs a stopped turn and no new text.",
+            "Set OPENAI_API_KEY before launching Kepik.",
+            "Set GEMINI_API_KEY before launching Kepik.",
+            "Set ANTHROPIC_API_KEY before launching Kepik.",
+            "OpenAI is unavailable. Check your connection and try again.",
+            "Could not open the system browser. Check the default browser.",
+            "Invalid sign-in callback. Start sign-in again.",
+            "ChatGPT plan usage was not granted. Check account eligibility and consent.",
+            "ChatGPT authorization expired or was rejected. Sign in again.",
+            "Conversation library unavailable.",
+            "Choose at least one reasoning level.",
+            "Conversation search is busy. Try again.",
+        ] {
+            assert_ne!(french(label), label, "missing French arm for {label:?}");
+        }
+    }
+
+    #[test]
     fn language_override_wins_over_the_os() {
         for locale in ["fr", "fr-CA", "FR_BE.UTF-8"] {
             assert!(Language::Auto.is_french(locale));
@@ -933,12 +1358,16 @@ mod tests {
             "Changes apply to this window and future chats on this device.",
             "The model can read and change files in other local folders without asking. File contents may reach the provider.",
             "Allow commands outside the project folder",
-            "Commands start in the project and can change files in other local folders. Kepik state stays protected.",
+            "Commands start in the project and run directly on Windows with your account’s permissions. They can read or change private files elsewhere. Kepik’s file tools still restrict access to its internal data.",
+            "Windows MXC runs commands in a sandbox that can read or change private files in permitted folders outside the project.",
             "File tools can use other folders. Commands stay in the project.",
             "Select Whole PC to allow commands outside the project.",
             "On this platform, commands stay in the project.",
             "Disconnected. Access is unconfirmed.",
             "Wait for the current operation to finish before changing access.",
+            "Wait for the reply in “{}” to finish before changing access.",
+            "Remove the queued message before changing access.",
+            "Could not confirm the new defaults. This chat keeps the access you chose.",
             "Checking access with Kepik…",
             "Read only",
             "Project folder",
@@ -947,7 +1376,28 @@ mod tests {
             "The model can read and change files in this project, and run commands in the project sandbox.",
             "Allow commands full network access",
             "Allow sub-agents",
+            "The model can delegate independent tasks. This may cost more. Start a message with /solo to skip delegation for one turn.",
+            "Sub-agents are off in read-only projects.",
+            "Sub-agents are off in Admin mode. This choice applies to standard chats.",
+            "Currently off. Saved as on for the next launch.",
+            "Currently on. Saved as off for the next launch.",
+            "Stop entire reply",
+            "Includes the main reply and all running sub-agents.",
+            "Back to conversation",
+            "Back to parent sub-agent",
+            "Read-only view",
+            "Agent can edit files",
+            "Agent has read-only file access",
+            "Last tool",
+            "Messages go to the main conversation.",
+            "Could not load sub-agent messages.",
+            "Reload messages",
             "Context spine (advanced)",
+            "Long conversations",
+            "Summarize earlier messages with the model",
+            "Writing and checking a summary may use extra requests to the active model. Your history stays available. If this fails or is turned off, Kepik shortens the context locally.",
+            "Return to a standard chat to change this setting.",
+            "Wait for current requests to finish to change this setting.",
             "No folder attached. File access and commands are off.",
             "Work plan",
             "Working notes",
@@ -959,6 +1409,9 @@ mod tests {
             "unavailable",
             "Enter an API base URL to preview its models.",
             "A connection request is still in progress. Try again in a moment.",
+            "The connection was interrupted. Enter the key again to continue.",
+            "The connection was interrupted. Preview the models again.",
+            "The connection was interrupted. This provider may already be saved. Check the list before saving it again.",
             "tool call",
             "tool calls",
             "Step limit reached",
@@ -980,6 +1433,16 @@ mod tests {
             "Reset to current limit",
             "Sending…",
             "No matching conversations",
+            "No folder chosen",
+            "A reply is running. Wait for it or stop it.",
+            "Another conversation is still replying. Wait for it to finish.",
+            "Replies are still running. Wait for them to finish.",
+            "Stop",
+            "Show",
+            "Search in messages",
+            "Reset",
+            "Confirm",
+            "Shortcuts",
             "steps",
             "read",
             "reads",

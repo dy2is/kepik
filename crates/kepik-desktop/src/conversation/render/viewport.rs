@@ -20,6 +20,8 @@ pub(super) struct RowState {
     pub prev_row: PrevRow,
     pub prev_activity: bool,
     pub trailing: f32,
+    /// Space to leave above the answer to the question just drawn.
+    pub answer_gap: f32,
     pub busy: bool,
 }
 
@@ -97,7 +99,7 @@ impl CachedRow {
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct LayoutKey {
     width: u32,
     scale: u32,
@@ -108,9 +110,20 @@ struct LayoutKey {
     body_size: Option<u32>,
 }
 
+// One additional width, with no row data, labels, or meshes. The entry
+// grouping and post-row spacing state depend on the rows, not their width.
+const MAX_SAVED_BOTTOMS: usize = 8192;
+
+struct PreviousWidth {
+    width: u32,
+    bottoms: Box<[f32]>,
+}
+
 #[derive(Default)]
 pub(in crate::conversation) struct LayoutCache {
     key: Option<LayoutKey>,
+    remember_width: bool,
+    previous: Option<PreviousWidth>,
     row_count: usize,
     dirty_from: Option<usize>,
     pub(super) entries: Vec<CachedRow>,
@@ -127,12 +140,22 @@ pub(in crate::conversation) struct LayoutCache {
 }
 
 impl LayoutCache {
+    // Only the attached root gets a second width. A stack of child
+    // conversations must not accumulate dormant height buffers.
+    pub(in crate::conversation) fn for_attachment() -> Self {
+        Self {
+            remember_width: true,
+            ..Self::default()
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn height(&self) -> f32 {
         self.entries.last().map_or(0., |entry| entry.bottom)
     }
 
     pub(in crate::conversation) fn clear(&mut self) {
+        self.previous = None;
         self.entries.clear();
         self.dirty_from = None;
         self.row_count = 0;
@@ -141,10 +164,35 @@ impl LayoutCache {
     /// Coalesce structural mutations between frames. Text updates pin only
     /// their row and do not require a traversal or a cache invalidation.
     pub(in crate::conversation) fn invalidate_from(&mut self, from: usize) {
+        self.previous = None;
         self.dirty_from = Some(self.dirty_from.map_or(from, |old| old.min(from)));
     }
 
-    pub(super) fn sync(&mut self, ui: &Ui, width: f32, options: DisplayOptions, len: usize) {
+    fn change_width(&mut self, old: u32, new: u32) {
+        if let Some(saved) = &mut self.previous {
+            if saved.width == new && saved.bottoms.len() == self.entries.len() {
+                for (entry, bottom) in self.entries.iter_mut().zip(saved.bottoms.iter_mut()) {
+                    std::mem::swap(&mut entry.bottom, bottom);
+                }
+                saved.width = old;
+                return;
+            }
+        }
+        self.previous = Some(PreviousWidth {
+            width: old,
+            bottoms: self.entries.iter().map(|row| row.bottom).collect(),
+        });
+        self.entries.clear();
+    }
+
+    pub(super) fn sync(
+        &mut self,
+        ui: &Ui,
+        width: f32,
+        options: DisplayOptions,
+        len: usize,
+        pinned: bool,
+    ) {
         let key = LayoutKey {
             width: width.to_bits(),
             scale: ui.ctx().pixels_per_point().to_bits(),
@@ -158,9 +206,25 @@ impl LayoutCache {
                 .get(&egui::TextStyle::Body)
                 .map(|f| f.size.to_bits()),
         };
-        if self.key.as_ref() != Some(&key) {
-            self.clear();
-            self.key = Some(key);
+        if pinned {
+            self.previous = None;
+        }
+        if let Some(old) = self.key.replace(key).filter(|old| *old != key) {
+            if self.remember_width
+                && !pinned
+                && self.dirty_from.is_none()
+                && self.row_count == len
+                && (1..=MAX_SAVED_BOTTOMS).contains(&self.entries.len())
+                && key
+                    == (LayoutKey {
+                        width: key.width,
+                        ..old
+                    })
+            {
+                self.change_width(old.width, key.width);
+            } else {
+                self.clear();
+            }
         }
         if len != self.row_count {
             self.invalidate_from(self.row_count.min(len));
@@ -266,6 +330,9 @@ impl LayoutPass<'_> {
         let row = &mut self.cache.entries[self.slot];
         self.old_bottom = row.bottom;
         row.bottom = ui.cursor().top() - self.origin;
+        if self.old_bottom != 0. && row.bottom != self.old_bottom {
+            self.cache.previous = None;
+        }
         row.after = after;
         self.slot += 1;
         #[cfg(test)]
@@ -278,6 +345,65 @@ impl LayoutPass<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn previous_width_is_bounded_and_only_for_unchanged_root_history() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let options = DisplayOptions::default();
+                let measure = |root, len| {
+                    let mut cache = if root {
+                        LayoutCache::for_attachment()
+                    } else {
+                        LayoutCache::default()
+                    };
+                    let entries = || {
+                        (1..=len).map(|end| CachedRow {
+                            end,
+                            burst: None,
+                            last_activity: false,
+                            bottom: 20. * end as f32,
+                            after: RowState::default(),
+                        })
+                    };
+                    cache.sync(ui, 410., options, len, false);
+                    cache.entries.extend(entries());
+                    cache.sync(ui, 660., options, len, false);
+                    cache.entries.extend(entries());
+                    cache
+                };
+                assert!(measure(false, 8).previous.is_none(), "agent stack");
+                assert!(measure(true, MAX_SAVED_BOTTOMS + 1).previous.is_none());
+                assert_eq!(
+                    measure(true, MAX_SAVED_BOTTOMS)
+                        .previous
+                        .unwrap()
+                        .bottoms
+                        .len(),
+                    MAX_SAVED_BOTTOMS
+                );
+                let mut changed = measure(true, 8);
+                changed.invalidate_from(2);
+                assert!(changed.previous.is_none());
+                let mut pinned = measure(true, 8);
+                pinned.sync(ui, 660., options, 8, true);
+                assert!(pinned.previous.is_none());
+                let mut appended = measure(true, 8);
+                appended.sync(ui, 660., options, 9, false);
+                assert!(appended.previous.is_none());
+                let mut translated = measure(true, 8);
+                // Simulate the prior language without altering the global locale.
+                translated.key.as_mut().unwrap().french ^= true;
+                translated.sync(ui, 410., options, 8, false);
+                assert!(translated.previous.is_none());
+                let mut resized = measure(true, 8);
+                resized.key.as_mut().unwrap().scale = 2.5_f32.to_bits();
+                resized.sync(ui, 410., options, 8, false);
+                assert!(resized.previous.is_none());
+            });
+        });
+    }
 
     #[test]
     fn range_skips_preserve_widget_ids_and_propagate_a_pinned_height_change() {

@@ -5,13 +5,19 @@ use super::*;
 pub(super) struct PendingEdit {
     pub turn: String,
     pub text: String,
+    pub attachments: Vec<attachments::Attachment>,
 }
 
 const UNCONFIRMED: &str = "Edit unconfirmed. Your message is still available as a draft.";
 
 impl Desktop {
     pub(super) fn finish_edit(&mut self, result: Result<Value, String>) {
-        let Some(PendingEdit { turn, text }) = self.edit_draft.take() else {
+        let Some(PendingEdit {
+            turn,
+            text,
+            attachments,
+        }) = self.edit_draft.take()
+        else {
             return;
         };
         let warning = match result {
@@ -25,14 +31,24 @@ impl Desktop {
             Ok(_) => Some(tr(UNCONFIRMED).to_owned()),
             Err(reason) => Some(format!("{} {reason}", tr(UNCONFIRMED))),
         };
-        if self.draft.is_empty() {
+        if self.draft.is_empty() && self.attachments.is_empty() {
             self.draft = text;
+            self.attachments = attachments;
             self.editor = editor::Editor::for_edit();
-        } else if self.draft != text {
+        } else if self.draft != text || self.attachments != attachments {
             // The editor is normally disabled until the reply. Never overwrite
             // another draft if one arrived while the operation was pending.
             let id = scope::scratch_id();
             self.draft_scopes.insert(id.clone(), self.project.clone());
+            if !attachments.is_empty() {
+                self.draft_details.insert(
+                    id.clone(),
+                    DraftDetails {
+                        attachments,
+                        ..Default::default()
+                    },
+                );
+            }
             self.drafts.insert(id, text);
             self.sync_library_drafts();
         }

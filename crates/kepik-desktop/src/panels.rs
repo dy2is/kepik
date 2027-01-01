@@ -12,12 +12,24 @@ pub(super) use custom::{CatalogWatch, ProviderDraft};
 
 #[cfg(test)]
 mod key_entry;
+#[cfg(test)]
+mod settings_tests;
 
 thread_local! {
     static LAST_VIEW_WIDTH: std::cell::Cell<f32> = const { std::cell::Cell::new(0.) };
 }
 
 const KEY_FIELD: &str = "settings-api-key";
+const RAIL_WIDTH: f32 = 208.;
+/// Names short enough for the side list of the wide settings.
+const RAIL: [(Panel, &str, &str); 6] = [
+    (Panel::Display, ic::PALETTE, "Appearance"),
+    (Panel::Chat, ic::CHAT_CIRCLE_TEXT, "Conversation"),
+    (Panel::Project, ic::FOLDER_OPEN, "Project and tools"),
+    (Panel::Accounts, ic::PLUGS_CONNECTED, "Accounts & models"),
+    (Panel::Keys, ic::KEYBOARD, "Shortcuts"),
+    (Panel::Updates, ic::DOWNLOAD_SIMPLE, "Updates"),
+];
 
 pub(super) fn clear_key_field(ctx: &Context) {
     // Removing the backing string alone leaves the undo history in egui.
@@ -104,6 +116,28 @@ pub(super) fn subtitle(ui: &mut Ui, t: Theme, text: &str) {
         )
         .wrap(),
     );
+}
+/// A refusal must not read like help text.
+fn failure(ui: &mut Ui, t: Theme, text: &str) {
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.;
+        let font = design::type_scale::body_medium();
+        // The icon stays level with the first line when the text wraps.
+        let line = ui.fonts(|f| f.row_height(&font));
+        let (icon, _) = ui.allocate_exact_size(vec2(20., line), Sense::hover());
+        ui.painter().text(
+            icon.center(),
+            Align2::CENTER_CENTER,
+            ic::WARNING_CIRCLE,
+            design::symbol(20.),
+            t.error,
+        );
+        let label = ui.add(Label::new(RichText::new(text).font(font).color(t.error)).wrap());
+        ui.ctx().accesskit_node_builder(label.id, |node| {
+            node.set_live(accesskit::Live::Polite);
+        });
+    });
+    ui.add_space(6.);
 }
 pub(super) fn action(ui: &mut Ui, t: Theme, icon: &str, label: &str) -> bool {
     control(
@@ -321,7 +355,7 @@ fn popover_presence_id(panel: Panel) -> Id {
 fn modal_group_id(panel: Panel) -> Id {
     let short = matches!(
         panel,
-        Panel::Exit | Panel::Rename | Panel::Grant | Panel::Review
+        Panel::Exit | Panel::Rename | Panel::Grant | Panel::Review | Panel::Usage
     );
     Id::new((
         "preferences",
@@ -433,6 +467,7 @@ impl Desktop {
             if self.accounts.entry.take().is_some() {
                 if !self.accounts.managing() {
                     self.accounts.provider.clear();
+                    self.accounts.catalog = false;
                 }
                 return;
             }
@@ -491,11 +526,54 @@ impl Desktop {
         LAST_VIEW_WIDTH.with(|w| w.get())
     }
 
+    pub(super) fn discard_secret_entry(&mut self) {
+        let mut save_lost = false;
+        match &mut self.accounts.entry {
+            Some(Entry::Key(_)) => self.accounts.entry = None,
+            Some(Entry::Provider(draft)) => {
+                // The name, address and model IDs are not secret.
+                let pending = self.accounts.request.as_ref().map(|(_, op)| op.as_str());
+                let saving = pending == Some("save_provider");
+                let previewing = pending == Some("preview_provider");
+                let (key, preview) = draft.forget_key(saving);
+                save_lost = std::mem::take(&mut draft.save_lost);
+                if key && previewing {
+                    // Its late answer could only be saved with the erased key.
+                    self.accounts.request = None;
+                }
+                let notice = if saving {
+                    // That answer settles the form.
+                    None
+                } else if key {
+                    Some("The connection was interrupted. Enter the key again to continue.")
+                } else if preview {
+                    Some("The connection was interrupted. Preview the models again.")
+                } else {
+                    None
+                };
+                if let Some(notice) = notice {
+                    self.accounts.message = tr(notice).into();
+                }
+            }
+            _ => return,
+        }
+        if save_lost {
+            self.settings(json!({"op":"status"}));
+            self.accounts.unsettled = Some(custom::SAVE_LOST);
+            self.accounts.message = tr(custom::SAVE_LOST).into();
+        }
+        clear_key_field(&self.ctx);
+    }
+
     pub fn modal(&mut self, ctx: &Context) {
         let editing_key = matches!(
             self.accounts.entry,
             Some(Entry::Key(_) | Entry::Provider(_))
         );
+        if !editing_key {
+            // A saved key closes the form between two frames.
+            clear_key_field(ctx);
+        }
         let just_toggled = std::mem::take(&mut self.popover_toggled);
         let curr = self.panel;
         self.retire_panel(ctx);
@@ -503,7 +581,7 @@ impl Desktop {
         if self.panel != Some(Panel::Rename) {
             self.finish_rename();
         }
-        if curr.is_none() && editing_key {
+        if curr != Some(Panel::Accounts) && editing_key {
             self.accounts.entry = None;
             clear_key_field(ctx);
         }
@@ -575,7 +653,7 @@ impl Desktop {
         };
         let short = matches!(
             panel,
-            Panel::Exit | Panel::Rename | Panel::Grant | Panel::Review
+            Panel::Exit | Panel::Rename | Panel::Grant | Panel::Review | Panel::Usage
         );
         let full = !short && view.width() < 600.;
         let padding = if full {
@@ -587,7 +665,7 @@ impl Desktop {
         };
         let limit = match panel {
             Panel::History => 720.,
-            Panel::Grant | Panel::Exit | Panel::Rename => 448.,
+            Panel::Grant | Panel::Exit | Panel::Rename | Panel::Usage => 448.,
             _ => 540.,
         };
         let margin = if full {
@@ -680,13 +758,8 @@ impl Desktop {
                         self.prefs.apply(ctx);
                         self.refresh_theme(ctx);
                     }
-                    // Launch defaults apply on the next standard connection.
-                    // Keep the user's current administrator chat attached.
-                    let restart = self.project.is_some()
-                        && !self.elevation.paired()
-                        && (!self.online || before.needs_relaunch(&self.prefs));
-                    self.apply_saved_access(before, restart);
-                    if restart {
+                    let restart = self.preferences_need_restart(&before);
+                    if self.apply_saved_access(before, restart) {
                         self.restart_bridge(ctx);
                     }
                 }
@@ -754,7 +827,7 @@ impl Desktop {
         let body_h = match panel {
             Panel::Folder => self.folder_menu_body_height(),
             Panel::Models => self.model_picker_height(),
-            Panel::Effort => self.effort_menu_body_height(),
+            Panel::Effort => self.effort_menu_body_height(ctx, 210.),
             _ => 180.0,
         };
         let geo = popover_geometry(panel, anchor, view, body_h + trigger_h + 1.0);
@@ -969,10 +1042,10 @@ impl Desktop {
             }
             Panel::Effort => {
                 let font = design::type_scale::label_large();
-                let level = self.effort_label();
+                let level = self.effort_label().to_owned();
                 let text_w = ui
                     .painter()
-                    .layout_no_wrap(level.into(), font.clone(), t.text)
+                    .layout_no_wrap(level.clone(), font.clone(), t.text)
                     .size()
                     .x;
                 let pill_w = (text_w + 52.0)
@@ -1004,7 +1077,7 @@ impl Desktop {
                     design::symbol(16.),
                     t.primary,
                 );
-                let shown = design::elide(p, level, font.clone(), (pill_w - 48.).max(0.));
+                let shown = design::elide(p, &level, font.clone(), (pill_w - 48.).max(0.));
                 p.text(
                     pill_rect.left_center() + vec2(26., 0.),
                     Align2::LEFT_CENTER,
@@ -1051,6 +1124,9 @@ impl Desktop {
                 Panel::Accounts if matches!(self.accounts.entry, Some(Entry::Provider(_))) => {
                     tr("Custom provider")
                 }
+                Panel::Accounts if matches!(self.accounts.entry, Some(Entry::Facts(_))) => {
+                    tr("Model details")
+                }
                 Panel::Accounts if self.accounts.entry.is_some() => tr("Connection details"),
                 Panel::Accounts if self.accounts.catalog => tr("Choose a model"),
                 Panel::Accounts => provider
@@ -1062,12 +1138,13 @@ impl Desktop {
                 Panel::Help => tr("Keyboard shortcuts"),
                 Panel::Keys => tr("Edit shortcuts"),
                 Panel::Updates => tr("Updates"),
-                Panel::Effort => tr("Reasoning effort"),
+                Panel::Effort => tr("Reasoning"),
                 Panel::History => tr("Conversations"),
                 Panel::Exit => tr("Close Kepik?"),
                 Panel::Grant => self.grant_title(),
                 Panel::Review => tr("Review interruption"),
                 Panel::Rename => tr("Rename conversation"),
+                Panel::Usage => tr("Token usage"),
                 Panel::Folder => tr("Add to conversation"),
             }
         };
@@ -1148,7 +1225,7 @@ impl Desktop {
         motion: PageMotion,
     ) {
         let t = self.theme;
-        let rail_w = 208.;
+        let rail_w = RAIL_WIDTH;
         let gap = 16.;
         let total = ui.available_rect_before_wrap();
         let rail_rect = Rect::from_min_size(total.min, vec2(rail_w, h));
@@ -1165,24 +1242,14 @@ impl Desktop {
                     ui.set_width(rail_w - 16.);
                     ui.set_min_height((h - 16.).max(1.));
                     ui.spacing_mut().item_spacing.y = 4.;
-                    let items = [
-                        (Panel::Display, ic::PALETTE, tr("Appearance")),
-                        (Panel::Chat, ic::CHAT_CIRCLE_TEXT, tr("Conversation")),
-                        (Panel::Project, ic::FOLDER_OPEN, tr("Project and tools")),
-                        (
-                            Panel::Accounts,
-                            ic::PLUGS_CONNECTED,
-                            tr("Accounts & models"),
-                        ),
-                        (Panel::Keys, ic::KEYBOARD, tr("Edit shortcuts")),
-                        (Panel::Updates, ic::DOWNLOAD_SIMPLE, tr("Updates")),
-                    ];
+
                     let attention = self.updates.has_attention();
                     let dot_k = design::motion::Spring::FastEffects
                         .sample(ui.ctx(), Id::new("rail-updates-dot"), attention, t.motion)
                         .clamp(0., 1.);
                     let pill_w = ui.available_width();
-                    for (target, glyph, label) in items {
+                    for (target, glyph, label) in RAIL {
+                        let label = tr(label);
                         let selected = active == target;
                         let show_dot = target == Panel::Updates && (attention || dot_k > 0.01);
                         let (r, resp) = ui.allocate_exact_size(vec2(pill_w, 44.), Sense::click());
@@ -1284,6 +1351,8 @@ impl Desktop {
                         tr("Review models").to_owned()
                     } else if matches!(self.accounts.entry, Some(Entry::Provider(_))) {
                         tr("Custom provider").to_owned()
+                    } else if matches!(self.accounts.entry, Some(Entry::Facts(_))) {
+                        tr("Model details").to_owned()
                     } else if self.accounts.entry.is_some() {
                         tr("Connection details").to_owned()
                     } else if self.accounts.catalog {
@@ -1358,6 +1427,51 @@ impl Desktop {
         });
     }
 
+    fn session_usage(&self, ui: &mut Ui) {
+        let t = self.theme;
+        let Some(usage) = self.conversation.usage_for(&self.session) else {
+            subtitle(ui, t, tr("No measurements available."));
+            return;
+        };
+        let number = |value: u64| {
+            let digits = value.to_string();
+            let mut spaced = String::new();
+            for (i, digit) in digits.chars().enumerate() {
+                if i > 0 && (digits.len() - i).is_multiple_of(3) {
+                    spaced.push(' ');
+                }
+                spaced.push(digit);
+            }
+            spaced
+        };
+        subtitle(ui, t, tr("Totals update after each turn and include any context reviews and sub-agent requests."));
+        ui.add_space(12.);
+        for (label, amount) in [
+            (tr("Request attempts"), Some(usage.attempts)),
+            (tr("Input tokens"), usage.input_tokens),
+            (tr("Cached input"), usage.cache_read_tokens),
+            (tr("Output tokens"), usage.output_tokens),
+        ] {
+            let count = amount.map_or_else(|| tr("Unavailable").to_owned(), number);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(label).color(t.muted));
+                ui.strong(count);
+            });
+        }
+        ui.add_space(12.);
+        if usage.partial || usage.observations < usage.attempts {
+            ui.label(tr(
+                "Partial totals. Some requests have missing measurements.",
+            ));
+            ui.add_space(6.);
+        }
+        subtitle(
+            ui,
+            t,
+            tr("Cached tokens are part of the input. Your provider determines credit usage."),
+        );
+    }
+
     fn panel_body(&mut self, ui: &mut Ui, panel: Panel, page: Id, h: f32) {
         let t = self.theme;
         match panel {
@@ -1378,7 +1492,8 @@ impl Desktop {
             | Panel::Project
             | Panel::Help
             | Panel::Keys
-            | Panel::Updates => {
+            | Panel::Updates
+            | Panel::Usage => {
                 // Keep overflow discoverable at rest, including with keyboard navigation.
                 ui.spacing_mut().scroll.dormant_handle_opacity = 0.42;
                 ScrollArea::vertical()
@@ -1388,6 +1503,7 @@ impl Desktop {
                     .auto_shrink([false, true])
                     .show(ui, |ui| match panel {
                         Panel::Settings => self.preferences(ui),
+                        Panel::Usage => self.session_usage(ui),
                         Panel::Chat => self.chat_preferences(ui),
                         Panel::Project => self.project_preferences(ui),
                         Panel::Updates => self.updates_preferences(ui),
@@ -1439,14 +1555,23 @@ impl Desktop {
     fn connections(&mut self, ui: &mut Ui, h: f32) {
         let t = self.theme;
         if !self.online {
+            // The next connection must not inherit a typed key.
+            if matches!(
+                self.accounts.entry,
+                Some(Entry::Key(_) | Entry::Provider(_))
+            ) {
+                self.accounts.entry = None;
+            }
             subtitle(ui, t, tr("Reconnect to Kepik before managing accounts."));
             return;
         }
+        let saving_key = self.accounts.saving_key();
         if let Some((_, op)) = self
             .accounts
             .request
             .as_ref()
-            .filter(|(_, op)| op != "refresh_models")
+            .filter(|(_, op)| !matches!(op.as_str(), "refresh_models" | "set_model_override"))
+            .filter(|_| !saving_key)
         {
             let label = if op == "add_account" {
                 tr("Check your browser for consent. Waiting for the provider…")
@@ -1463,6 +1588,14 @@ impl Desktop {
             return;
         }
         if self.accounts.entry.is_some() || self.accounts.managing() && !self.accounts.catalog {
+            // Opening a form clears the message, so one shown here is a refusal.
+            // It stays out of the scroll area, which follows the focused field.
+            let top = ui.cursor().top();
+            let failed = self.accounts.entry.is_some() && !self.accounts.message.is_empty();
+            if failed {
+                failure(ui, t, &self.accounts.message);
+            }
+            let h = (h - (ui.cursor().top() - top)).max(1.);
             ui.spacing_mut().scroll.dormant_handle_opacity = 0.42;
             ScrollArea::vertical()
                 .id_salt((
@@ -1474,11 +1607,15 @@ impl Desktop {
                 .animated(t.motion)
                 .max_height(h)
                 .show(ui, |ui| {
-                    if !self.accounts.message.is_empty() {
+                    if !failed && !self.accounts.message.is_empty() {
                         subtitle(ui, t, &self.accounts.message);
                     }
                     if self.accounts.entry.is_some() {
-                        self.connection_entry(ui);
+                        ui.scope(|ui| self.connection_entry(ui));
+                        if saving_key {
+                            ui.add_space(6.);
+                            design::motion::waiting(ui, t, tr("Waiting for Kepik…"));
+                        }
                     } else {
                         self.manage_provider(ui);
                     }
@@ -1494,11 +1631,13 @@ impl Desktop {
     fn connection_entry(&mut self, ui: &mut Ui) {
         let t = self.theme;
         let plan = plan_info(&self.accounts.info, &self.accounts.provider);
+        let saving = self.accounts.saving_key();
         if let Some(entry) = &mut self.accounts.entry {
             let (secret, value) = match entry {
                 Entry::Key(key) => (true, key),
                 Entry::Model(id) => (false, id),
                 Entry::Confirm { .. } => return self.confirm_removal(ui),
+                Entry::Facts(_) => return self.model_facts(ui),
                 Entry::Provider(_) => return,
             };
             let provider_label = providers(&self.accounts.info)
@@ -1538,7 +1677,12 @@ impl Desktop {
                 tr("API key")
             };
             ui.add_space(6.);
-            let opening = begin_entry(ui.ctx(), secret);
+            let opening = !saving && begin_entry(ui.ctx(), secret);
+            if saving {
+                // A refusal gives the key back for another try, focus included.
+                ui.data_mut(|d| d.insert_temp(Id::new("account-entry-focus"), true));
+                ui.disable();
+            }
             let id = if secret {
                 Id::new(KEY_FIELD)
             } else {
@@ -1572,14 +1716,25 @@ impl Desktop {
                 .inner
                 .clicked()
                 || (valid && field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
-            if submit {
+            if submit && !saving {
                 let v = value.trim().to_owned();
-                self.accounts.entry = None;
-                self.settings(if secret {
-                    json!({"op":"save_key","provider":self.accounts.provider,"key":v})
+                if secret {
+                    // Only the daemon's answer closes the form.
+                    let sent = self.settings(
+                        json!({"op":"save_key","provider":self.accounts.provider,"key":v}),
+                    );
+                    if !sent {
+                        self.accounts.message =
+                            tr("A connection request is still in progress. Try again in a moment.")
+                                .into();
+                    }
                 } else {
-                    json!({"op":"connect","provider":self.accounts.provider,"model":v})
-                });
+                    self.accounts.entry = None;
+                    self.settings(
+                        json!({"op":"connect","provider":self.accounts.provider,"model":v}),
+                    );
+                }
+                ui.ctx().request_repaint();
             }
         }
     }
@@ -1590,6 +1745,11 @@ impl Desktop {
             self.model_switch_hint(ui, &self.accounts.provider);
             let source = self.accounts.provider.clone();
             self.catalog_refresh(ui, &source, true);
+            if self.accounts.models.is_empty()
+                && (self.accounts.refreshing() || !self.accounts.message.is_empty())
+            {
+                return;
+            }
         }
         if !choosing {
             preferences::segments(
@@ -1607,6 +1767,7 @@ impl Desktop {
         preferences::search(ui, t, &mut self.accounts.query, hint);
         let query = self.accounts.query.trim().to_lowercase();
         let mut choice = None;
+        let mut edit = None;
         ui.spacing_mut().scroll.dormant_handle_opacity = 0.42;
         ScrollArea::vertical()
             .id_salt(("list", choosing, self.accounts.filter, &query))
@@ -1615,13 +1776,14 @@ impl Desktop {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 if choosing {
-                    if let Some(id) = self
-                        .model_catalog(ui, &self.accounts.provider, &query, &[])
-                        .filter(|_| !self.accounts.refreshing())
-                    {
-                        choice = Some(
-                            json!({"op":"start","provider":self.accounts.provider,"model":id}),
-                        );
+                    match self.model_catalog(ui, &self.accounts.provider, &query, &[]) {
+                        Some(models::Choice::Pick(id)) if self.accounts.request.is_none() => {
+                            choice = Some(
+                                json!({"op":"start","provider":self.accounts.provider,"model":id}),
+                            );
+                        }
+                        Some(models::Choice::Edit(id, patch)) => edit = Some((id, patch)),
+                        _ => {}
                     }
                     return;
                 }
@@ -1654,6 +1816,10 @@ impl Desktop {
                     });
                 }
             });
+        if let Some((model, patch)) = edit {
+            let provider = self.accounts.provider.clone();
+            self.edit_model(&provider, &model, patch);
+        }
         if let Some(request) = choice {
             if request["op"] == "start" && (self.locked() || self.threads.inspecting()) {
                 self.accounts.message = tr("Finish this turn before switching.").into();
@@ -1719,6 +1885,7 @@ fn provider_row(
     let ctx = ui.ctx().clone();
     let edit = |accounts: &mut Accounts, entry| {
         accounts.provider = p.id.clone();
+        accounts.message.clear();
         accounts.entry = Some(entry);
         ctx.data_mut(|d| d.insert_temp(Id::new("account-entry-focus"), true));
     };
@@ -1783,6 +1950,7 @@ fn provider_row(
                                 Secondary::Model => edit(accounts, Entry::Model(String::new())),
                                 Secondary::Forget => {
                                     accounts.provider = p.id.clone();
+                                    accounts.message.clear();
                                     accounts.entry = Some(Entry::Confirm {
                                         op: "forget_key",
                                         account_id: None,
@@ -1882,7 +2050,13 @@ pub(super) fn providers(info: &Value) -> Vec<Provider> {
         true,
         false,
     );
-    add("google", tr("Gemini API"), tr("Text only"), true, false);
+    add(
+        "google",
+        tr("Gemini API"),
+        tr("Separate API billing"),
+        true,
+        false,
+    );
     if has(info, "saved", "zai") {
         add(
             "zai",
@@ -1938,6 +2112,9 @@ mod tests {
             .iter()
             .any(|p| matches!(p.id.as_str(), "usage" | "logout" | "forget_router")));
         assert!(rows.iter().any(|p| p.id == "go" && p.manual && p.key));
+        assert!(rows
+            .iter()
+            .any(|p| p.id == "google" && p.detail == tr("Separate API billing")));
         assert!(!rows.iter().any(|p| p.id == "chatgpt" && p.key));
     }
 
@@ -2314,13 +2491,16 @@ mod popover_tests {
         assert_eq!(app.panel, None);
         assert!(composer_has_or_queued_focus(&ctx, &app));
 
-        // 3. Multi-source Model popover: Esc steps back from model list to source list,
+        // 3. Multi-source Model popover: it opens on the models of the connection in use.
+        //    Esc steps back from model list to source list,
         //    then a second Esc closes it and restores composer focus.
         let model = app.model_anchor.unwrap();
         click_pos(&ctx, &mut app, size, model.center());
         assert_eq!(app.panel, Some(Panel::Models));
-        assert!(app.picker.source.is_none());
-        app.picker.source = Some("openai".into());
+        assert_eq!(app.picker.source.as_deref(), Some("openai"));
+        let (_, _, params) = peer.next().unwrap();
+        assert_eq!(params, json!({"op":"connect","provider":"openai"}));
+        app.accounts.request = None;
         app.accounts.models = vec![json!({"id": "openai/gpt-5"})];
         run_frame(&ctx, &mut app, size, vec![]);
         let out = run_frame(&ctx, &mut app, size, vec![]);
@@ -2480,7 +2660,7 @@ mod popover_tests {
         assert!(has(tr("Conversation")));
         assert!(has(tr("Project and tools")));
         assert!(has(tr("Accounts & models")));
-        assert!(has(tr("Edit shortcuts")));
+        assert!(has(tr("Shortcuts")));
         assert!(has(tr("Updates")));
         assert!(has(tr("Preview")));
         assert!(!has(tr("Quick settings")));

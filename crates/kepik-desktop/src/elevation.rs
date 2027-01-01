@@ -6,6 +6,8 @@ use design::{icons as ic, type_scale as ty, Kind};
 #[cfg(windows)]
 pub(crate) mod native;
 
+pub(crate) const ADMIN_COMMANDS: &str = "Commands run directly on Windows as administrator. They can read or change private files outside the project. Kepik’s file tools still restrict access to its internal data.";
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Request {
     ElevateChat,
@@ -33,23 +35,44 @@ fn click_id() -> Id {
     Id::new("windows-admin-click")
 }
 pub(crate) fn can_offer_admin(ctx: &Context) -> bool {
-    ctx.data(|d| d.get_temp::<bool>(offer_id()) == Some(true))
+    ctx.data(|d| d.get_temp::<Id>(offer_id()).is_some())
 }
 pub(crate) fn request_admin(ctx: &Context) {
-    if can_offer_admin(ctx) {
-        ctx.data_mut(|d| d.insert_temp(click_id(), true));
-    }
+    ctx.data_mut(|d| {
+        if let Some(chat) = d.get_temp::<Id>(offer_id()) {
+            d.insert_temp(click_id(), chat);
+        }
+    });
 }
-pub(crate) fn take_admin_request(ctx: &Context) -> bool {
-    ctx.data_mut(|d| d.remove_temp::<bool>(click_id()))
-        .unwrap_or(false)
+pub(crate) fn take_admin_request(ctx: &Context) -> Option<Id> {
+    ctx.data_mut(|d| {
+        let chat = d.get_temp::<Id>(click_id());
+        d.remove::<Id>(click_id());
+        chat
+    })
 }
+
+fn set_admin_offer(ctx: &Context, chat: Option<Id>) {
+    ctx.data_mut(|d| match chat {
+        Some(chat) => d.insert_temp(offer_id(), chat),
+        None => d.remove::<Id>(offer_id()),
+    });
+}
+
 #[cfg(test)]
 pub(crate) fn set_test_admin_offer(ctx: &Context, allowed: bool) {
-    ctx.data_mut(|d| d.insert_temp(offer_id(), allowed));
+    set_admin_offer(ctx, allowed.then(|| Id::new("project")));
 }
 
 impl State {
+    #[cfg(test)]
+    pub(crate) fn standard_windows_fixture() -> Self {
+        Self {
+            elevated: Some(false),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn startup() -> Self {
         #[cfg(windows)]
         let elevated = native::elevated().ok();
@@ -62,9 +85,17 @@ impl State {
     }
 
     pub(super) fn detach(&mut self) {
+        self.disconnect(false);
+    }
+
+    /// A reconnect can leave the same unsent draft in the editor. Its
+    /// explicit choice is independent of every daemon grant and request.
+    pub(super) fn disconnect(&mut self, same_blank_draft: bool) {
+        if !same_blank_draft || self.paired() || self.pending.is_some() {
+            self.on_send = None;
+        }
         self.bound = None;
         self.pending = None;
-        self.on_send = None;
     }
 
     pub(super) fn bind(&mut self, sid: &str) {
@@ -78,10 +109,6 @@ impl State {
 
     pub(super) fn is_elevated(&self) -> bool {
         self.elevated == Some(true) || self.paired()
-    }
-
-    pub(super) fn publish(&self, ctx: &Context) {
-        ctx.data_mut(|d| d.insert_temp(offer_id(), self.elevated == Some(false) && !self.paired()));
     }
 
     pub(super) fn blocking(&self) -> bool {
@@ -102,6 +129,15 @@ impl State {
 }
 
 impl Desktop {
+    fn admin_offer_chat(&self) -> Option<Id> {
+        (self.admin_available() && !self.elevation.paired() && self.can_change_chat_admin())
+            .then(|| Id::new(&self.session))
+    }
+
+    pub(super) fn publish_admin_offer(&self, ctx: &Context) {
+        set_admin_offer(ctx, self.admin_offer_chat());
+    }
+
     pub(super) fn admin_available(&self) -> bool {
         self.elevation.elevated == Some(false)
             && self.project.is_some()
@@ -154,15 +190,9 @@ impl Desktop {
             self.elevation.on_send = Some(true);
             self.panel = None;
         } else {
-            let draft = send.then(|| self.admin_draft());
+            let draft = send.then(|| self.permission_draft());
             self.begin_admin_change(ctx, scope::AdminChange::Enter(draft));
         }
-    }
-
-    pub(super) fn admin_draft(&self) -> Value {
-        let mut draft = json!({"text":self.draft,"session":self.session});
-        self.include_attachments(&mut draft);
-        draft
     }
 
     pub(super) fn elevation_dialog(&mut self, ctx: &Context) {
@@ -179,7 +209,9 @@ impl Desktop {
     fn confirmed_admin_request(&mut self, ctx: &Context) -> Option<Request> {
         // A failed command only offers an inline button. Never turn a
         // receipt into an elevation request, even after an earlier opt-in.
-        if take_admin_request(ctx) && self.elevation.elevated == Some(false) {
+        // A receipt click belongs to the chat that painted it. Recheck the
+        // current connection and scope before offering Windows consent.
+        if take_admin_request(ctx).is_some_and(|chat| Some(chat) == self.admin_offer_chat()) {
             self.elevation.request(Request::ElevateChat);
         }
         if !self.elevation.blocking() {
@@ -224,10 +256,12 @@ impl Desktop {
                     if request.is_some() {
                         Frame::NONE.fill(t.error_container).corner_radius(design::shape::MEDIUM).inner_margin(12)
                             .show(ui, |ui| {
-                                ui.add(Label::new(RichText::new(tr("Admin gives this chat full access with Windows administrator rights. A mistake can delete files, change security settings or stop Windows from starting. Use it only with trusted content."))
+                                ui.add(Label::new(RichText::new(tr("Admin includes Full access. A mistake can delete files, change security settings or stop Windows from starting. Use Admin only with trusted content."))
                                     .font(ty::emphasized(ty::body_medium())).color(t.on_error_container)).wrap());
                             });
                         ui.add_space(10.);
+                        ui.add(Label::new(RichText::new(tr(ADMIN_COMMANDS)).font(ty::body_medium()).color(t.text)).wrap());
+                        ui.add_space(8.);
                     }
                     ui.add(Label::new(RichText::new(tr(detail)).font(ty::body_medium()).color(t.text)).wrap());
                 });
@@ -255,6 +289,101 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn admin_reconnect_keeps_the_unsent_draft_choice_through_first_send() {
+        for offline in [false, true] {
+            for selected in [false, true] {
+                let ctx = Context::default();
+                let (bridge, original) = bridge::fixture::pair();
+                let mut app = Desktop::with_bridge(
+                    &ctx,
+                    Some(PathBuf::from("Project")),
+                    bridge,
+                    Default::default(),
+                );
+                app.elevation.elevated = Some(false);
+                app.online = true;
+                app.prefs.admin_for_new_chats = !selected;
+                app.draft = "same unsent draft".into();
+                if selected {
+                    app.select_admin(&ctx);
+                } else {
+                    app.leave_admin(PermissionMode::Auto, &ctx);
+                }
+                assert_eq!(app.admin_selected(), selected);
+                if offline {
+                    original.push(Notice::Offline("lost connection".into()));
+                    app.receive(&ctx);
+                } else {
+                    app.reset_connection();
+                }
+                assert!(!app.online && !app.admin_active() && !app.elevation.blocking());
+                let (replacement, mut peer) = bridge::fixture::pair();
+                app.bridge = replacement;
+                peer.push(Notice::Ready);
+                app.receive(&ctx);
+                assert!(std::iter::from_fn(|| peer.next()).all(|(_, name, _)| name != "chat"));
+                assert_eq!(app.admin_selected(), selected, "offline={offline}");
+                assert_eq!(app.prefs.admin_for_new_chats, !selected);
+                assert_eq!(app.draft, "same unsent draft");
+                app.accounts.info = json!({"default_available":true,"default_model":"chosen"});
+                app.submit();
+                let (id, method, _) = peer.next().unwrap();
+                assert_eq!(method, "new");
+                peer.reply(id, "new", Ok(json!({"session":{"session_id":"fresh"}})));
+                app.receive(&ctx);
+                let (id, method, _) = peer.next().unwrap();
+                assert_eq!(method, "attach");
+                peer.reply(id, "attach", Ok(json!({
+                    "session":{"session_id":"fresh","folderless":false,"cwd":"Project","model":"chosen"},
+                    "attached":true,"running":false,"recovery_required":false,"live_tail":[],"replay":[],"queue":[],"pending_gates":[]
+                })));
+                app.receive(&ctx);
+                assert!(!app.admin_active());
+                assert_eq!(app.elevation.pending(), selected.then_some(Request::Send));
+                let sent: Vec<_> = std::iter::from_fn(|| peer.next())
+                    .filter(|(_, name, _)| name == "chat")
+                    .collect();
+                if selected {
+                    assert!(sent.is_empty());
+                } else {
+                    assert_eq!(sent.len(), 1);
+                    assert_eq!(sent[0].2["text"], "same unsent draft");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn admin_reconnect_never_restores_a_binding_request_or_another_drafts_choice() {
+        let ctx = Context::default();
+        let (bridge, _peer) = bridge::fixture::pair();
+        let mut app = Desktop::with_bridge(
+            &ctx,
+            Some(PathBuf::from("Project")),
+            bridge,
+            Default::default(),
+        );
+        app.elevation.elevated = Some(false);
+        app.online = true;
+        app.select_admin(&ctx);
+        app.activate_blank("@another", app.project.clone(), false);
+        assert!(!app.admin_selected());
+        app.select_admin(&ctx);
+        app.elevation.request(Request::DefaultForNewChats);
+        app.reset_connection();
+        assert!(app.elevation.pending().is_none() && !app.admin_selected());
+        app.session = "fresh".into();
+        app.elevation.on_send = Some(true);
+        app.elevation.request(Request::Send);
+        app.reset_connection();
+        assert!(app.elevation.pending().is_none() && !app.admin_selected());
+        app.elevation.bind("fresh");
+        app.reset_connection();
+        assert!(!app.elevation.paired() && !app.admin_active());
+    }
+
     #[test]
     fn admin_default_waits_for_first_send_and_never_follows_a_chat_switch() {
         let (bridge, mut peer) = bridge::fixture::pair();
@@ -336,7 +465,7 @@ mod tests {
         assert_eq!(app.confirmed_admin_request(&ctx), None);
         assert!(!app.admin_active() && !app.elevation.blocking());
         assert!(std::iter::from_fn(|| peer.next()).all(|(_, name, _)| name != "chat"));
-        app.elevation.publish(&ctx);
+        app.publish_admin_offer(&ctx);
         request_admin(&ctx);
         assert_eq!(
             app.confirmed_admin_request(&ctx),
@@ -348,6 +477,88 @@ mod tests {
         assert!(app.admin_active() && !app.elevation.blocking());
         app.elevation.detach();
         assert!(!app.admin_active());
+    }
+
+    #[test]
+    fn admin_receipt_offer_tracks_the_attached_idle_chat_and_connection() {
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        design::fonts(&ctx);
+        let (bridge, mut peer) = bridge::fixture::pair();
+        let mut app =
+            Desktop::with_bridge(&ctx, PathBuf::from("Project"), bridge, Default::default());
+        app.elevation = State::standard_windows_fixture();
+        app.theme.motion = false;
+        app.online = true;
+        app.model = "fixture".into();
+        app.connection_workspace_tools = Some(true);
+        app.prefs.expand_tools = true;
+        app.session = "work".into();
+        app.conversation.attach(&json!({
+            "session":{"session_id":"work"},"running":false,
+            "replay":[
+                {"event":"turn_start","session":"work","turn_id":"t","journal_n":1},
+                {"event":"action","session":"work","journal_n":2,"tool":"exec","call_id":"c",
+                 "arguments":{"cmd":"Get-Item example.txt"}},
+                {"event":"tool_result","session":"work","journal_n":3,"call_id":"c",
+                 "tool":"exec","executed":true,"status":"failed","error_kind":"environment",
+                 "text":"Access denied.","meta":{"exit_code":1,"cancelled":false,
+                 "timed_out":false,"windows_access_hint":"access_denied"}},
+                {"event":"turn_end","session":"work","turn_id":"t","journal_n":4,
+                 "reason":"interrupted"}
+            ]
+        }));
+        let check = |app: &mut Desktop, expected| {
+            let out = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(990., 850.))),
+                    ..Default::default()
+                },
+                |ctx| app.paint(ctx),
+            );
+            let painted = |text: &str| {
+                out.shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape, Shape::Text(line) if line.galley.text() == text))
+            };
+            assert!(painted("Access denied."));
+            assert!(painted(tr("The command reported access denied. Check the target permissions. Approving a command in Kepik does not change Windows permissions.")));
+            let tree = out.platform_output.accesskit_update.as_ref().unwrap();
+            let offered = tree
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some(tr("Request administrator access")));
+            assert_eq!(offered, expected);
+            assert!(!app.elevation.blocking());
+        };
+        check(&mut app, true);
+        request_admin(&ctx);
+        app.connection_workspace_tools = Some(false);
+        check(&mut app, false);
+        app.connection_workspace_tools = Some(true);
+        app.conversation.frame(&json!({
+            "event":"turn_start","session":"work","turn_id":"retry","continued_from_turn":"t"
+        }));
+        check(&mut app, false);
+        app.conversation.frame(&json!({
+            "event":"turn_end","session":"work","turn_id":"retry","reason":"done"
+        }));
+        check(&mut app, true);
+        app.online = false;
+        check(&mut app, false);
+        app.online = true;
+        app.session.clear();
+        check(&mut app, false);
+        app.session = "work".into();
+        check(&mut app, true);
+        request_admin(&ctx);
+        app.session = "other".into();
+        app.conversation
+            .attach(&json!({"session":{"session_id":"other"}}));
+        assert!(app.admin_offer_chat().is_some());
+        app.elevation.warning_confirmed = true;
+        assert_eq!(app.confirmed_admin_request(&ctx), None);
+        assert!(!app.elevation.blocking() && peer.next().is_none());
     }
 
     #[test]
@@ -406,9 +617,15 @@ mod tests {
         ctx.enable_accesskit();
         design::fonts(&ctx);
         let mut app = Desktop::with_bridge(&ctx, None, bridge, Default::default());
+        app.theme = design::Theme::new(Color32::BLUE, true, false);
         app.draft = "untouched".into();
         app.elevation.elevated = Some(false);
-        app.elevation.publish(&ctx);
+        app.online = true;
+        app.project = Some(PathBuf::from("Project"));
+        app.session = "work".into();
+        app.conversation
+            .attach(&json!({"session":{"session_id":"work"}}));
+        app.publish_admin_offer(&ctx);
         for kind in [Request::ElevateChat, Request::DefaultForNewChats] {
             if kind == Request::ElevateChat {
                 request_admin(&ctx);

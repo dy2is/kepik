@@ -218,18 +218,32 @@ impl Desktop {
                                 }
                                 let can_run =
                                     self.prefs.effective_access() != AccessLevel::ReadOnly;
-                                let mut children = can_run
-                                    && self.prefs.subagents_enabled.unwrap_or_else(|| {
-                                        report
-                                            .as_ref()
-                                            .and_then(|r| r["subagents_enabled"].as_bool())
-                                            .unwrap_or(true)
-                                    });
+                                self.restart_notice(ui);
+                                let active_children = report
+                                    .as_ref()
+                                    .and_then(|r| r["subagents_enabled"].as_bool());
+                                let mut children = can_run && self.prefs.subagents_enabled
+                                    .or(active_children)
+                                    .unwrap_or(true);
                                 ui.add_enabled_ui(can_run, |ui| {
                                     if toggle(ui, t, &mut children, tr("Allow sub-agents")) {
                                         self.prefs.subagents_enabled = Some(children);
                                     }
                                 });
+                                if !can_run {
+                                    subtitle(ui, t, tr("Sub-agents are off in read-only projects."));
+                                } else {
+                                    subtitle(ui, t, tr("The model can delegate independent tasks. This may cost more. Start a message with /solo to skip delegation for one turn."));
+                                    if self.elevation.paired() {
+                                        subtitle(ui, t, tr("Sub-agents are off in Admin mode. This choice applies to standard chats."));
+                                    } else if active_children.is_some_and(|active| active != children) {
+                                        subtitle(ui, t, tr(if children {
+                                            "Currently off. Saved as on for the next launch."
+                                        } else {
+                                            "Currently on. Saved as off for the next launch."
+                                        }));
+                                    }
+                                }
                                 let mut spine =
                                     self.prefs.context_spine_enabled.unwrap_or_else(|| {
                                         report
@@ -275,14 +289,27 @@ impl Desktop {
                 || self.permissions.pending.is_some()
             {
                 subtitle(ui, t, tr("Checking access with Kepik…"));
-            } else if !self.permissions.error.is_empty() {
+            } else if !self.permissions.error.is_empty() || self.default_access_unconfirmed() {
                 subtitle(ui, t, tr("Kepik could not confirm this access mode. Check permissions before sending."));
             } else if self.elevation.paired() {
                 subtitle(
                     ui,
                     t,
-                    tr("These defaults apply outside Admin. This chat keeps its current access."),
+                    if self.sync_permissions_on_ready {
+                        self.kept_access_notice()
+                    } else {
+                        tr("These defaults apply outside Admin. This chat keeps its current access.")
+                    },
                 );
+            } else if self.default_access_refused() {
+                subtitle(ui, t, self.kept_access_notice());
+                if self.permissions.is_override {
+                    subtitle(
+                        ui,
+                        t,
+                        &format!("{} · {}", tr("This chat"), self.permissions.mode.label()),
+                    );
+                }
             } else if let Some(report) = report.as_ref() {
                 subtitle(
                     ui,
@@ -311,4 +338,119 @@ impl Desktop {
             }
         });
     }
+}
+
+#[test]
+fn permission_footer_reports_a_refused_default_without_presenting_the_old_report() {
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    design::fonts(&ctx);
+    let (bridge, mut peer) = bridge::fixture::pair();
+    let (standard, mut defaults) = bridge::fixture::pair();
+    let mut app = Desktop::with_bridge(
+        &ctx,
+        PathBuf::from("chosen"),
+        bridge,
+        Preferences::default(),
+    );
+    app.theme.motion = false;
+    app.online = true;
+    app.session = "chat".into();
+    app.permissions.session_id = app.session.clone();
+    app.permissions.mode = PermissionMode::Ask;
+    app.permissions.is_override = true;
+    let report = json!({
+        "effects_posture":"project","enabled_tools":["read","edit","exec"],
+        "sandbox":{"available":true,"network":"isolated","command_root":"project","kind":"bubblewrap"}
+    });
+    app.capabilities_report = Some(report.clone());
+    let old_default = format!("{} · {}", tr("Default"), sandbox_summary(&report));
+    let own_mode = format!("{} · {}", tr("This chat"), PermissionMode::Ask.label());
+    let kept = tr("Could not confirm the new defaults. This chat keeps the access you chose.");
+    let admin_kept = tr("Could not confirm the new defaults. This chat still has Admin access.");
+    let checking = tr("Checking access with Kepik…");
+    // Every line must be both painted and exposed to assistive technology.
+    let footer = |app: &mut Desktop| {
+        let out = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(720., 1200.))),
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| app.access_preferences(ui));
+            },
+        );
+        let tree = out.platform_output.accesskit_update.unwrap();
+        let mut lines = vec![];
+        for shape in &out.shapes {
+            if let Shape::Text(text) = &shape.shape {
+                let line = text.galley.text();
+                if tree
+                    .nodes
+                    .iter()
+                    .any(|(_, node)| node.value() == Some(line) || node.label() == Some(line))
+                {
+                    lines.push(line.to_owned());
+                }
+            }
+        }
+        lines
+    };
+    let has = |lines: &[String], text: &str| lines.iter().any(|line| line == text);
+    let no_default = |lines: &[String]| {
+        let prefix = format!("{} · ", tr("Default"));
+        !lines.iter().any(|line| line.starts_with(&prefix))
+    };
+
+    let lines = footer(&mut app);
+    assert!(
+        has(&lines, &old_default) && has(&lines, &own_mode),
+        "{lines:?}"
+    );
+    assert!(!has(&lines, kept) && !has(&lines, admin_kept));
+
+    // The old report stays loaded, but it no longer describes the default.
+    app.sync_global_permissions();
+    let (id, method, _) = peer.next().unwrap();
+    let lines = footer(&mut app);
+    assert!(has(&lines, checking) && !has(&lines, kept) && no_default(&lines));
+    peer.reply(id, &method, Err("refused".into()));
+    app.receive(&ctx);
+    assert!(app.capabilities_report.is_some());
+    let lines = footer(&mut app);
+    assert!(has(&lines, kept) && has(&lines, &own_mode), "{lines:?}");
+    assert!(no_default(&lines) && !has(&lines, checking), "{lines:?}");
+
+    // The check wins over the earlier refusal until the daemon replies.
+    app.sync_global_permissions();
+    let (id, method, _) = peer.next().unwrap();
+    let lines = footer(&mut app);
+    assert!(has(&lines, checking) && !has(&lines, kept) && no_default(&lines));
+    peer.reply(id, &method, Ok(json!({"scope":"global","mode":"auto"})));
+    app.receive(&ctx);
+    let (id, method, _) = peer.next().unwrap();
+    assert_eq!(method, "capabilities");
+    peer.reply(id, &method, Ok(report));
+    app.receive(&ctx);
+    let lines = footer(&mut app);
+    assert!(
+        has(&lines, &old_default) && has(&lines, &own_mode),
+        "{lines:?}"
+    );
+    assert!(!has(&lines, kept) && !has(&lines, checking));
+
+    // An Admin chat saves the defaults through its standard worker.
+    let outside = tr("These defaults apply outside Admin. This chat keeps its current access.");
+    app.elevation.bind("chat");
+    app.standard_settings = standard_settings::Worker::with_bridge(standard);
+    let lines = footer(&mut app);
+    assert!(has(&lines, outside) && !has(&lines, admin_kept));
+    app.sync_global_permissions();
+    let (id, method, _) = defaults.next().unwrap();
+    defaults.reply(id, &method, Err("refused".into()));
+    app.receive(&ctx);
+    let lines = footer(&mut app);
+    assert!(has(&lines, admin_kept), "{lines:?}");
+    assert!(!has(&lines, kept) && !has(&lines, outside) && no_default(&lines));
+    assert!(peer.next().is_none());
 }

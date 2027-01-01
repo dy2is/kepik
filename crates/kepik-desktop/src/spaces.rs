@@ -82,8 +82,19 @@ impl Desktop {
         self.project.as_deref().filter(|p| !managed(p))
     }
 
+    // Importing into the current project does not navigate away from the
+    // conversation bound to an administrator daemon.
+    pub(super) fn can_add_to_conversation(&self) -> bool {
+        self.online
+            && !self.controls_locked()
+            && self.accounts.request.is_none()
+            && !self.threads.blocking()
+            && !self.elevation.blocking()
+            && (!self.elevation.paired() || self.admin_active())
+    }
+
     pub(super) fn choose_attachments(&mut self, ctx: &Context, folders: bool) {
-        if !self.can_switch_in_scope() {
+        if !self.can_add_to_conversation() || self.project.is_none() {
             return;
         }
         if self.attachments.len() >= crate::attachments::MAX_ATTACHMENTS {
@@ -103,7 +114,7 @@ impl Desktop {
     }
 
     pub(super) fn import_paths(&mut self, ctx: &Context, paths: Vec<PathBuf>) {
-        if !self.can_switch_in_scope() || self.threads.blocking() || paths.is_empty() {
+        if !self.can_add_to_conversation() || paths.is_empty() {
             return;
         }
         let Some(root) = self.project.clone() else {
@@ -166,8 +177,61 @@ impl Desktop {
             }
         }
         self.importing = None;
-        self.panel = None;
+        // A drop can finish after the user opened a different panel, including
+        // the confirmation that protects this draft on window close.
+        if self.panel == Some(Panel::Folder) {
+            self.panel = None;
+        }
     }
+}
+
+#[test]
+fn import_completion_only_dismisses_its_own_panel() {
+    let ctx = Context::default();
+    let (bridge, mut peer) = bridge::fixture::pair();
+    let project = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    let path = source.path().join("draft..old.txt");
+    fs::write(&path, "notes").unwrap();
+    let mut app = Desktop::with_bridge(
+        &ctx,
+        Some(project.path().to_owned()),
+        bridge,
+        Preferences::default(),
+    );
+    app.draft = "Keep this draft".into();
+    for (panel, result, after) in [
+        (
+            Panel::Exit,
+            imports::import(project.path(), &[path]),
+            Some(Panel::Exit),
+        ),
+        (
+            Panel::Settings,
+            Err(io::ErrorKind::NotFound.into()),
+            Some(Panel::Settings),
+        ),
+        (
+            Panel::Folder,
+            Err(io::ErrorKind::PermissionDenied.into()),
+            None,
+        ),
+    ] {
+        let (tx, rx) = mpsc::channel();
+        app.importing = Some(rx);
+        app.panel = Some(panel);
+        app.poll_import();
+        assert_eq!(app.panel, Some(panel));
+        tx.send(result).unwrap();
+        app.poll_import();
+        assert_eq!(app.panel, after);
+        assert!(app.importing.is_none());
+        assert_eq!(app.draft, "Keep this draft");
+        assert_eq!(app.attachments.len(), 1);
+        assert_eq!(app.attachments[0].name, "draft..old.txt");
+        assert!(app.attachments[0].belongs_to(Some(project.path())));
+    }
+    assert!(peer.next().is_none());
 }
 
 #[test]

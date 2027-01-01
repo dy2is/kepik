@@ -1,4 +1,7 @@
+mod connection;
 mod interaction;
+mod reasoning;
+mod tools;
 use super::*;
 use serde_json::json;
 
@@ -97,19 +100,21 @@ fn partial_output_marks_live_and_replayed_receipts_without_changing_text() {
 fn retry_status_replaces_itself_and_clears_without_transcript_rows() {
     let mut c = attached();
     send(&mut c, "turn_start", json!({"turn_id":"root"}));
+    // An older daemon sends no class with its slow start.
     let retry =
         |turn, attempt| json!({"turn_id":turn,"status":524,"attempt":attempt,"delay_ms":16000});
+    let words = tr("The service is slow to answer, trying again in {} s").replace("{}", "16");
     send(&mut c, "provider_retry", retry("old", 3));
     assert!(c.tool_progress().is_none());
     for attempt in [1, 12] {
         send(&mut c, "provider_retry", retry("root", attempt));
         assert_eq!(
             c.tool_progress().unwrap(),
-            format!(
-                "HTTP 524 · {} {attempt} · {} 16 s",
-                tr("Retry number"),
-                tr("Wait time")
-            )
+            if attempt == 1 {
+                words.clone()
+            } else {
+                format!("{words} ({} {attempt})", tr("attempt"))
+            }
         );
     }
     assert!(c.rows.is_empty());
@@ -123,6 +128,374 @@ fn retry_status_replaces_itself_and_clears_without_transcript_rows() {
     );
     send(&mut c, "provider_retry", retry("root", 14));
     assert!(c.provider_retry.is_none());
+}
+
+#[test]
+fn attach_uses_only_the_remaining_retry_of_the_active_turn() {
+    let mut snapshot = json!({"session":{"session_id":"project"},"running":true,"replay":[
+        {"session":"project","event":"turn_start","turn_id":"t","journal_n":1},
+        {"session":"project","event":"provider_request","turn_id":"t","request_id":"r","journal_n":2,"replayed":true},
+        {"session":"project","event":"retry","turn_id":"t","retry":9,"delay_ms":90000,"class":"server","journal_n":3}
+    ]});
+    let mut c = attached();
+    c.attach(&snapshot);
+    assert!(c.tool_progress().is_none() && c.waiting_since.is_some());
+    snapshot["active_retry"] =
+        json!({"turn_id":"t","class":"transport","attempt":3,"delay_ms":2400});
+    c.attach(&snapshot);
+    assert_eq!(
+        c.tool_progress().unwrap(),
+        format!(
+            "{} ({} 3)",
+            tr("No connection, trying again in {} s").replace("{}", "3"),
+            tr("attempt")
+        )
+    );
+    assert!(c.rows.is_empty() && c.waiting_since.is_none());
+    send(
+        &mut c,
+        "provider_request",
+        json!({"turn_id":"t","request_id":"next"}),
+    );
+    assert!(c.tool_progress().is_none() && c.waiting_since.is_some());
+    assert_eq!(c.latest_turn(), Some("t"));
+    send(&mut c, "turn_end", json!({"turn_id":"t","reason":"done"}));
+    assert!(c.rows.is_empty());
+}
+
+#[test]
+fn attach_never_recovers_a_wait_for_a_different_or_finished_turn() {
+    let snapshot = json!({"session":{"session_id":"project"},"running":true,
+        "active_retry":{"turn_id":"t","class":"server","status":503,"attempt":3,"delay_ms":2400},
+        "replay":[{"session":"project","event":"turn_start","turn_id":"t","journal_n":1}]});
+    let mut c = attached();
+    c.attach(&snapshot);
+    assert!(c.tool_progress().is_some());
+    for id in ["previous", ""] {
+        let mut stale = snapshot.clone();
+        stale["active_retry"]["turn_id"] = json!(id);
+        c.attach(&stale);
+        assert!(c.provider_retry.is_none());
+    }
+    for (field, value) in [
+        ("running", json!(false)),
+        ("active_objective", json!({"turn_id":"another"})),
+        ("pending_gates", json!([{"gate_id":"g"}])),
+        (
+            "live_tail",
+            json!([{"session":"project","event":"turn_end","turn_id":"t","reason":"done","journal_n":2}]),
+        ),
+    ] {
+        let mut stale = snapshot.clone();
+        stale[field] = value;
+        c.attach(&stale);
+        assert!(c.provider_retry.is_none() && c.rows.is_empty(), "{field}");
+    }
+}
+
+#[test]
+fn an_old_attempt_cannot_cancel_the_current_wait_or_hide_a_terminal_error() {
+    for kind in [
+        "provider_done",
+        "provider_error",
+        "provider_cancelled",
+        "error",
+    ] {
+        let mut c = attached();
+        send(&mut c, "turn_start", json!({"turn_id":"t"}));
+        for id in ["first", "second"] {
+            send(
+                &mut c,
+                "provider_request",
+                json!({"turn_id":"t","request_id":id}),
+            );
+        }
+        let since = c.waiting_since.unwrap();
+        let late = json!({"turn_id":"t","request_id":"first","terminal":false,"message":"old"});
+        send(&mut c, kind, late.clone());
+        assert_eq!(c.waiting_since, Some(since), "{kind}");
+        assert!(c.rows.is_empty());
+        send(
+            &mut c,
+            "provider_retry",
+            json!({"turn_id":"t","class":"server","attempt":1,"delay_ms":2000}),
+        );
+        send(&mut c, kind, late);
+        send(
+            &mut c,
+            kind,
+            json!({"turn_id":"t","request_id":"second","terminal":false,"message":"late"}),
+        );
+        assert!(c.tool_progress().is_some() && c.rows.is_empty());
+        send(
+            &mut c,
+            "error",
+            json!({"turn_id":"t","request_id":"first","terminal":true,"classification":"stall","message":"final"}),
+        );
+        assert!(!c.busy() && c.provider_retry.is_none());
+        assert!(
+            matches!(c.rows.as_slice(), [Row::Error {text, superseded:false, ..}]
+            if text == tr("The service stopped answering. Continue here to try again."))
+        );
+    }
+}
+
+#[test]
+fn a_timeout_note_and_countdown_share_one_temporary_status() {
+    let start = json!({"session":"project","event":"turn_start","turn_id":"root","journal_n":1});
+    for text in [
+        "The provider timed out (HTTP 524). Kepik will retry automatically. You can stop at any time.",
+        "The service is slow to answer. Kepik will retry automatically. You can stop at any time.",
+    ] {
+        let note = json!({"session":"project","event":"note","text":text,"journal_n":2});
+        let mut c = attached();
+        c.attach(&json!({"session":{"session_id":"project"},"running":true,"replay":[start,note]}));
+        let fallback = c.tool_progress().unwrap();
+        assert_eq!(fallback, tr(TIMEOUT_NOTE));
+        assert!(!fallback.contains("524"));
+        send(&mut c, "provider_retry", json!({"turn_id":"root","status":524,"attempt":1,"delay_ms":1000}));
+        c.frame(&note);
+        assert_eq!(c.tool_progress().unwrap(), tr(TIMEOUT_RETRY).replace("{}", "1"));
+        assert!(c.rows.is_empty());
+        send(&mut c, "provider_request", json!({"turn_id":"root","request_id":"r"}));
+        assert!(c.tool_progress().is_none());
+        send(&mut c, "note", json!({"text":"Other note"}));
+        assert!(matches!(c.rows.as_slice(), [Row::Note(s)] if s == "Other note"));
+        c.attach(&json!({"session":{"session_id":"project"},"running":false,"replay":[start,note,
+            {"session":"project","event":"turn_end","turn_id":"root","reason":"done","journal_n":3}]}));
+        assert!(c.rows.is_empty() && c.tool_progress().is_none());
+    }
+}
+
+#[test]
+fn a_short_retry_is_silent_and_a_network_retry_needs_no_status() {
+    let mut c = attached();
+    send(&mut c, "turn_start", json!({"turn_id":"t"}));
+    for ms in [0, 999, 1000] {
+        send(
+            &mut c,
+            "provider_retry",
+            json!({"turn_id":"t","class":"transport","attempt":1,"delay_ms":ms}),
+        );
+        if ms < 1000 {
+            assert!(c.tool_progress().is_none());
+        } else {
+            assert_eq!(
+                c.tool_progress().unwrap(),
+                tr("No connection, trying again in {} s").replace("{}", "1")
+            );
+        }
+    }
+    send(
+        &mut c,
+        "provider_request",
+        json!({"turn_id":"t","request_id":"r"}),
+    );
+    assert!(c.tool_progress().is_none());
+}
+
+#[test]
+fn every_wait_before_a_retry_names_its_cause() {
+    for (class, status, words) in [
+        (
+            Some("server"),
+            Some(503),
+            "Service busy, trying again in {} s",
+        ),
+        (
+            Some("rate_limit"),
+            Some(429),
+            "Too many requests, trying again in {} s",
+        ),
+        (
+            Some("transport"),
+            None,
+            "No connection, trying again in {} s",
+        ),
+        (
+            Some("timeout"),
+            Some(504),
+            "The service is slow to answer, trying again in {} s",
+        ),
+        (
+            Some("new kind"),
+            Some(500),
+            "Service busy, trying again in {} s",
+        ),
+        (None, Some(503), "Service busy, trying again in {} s"),
+    ] {
+        let mut c = attached();
+        send(&mut c, "turn_start", json!({"turn_id":"root"}));
+        let mut wait = json!({"turn_id":"root","attempt":2,"delay_ms":3200});
+        if let Some(class) = class {
+            wait["class"] = json!(class);
+        }
+        if let Some(status) = status {
+            wait["status"] = json!(status);
+        }
+        send(&mut c, "provider_retry", wait);
+        assert_eq!(
+            c.tool_progress().unwrap(),
+            format!("{} ({} 2)", tr(words).replace("{}", "4"), tr("attempt")),
+        );
+        send(
+            &mut c,
+            "provider_request",
+            json!({"turn_id":"root","request_id":"next"}),
+        );
+        assert!(c.tool_progress().is_none());
+    }
+}
+
+#[test]
+fn a_reply_that_goes_silent_says_that_kepik_is_waiting() {
+    let mut c = attached();
+    let back = |c: &mut Conversation, seconds| {
+        *c.waiting_since.as_mut().unwrap() -= std::time::Duration::from_secs(seconds);
+    };
+    send(&mut c, "turn_start", json!({"turn_id":"root"}));
+    send(
+        &mut c,
+        "provider_request",
+        json!({"turn_id":"root","request_id":"r"}),
+    );
+    for kind in ["thinking", "assistant_delta", "text"] {
+        send(&mut c, kind, json!({"turn_id":"root","text":"Part"}));
+        back(&mut c, 7);
+        assert!(c.model_wait().is_none(), "a short pause is normal");
+        back(&mut c, 8);
+        assert!(c.model_wait().unwrap().contains("15 s"));
+    }
+    send(&mut c, "text", json!({"turn_id":"root","text":"more"}));
+    assert!(c.model_wait().is_none());
+    // A tool has its own indicator, and a finished reply waits for nothing.
+    for (kind, fields) in [
+        (
+            "tool",
+            json!({"turn_id":"root","tool":"read","call_id":"c"}),
+        ),
+        ("turn_end", json!({"turn_id":"root","reason":"done"})),
+    ] {
+        send(&mut c, "text", json!({"turn_id":"root","text":"more"}));
+        send(&mut c, kind, fields);
+        assert!(c.waiting_since.is_none(), "{kind}");
+    }
+    // Replayed text is history, not a live reply.
+    send(&mut c, "turn_start", json!({"turn_id":"next"}));
+    send(
+        &mut c,
+        "text",
+        json!({"turn_id":"next","text":"old","replayed":true}),
+    );
+    assert!(c.waiting_since.is_none());
+}
+
+#[test]
+fn an_attached_live_tail_keeps_watching_the_open_request() {
+    for kind in ["text", "thinking", "stream_thinking", "assistant_delta"] {
+        let mut snapshot = json!({"session":{"session_id":"s"},"running":true,
+            "replay":[
+                {"session":"s","journal_n":1,"event":"turn_start","turn_id":"t","replayed":true},
+                {"session":"s","journal_n":2,"event":"provider_request","turn_id":"t","request_id":"r","replayed":true}
+            ],
+            "live_tail":[{"session":"s","journal_n":3,"event":kind,"turn_id":"t","text":"Part"}]});
+        let mut c = Conversation::default();
+        c.attach(&snapshot);
+        *c.waiting_since.as_mut().unwrap() -= std::time::Duration::from_secs(15);
+        assert!(c.model_wait().unwrap().contains("15 s"), "{kind}");
+        c.frame(&json!({"session":"s","event":"text","turn_id":"t","text":"more"}));
+        assert!(c.waiting_since.is_some() && c.model_wait().is_none());
+        snapshot["running"] = json!(false);
+        c.attach(&snapshot);
+        assert!(c.waiting_since.is_none());
+        snapshot["running"] = json!(true);
+        for end in [
+            "tool",
+            "action",
+            "provider_done",
+            "provider_error",
+            "turn_end",
+        ] {
+            snapshot["replay"].as_array_mut().unwrap().push(
+                json!({"session":"s","journal_n":4,"event":end,"turn_id":"t",
+                "request_id":"r","tool":"read","call_id":"c","reason":"done"}),
+            );
+            c.attach(&snapshot);
+            assert!(c.waiting_since.is_none(), "{kind} after {end}");
+            snapshot["replay"].as_array_mut().unwrap().pop();
+        }
+    }
+}
+
+#[test]
+fn compact_agent_rows_show_the_task_below_the_tool() {
+    let mut c = attached();
+    let task = "Check gallery sizes";
+    send(&mut c, "turn_start", json!({"turn_id":"root"}));
+    send(
+        &mut c,
+        "subagent_spawn",
+        json!({"handle":"h","name":"Alba","child_session_id":"sid","task":task}),
+    );
+    send(
+        &mut c,
+        "subagent_progress",
+        json!({"handle":"h","active_tool":"read"}),
+    );
+    let ctx = egui::Context::default();
+    crate::design::fonts(&ctx);
+    let theme = crate::design::Theme::new(egui::Color32::BLUE, false, false);
+    theme.apply(&ctx);
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(332., 420.),
+        )),
+        ..Default::default()
+    };
+    let out = ctx.run(input, |ctx| {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| {
+                c.show(ui, &theme, true);
+            });
+    });
+    let y = |s: &str| {
+        out.shapes
+            .iter()
+            .find_map(|p| match &p.shape {
+                egui::Shape::Text(t) if t.galley.text() == s => Some(t.pos.y),
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert!(y(task) > y(&format!("{} · {}", tr("Last tool"), tool_label("read"))));
+}
+
+#[test]
+fn launch_receipt_does_not_finish_the_child() {
+    let mut c = attached();
+    send(&mut c, "turn_start", json!({"turn_id":"root"}));
+    send(&mut c, "tool", json!({"call_id":"c","tool":"spawn"}));
+    send(
+        &mut c,
+        "subagent_spawn",
+        json!({"handle":"h","name":"Alba","child_session_id":"sid","call_id":"c"}),
+    );
+    for kind in ["result", "tool_result"] {
+        send(
+            &mut c,
+            kind,
+            json!({"tool":"spawn","call_id":"c","status":"succeeded","executed":true,"meta":{"launched":true}}),
+        );
+        assert!(c.active(0));
+    }
+    send(
+        &mut c,
+        "subagent_finish",
+        json!({"handle":"h","status":"completed","report_ok":true}),
+    );
+    assert!(!c.active(0));
 }
 
 #[test]
@@ -237,10 +610,233 @@ fn child_public_tail_replaces_in_place_and_commits_once() {
     );
 }
 
+#[test]
+fn session_usage_replaces_snapshots_without_recounting_or_crossing_chats() {
+    let report = |attempts| {
+        json!({"attempts":attempts,"observations":1,"partial":true,
+        "input_tokens":8765,"cache_read_tokens":0,"output_tokens":null})
+    };
+    let mut c = attached();
+    assert!(c.usage_for("project").is_none());
+    send(&mut c, "turn_start", json!({"turn_id":"a"}));
+    send(
+        &mut c,
+        "turn_end",
+        json!({"turn_id":"a","session_usage":report(2)}),
+    );
+    send(
+        &mut c,
+        "turn_end",
+        json!({"turn_id":"a","session_usage":report(4)}),
+    );
+    let live = c.usage_for("project").unwrap();
+    assert_eq!(live.attempts, 2);
+    assert_eq!(live.cache_read_tokens, Some(0));
+    assert_eq!(live.output_tokens, None);
+    assert!(live.partial && c.usage_for("unrelated").is_none());
+
+    c.attach(&json!({"session":{"session_id":"project"},"session_usage":report(3),
+        "replay":[{"session":"project","event":"turn_end","turn_id":"a","session_usage":report(2)}]}));
+    assert_eq!(c.usage_for("project").unwrap().attempts, 3);
+    send(&mut c, "turn_start", json!({"turn_id":"b"}));
+    c.frame(
+        &json!({"session":"elsewhere","turn_id":"b","event":"turn_end","session_usage":report(9)}),
+    );
+    send(
+        &mut c,
+        "turn_end",
+        json!({"turn_id":"a","session_usage":report(7)}),
+    );
+    assert_eq!(c.usage_for("project").unwrap().attempts, 3);
+    send(
+        &mut c,
+        "turn_end",
+        json!({"turn_id":"b","session_usage":report(5)}),
+    );
+    assert_eq!(c.usage_for("project").unwrap().attempts, 5);
+    c.attach(&json!({"session":{"session_id":"other"},"session_usage":report(0)}));
+    assert!(c.usage_for("other").is_none());
+    assert!(c.usage_for("project").is_none());
+}
+
 fn send(c: &mut Conversation, kind: &str, mut fields: Value) {
     fields["session"] = json!("project");
     fields["event"] = json!(kind);
     c.frame(&fields);
+}
+
+#[test]
+fn omitted_input_media_follows_the_original_photo_through_queued_steering() {
+    let replay = [
+        json!({"session":"project","event":"turn_start","turn_id":"a","journal_n":1}),
+        json!({"session":"project","event":"user","turn_id":"a","journal_n":2,"text":"Compare",
+               "attachments":[{"relative_path":"attachments-abcdef1234/1/shot.png"}]}),
+        json!({"session":"project","event":"user","turn_id":"a","journal_n":3,
+               "steer":true,"steer_qid":"q","text":"Read the sign."}),
+        json!({"session":"project","event":"provider_request","turn_id":"a","journal_n":4,
+               "request_id":"r","omitted_input_media_n":2,
+               "input_image_omission":{"omitted":1,"total":1}}),
+        json!({"session":"project","event":"provider_request","turn_id":"a","journal_n":5,
+               "request_id":"retry","omitted_input_media_n":2}),
+    ];
+    for live in [true, false] {
+        let mut c = attached();
+        if live {
+            for mut event in replay.clone() {
+                if event["event"] == "provider_request" {
+                    event["context_n"] =
+                        event.as_object_mut().unwrap().remove("journal_n").unwrap();
+                }
+                c.frame(&event);
+            }
+        } else {
+            c.attach(&json!({"session":{"session_id":"project"},"replay":replay}));
+        }
+        assert_eq!(
+            c.omitted_image_rows,
+            HashMap::from([(
+                0,
+                Some(InputImageOmission {
+                    omitted: 1,
+                    total: 1
+                })
+            )])
+        );
+        assert!(
+            matches!(&c.rows[..], [Row::User(a), Row::User(b)] if a == "Compare" && b == "Read the sign.")
+        );
+    }
+
+    for (row, key, value) in [
+        (2, "steer", json!(false)),
+        (2, "steer_qid", Value::Null),
+        (2, "has_media", json!(true)),
+        (3, "omitted_input_media_n", Value::Null),
+        (3, "omitted_input_media_n", json!(3)),
+    ] {
+        let mut events = replay.clone();
+        events[row][key] = value;
+        let mut c = attached();
+        c.attach(&json!({"session":{"session_id":"project"},"replay":events}));
+        assert!(c.omitted_image_rows.is_empty(), "{key}");
+    }
+}
+
+#[test]
+fn omitted_input_media_ignores_stale_unmatched_and_duplicate_requests() {
+    let mut c = attached();
+    let image = json!({"turn_id":"a","journal_n":2,"text":"",
+        "attachments":[{"relative_path":"attachments-abcdef1234/1/shot.png"}]});
+    let request = json!({"session":"project","event":"provider_request","turn_id":"a",
+        "request_id":"r","omitted_input_media_n":2});
+    send(&mut c, "turn_start", json!({"turn_id":"a"}));
+    c.frame(&request); // No accepted row yet. Never defer the marker.
+    send(&mut c, "user", image.clone());
+    c.frame(&request); // Same request ID cannot acquire a different meaning.
+    send(&mut c, "provider_done", request.clone());
+    send(&mut c, "provider_request", json!({"turn_id":"a"}));
+    for (key, value) in [
+        ("session", json!("another")),
+        ("turn_id", json!("other")),
+        ("turn_id", Value::Null),
+        ("omitted_input_media_n", json!("2")),
+        ("omitted_input_media_n", json!(99)),
+    ] {
+        let mut invalid = request.clone();
+        invalid["request_id"] = Value::Null;
+        invalid[key] = value;
+        c.frame(&invalid);
+    }
+    send(
+        &mut c,
+        "user",
+        json!({"turn_id":"a","journal_n":3,"text":"New objective","steer":true,
+            "attachments":[{"relative_path":"attachments-abcdef1234/2/notes.txt"}]}),
+    );
+    for n in [2, 3] {
+        send(
+            &mut c,
+            "provider_request",
+            json!({"turn_id":"a","omitted_input_media_n":n}),
+        );
+    }
+    let mut previous = image.clone();
+    previous["journal_n"] = json!(4);
+    send(&mut c, "user", previous);
+    send(&mut c, "turn_start", json!({"turn_id":"b"}));
+    send(
+        &mut c,
+        "provider_request",
+        json!({"turn_id":"b","omitted_input_media_n":4}),
+    );
+    assert!(c.omitted_image_rows.is_empty());
+
+    c.attach(&json!({"session":{"session_id":"project"}}));
+    send(&mut c, "turn_start", json!({"turn_id":"a"}));
+    send(&mut c, "user", image);
+    c.frame(&request);
+    assert_eq!(c.omitted_image_rows, HashMap::from([(0, None)]));
+    c.attach(&json!({"session":{"session_id":"another"}}));
+    c.frame(&request);
+    assert!(c.omitted_image_rows.is_empty() && c.rows.is_empty());
+}
+
+#[test]
+fn omitted_input_media_counts_require_a_matching_complete_list_on_first_dispatch() {
+    let images = (1..=4)
+        .map(|n| json!({"relative_path":format!("attachments-abcdef1234/{n}/shot.png")}))
+        .collect::<Vec<_>>();
+    for (counts, extra, exact) in [
+        (json!({"omitted":2,"total":4}), None, true),
+        (json!({"omitted":2,"total":3}), None, false),
+        (json!({"omitted":0,"total":4}), None, false),
+        (json!({"omitted":5,"total":4}), None, false),
+        (json!({"omitted":"2","total":4}), None, false),
+        (json!({"omitted":2}), None, false),
+        // A missing path is dropped by from_wire_json. Neither a count
+        // matching the four visible images nor one matching the five raw
+        // entries can establish which images were at the front.
+        (json!({"omitted":2,"total":4}), Some(json!({})), false),
+        (json!({"omitted":2,"total":5}), Some(json!({})), false),
+        (
+            json!({"omitted":2,"total":5}),
+            Some(json!({"relative_path":"attachments-abcdef1234/5/note.txt"})),
+            false,
+        ),
+    ] {
+        let mut files = images.clone();
+        if let Some(first) = extra {
+            files.insert(0, first);
+        }
+        let mut c = attached();
+        send(&mut c, "turn_start", json!({"turn_id":"a"}));
+        send(
+            &mut c,
+            "user",
+            json!({"turn_id":"a","journal_n":2,"attachments":files}),
+        );
+        send(
+            &mut c,
+            "provider_request",
+            json!({"turn_id":"a","request_id":"original","omitted_input_media_n":2,
+                "input_image_omission":counts}),
+        );
+        send(
+            &mut c,
+            "provider_request",
+            json!({"turn_id":"a","request_id":"retry","omitted_input_media_n":2,
+                "input_image_omission":{"omitted":1,"total":4}}),
+        );
+        let expected = exact.then_some(InputImageOmission {
+            omitted: 2,
+            total: 4,
+        });
+        assert_eq!(
+            c.omitted_image_rows,
+            HashMap::from([(0, expected)]),
+            "counts={counts}, files={files:?}"
+        );
+    }
 }
 
 #[test]
@@ -378,8 +974,7 @@ fn tool_only_quota_exit_matches_replay_without_counting_duplicate_frames() {
             .all(|row| matches!(row, Row::Activity(_))));
         assert!(
             matches!(&c.rows[84], Row::Error { text: error, chatgpt_usage: true, .. }
-            if error.contains(tr("Usage limit reached. Check the active account's usage before continuing."))
-                && error.ends_with(&format!("({code})")))
+            if error == tr("Usage limit reached. Check the active account's usage before continuing."))
         );
         assert!(matches!(&c.rows[85], Row::Note(note)
             if note == &format!("{} {counts}", tr("No text reply was recorded."))));
@@ -432,28 +1027,410 @@ fn provider_error_notices_agree_live_and_after_reopen() {
         send(
             &mut c,
             "error",
-            json!({(key):"technical", "provider_code":"context_length_exceeded"}),
+            json!({(key):"raw text", "provider_code":"context_length_exceeded"}),
         );
         send(&mut c, "turn_end", json!({"reason":"error"}));
         let [Row::Error {
             text: message,
             chatgpt_usage: false,
+            issue: Some(issue),
             ..
         }] = c.rows.as_slice()
         else {
             panic!("expected one error")
         };
-        assert!(message.ends_with("(context_length_exceeded)"));
-        assert!(!message.contains("technical"));
+        assert_eq!(message, tr("The model's context is full. Shorten the input or choose a model with a larger context."));
+        // The code moved from the sentence to the technical details.
+        assert_eq!(issue.detail, "context_length_exceeded: raw text");
         notices.push(message.clone());
     }
     assert_eq!(notices[0], notices[1]);
-    assert_eq!(
-        error_notice(&json!({"text":"journal error"})),
-        "journal error"
-    );
+    let notice = |text: &str| TerminalIssue::read(&json!({"text":text})).0;
+    assert_eq!(notice("journal error"), "journal error");
     let old = "provider stream failed: Responses stream reported an error";
-    assert_eq!(error_notice(&json!({"text":old})), tr("The model stopped without a recognized error code. You can continue in this conversation."));
+    assert_eq!(notice(old), tr("The model stopped without a recognized error code. You can continue in this conversation."));
+}
+
+#[test]
+fn service_errors_are_one_plain_sentence_with_or_without_a_code() {
+    let denied = "The service denied access. Check your key or the active account.";
+    let model = "This model is unavailable for the active account. Check the selected model.";
+    let full =
+        "The model's context is full. Shorten the input or choose a model with a larger context.";
+    let many = "Too many requests. Wait a little before continuing here.";
+    let limit = "Usage limit reached. Check the active account's usage before continuing.";
+    let down = "The service is temporarily unavailable. Continue here in a moment.";
+    let rejected = "The service rejected this request. Check the model and its options.";
+    let lost =
+        "Kepik lost its connection to the service. Check your connection, then continue here.";
+    let silent = "The service stopped answering. Continue here to try again.";
+    let setup =
+        "This connection is not set up correctly. Check its address and key in the settings.";
+    let cut =
+        "The model stopped without a recognized error code. You can continue in this conversation.";
+    let other = "The service returned an error. Continue here to try again.";
+    // Rows of older conversations: the text alone, in the exact words of the
+    // engine and the provider.
+    for (text, expected) in [
+        (r#"provider stream could not start: provider HTTP 401: {"error":{"message":"Bad key 503","code":null}}"#, denied),
+        ("provider stream could not start: provider HTTP 403: <html>", denied),
+        (r#"provider HTTP 404: {"error":{"message":"No such model"}}"#, model),
+        (r#"provider stream could not start: provider HTTP 400: {"error":{"message":"too long","code":"context_length_exceeded"}}"#, full),
+        (r#"provider stream could not start: provider HTTP 400: {"error":{"message":"bad option"}}"#, rejected),
+        ("provider stream could not start after 5 retries: provider HTTP 429 (retry after 3 s): {}", many),
+        ("retry ceiling reached for this objective (118 retries already journaled, 120 in total): provider HTTP 503: ", down),
+        (r#"provider stream failed: provider HTTP 429: {"error":{"code":"insufficient_quota"}}"#, limit),
+        ("provider HTTP 402: Insufficient Balance", limit),
+        ("provider stream could not start: Responses HTTP 500", down),
+        ("provider stream could not start after 3 retries: provider transport error: error sending request", lost),
+        ("provider stream failed after 3 retries: provider stream stalled during first content after 120s", silent),
+        ("provider stream could not start: provider configuration error: no endpoint", setup),
+        ("provider stream failed: incomplete provider stream: ended without [DONE]", cut),
+        ("provider stream ended without a finish event", cut),
+        ("provider stream failed: something new", other),
+    ] {
+        for fields in [
+            json!({"text":text}),
+            json!({"message":text,"terminal":true,"stage":"stream","classification":"unknown"}),
+        ] {
+            let (notice, issue) = TerminalIssue::read(&fields);
+            assert_eq!(notice, tr(expected), "{text}");
+            let issue = issue.unwrap();
+            assert!(issue.explained, "technical details stay available: {text}");
+            if expected == denied {
+                assert_eq!(issue.detail, if text.contains("401") { "HTTP 401" } else { "HTTP 403" });
+            } else {
+                assert_eq!(issue.detail, text);
+            }
+        }
+    }
+    // Newer rows carry facts, which win over any text.
+    for (fields, expected) in [
+        (
+            json!({"provider_code":"invalid_api_key","http_status":401}),
+            denied,
+        ),
+        (
+            json!({"provider_code":"model_not_found","http_status":404}),
+            model,
+        ),
+        (
+            json!({"provider_code":"rate_limit_exceeded","http_status":429}),
+            many,
+        ),
+        (
+            json!({"provider_code":"server_error","http_status":503}),
+            down,
+        ),
+        (json!({"http_status":529}), down),
+        (json!({"provider_code":"brand_new_code"}), other),
+        (
+            json!({"provider_code":"brand_new_code","http_status":400}),
+            rejected,
+        ),
+        (json!({"classification":"transport"}), lost),
+        (json!({"classification":"stall"}), silent),
+    ] {
+        let mut event = fields.clone();
+        event["message"] = json!("raw words");
+        assert_eq!(TerminalIssue::read(&event).0, tr(expected), "{fields}");
+    }
+    // A number or a prefix elsewhere is not a status.
+    for text in [
+        "The page said provider HTTP 401: denied",
+        "provider HTTP 4011: odd",
+        "provider HTTP 40",
+        "provider HTTP abc: x",
+        "HTTP 503",
+        "journal write failed: disk full",
+    ] {
+        let (notice, issue) = TerminalIssue::read(&json!({"text":text}));
+        assert_eq!(notice, text);
+        assert!(!issue.unwrap().explained);
+    }
+    let long = format!("provider HTTP 500: {}", "é".repeat(5000));
+    let detail = TerminalIssue::read(&json!({"text":long})).1.unwrap().detail;
+    assert_eq!(detail.chars().count(), DETAIL_CHARS + 1);
+    assert!(detail.ends_with('…'));
+    assert!(
+        !TerminalIssue::read(&json!({"text":long,"stage":"stream","classification":"server"}))
+            .1
+            .unwrap()
+            .comparable
+    );
+}
+
+#[test]
+fn old_provider_rows_and_temporary_stalls_keep_the_diagnostic_secondary() {
+    let mut c = attached();
+    send(&mut c, "turn_start", json!({"turn_id":"t"}));
+    send(
+        &mut c,
+        "error",
+        json!({"turn_id":"t","classification":"stall",
+        "terminal":false,"message":"stream diagnostic"}),
+    );
+    assert!(c.busy());
+    assert!(
+        matches!(&c.rows[..], [Row::Error {text,issue:Some(issue),..}]
+        if matches!(text.as_str(), "The service stopped answering." | "Le service ne répond plus.") && issue.detail == "stream diagnostic")
+    );
+    send(&mut c, "turn_end", json!({"turn_id":"t","reason":"done"}));
+    assert!(c.is_empty());
+    for stage in ["stream", "provider"] {
+        c.attach(&json!({"session":{"session_id":"project"},"running":false,"replay":[
+            {"session":"project","event":"turn_start","turn_id":"t"},
+            {"session":"project","event":"error","turn_id":"t","stage":stage,"text":"old diagnostic"},
+            {"session":"project","event":"turn_end","turn_id":"t","reason":"error"}
+        ]}));
+        assert!(
+            matches!(&c.rows[..], [Row::Error {text,issue:Some(issue),..}]
+            if text == tr("The service returned an error. Continue here to try again.") && issue.detail == "old diagnostic")
+        );
+    }
+}
+
+#[test]
+fn only_a_new_dispatch_retires_temporary_warnings() {
+    let mut c = attached();
+    send(&mut c, "turn_start", json!({"turn_id":"t"}));
+    let request = json!({"turn_id":"t","request_id":"one"});
+    send(&mut c, "provider_request", request.clone());
+    send(&mut c, "error", json!({"turn_id":"t","message":"legacy"}));
+    send(
+        &mut c,
+        "error",
+        json!({"turn_id":"t","request_id":"one","terminal":false,"message":"temporary"}),
+    );
+    send(&mut c, "provider_request", request);
+    assert!(c.busy() && c.waiting_since.is_none());
+    assert!(
+        matches!(c.rows.last(),Some(Row::Error {text, superseded:false, ..})
+        if matches!(text.as_str(), "The service returned an error." | "Le service a renvoyé une erreur."))
+    );
+    send(
+        &mut c,
+        "provider_request",
+        json!({"turn_id":"t","request_id":"two"}),
+    );
+    assert!(matches!(
+        c.rows.as_slice(),
+        [
+            Row::Error {
+                superseded: false,
+                ..
+            },
+            Row::Error {
+                superseded: true,
+                ..
+            }
+        ]
+    ));
+    assert!(c.waiting_since.is_some() && c.busy());
+}
+
+#[test]
+fn a_superseded_warning_does_not_replace_a_real_stop() {
+    let mut c = attached();
+    c.attach(&json!({"session":{"session_id":"project"},"running":false,"replay":[
+        {"session":"project","event":"turn_start","turn_id":"t"},
+        {"session":"project","event":"error","turn_id":"t","terminal":false,"message":"temporary"},
+        {"session":"project","event":"provider_request","turn_id":"t","request_id":"r"},
+        {"session":"project","event":"turn_end","turn_id":"t","reason":"error"}
+    ]}));
+    assert!(matches!(
+        c.rows.as_slice(),
+        [
+            Row::Error {
+                superseded: true,
+                ..
+            },
+            Row::Error {
+                superseded: false,
+                ..
+            }
+        ]
+    ));
+    assert!(c.reportable() && !c.busy());
+}
+
+#[test]
+fn a_terminal_stream_error_replaces_its_temporary_warning_live_and_on_reopen() {
+    let message = "Gemini content blocked: SAFETY";
+    let start = json!({"session":"project","event":"turn_start","turn_id":"t"});
+    let request =
+        json!({"session":"project","event":"provider_request","turn_id":"t","request_id":"r"});
+    let stop = json!({"session":"project","event":"turn_end","turn_id":"t","reason":"error"});
+    let warning = json!({"session":"project","event":"error","turn_id":"t","message":message,"terminal":false});
+    let mut live = attached();
+    live.frame(&start);
+    live.frame(&request);
+    live.frame(&warning);
+    let visible = |c: &Conversation| {
+        c.rows
+            .iter()
+            .filter_map(|row| match row {
+                Row::Error {
+                    text,
+                    superseded: false,
+                    ..
+                } => Some(text.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(visible(&live).len(), 1);
+    assert!(live.busy());
+    send(
+        &mut live,
+        "error",
+        json!({"turn_id":"t","terminal":true,"stage":"stream","classification":"server","message":message}),
+    );
+    assert_eq!(visible(&live).len(), 1);
+    live.frame(&stop);
+    let mut replay = attached();
+    replay.attach(&json!({"session":{"session_id":"project"},"running":false,"replay":[start,request,
+        {"session":"project","event":"provider_error","turn_id":"t","request_id":"r","error":message},
+        {"session":"project","event":"error","turn_id":"t","stage":"stream","classification":"server","text":message},stop]}));
+    for c in [&live, &replay] {
+        assert_eq!(
+            visible(c),
+            [tr(
+                "The service stopped this response because of a content filter."
+            )]
+        );
+        assert!(c.reportable() && !c.busy());
+    }
+
+    let mut retry = attached();
+    retry.frame(&start);
+    retry.frame(&request);
+    retry.frame(&warning);
+    send(
+        &mut retry,
+        "provider_request",
+        json!({"turn_id":"t","request_id":"second"}),
+    );
+    assert!(visible(&retry).is_empty() && retry.busy());
+    send(
+        &mut retry,
+        "assistant",
+        json!({"turn_id":"t","text":"Recovered"}),
+    );
+    send(
+        &mut retry,
+        "turn_end",
+        json!({"turn_id":"t","reason":"done"}),
+    );
+    assert!(visible(&retry).is_empty() && !retry.reportable());
+}
+
+#[test]
+fn older_live_provider_errors_keep_json_out_of_the_sentence() {
+    let raw = r#"{"error":{"message":"unclassified error"}}"#;
+    for event in [
+        json!({"event":"error","message":raw,"terminal":false}),
+        json!({"event":"error","message":raw}),
+        json!({"event":"error","message":r#"[{"error":{"message":"busy"}}]"#}),
+        json!({"event":"error","message":"unknown","terminal":false}),
+    ] {
+        let (notice, issue) = TerminalIssue::read(&event);
+        assert_eq!(
+            notice,
+            tr("The service returned an error. Continue here to try again.")
+        );
+        assert_eq!(issue.unwrap().detail, event["message"]);
+    }
+    let ordinary = "[file] missing";
+    assert_eq!(
+        TerminalIssue::read(&json!({"message":ordinary})).0,
+        ordinary
+    );
+    for raw in [
+        r#"[{"error":{"message":"busy"}},{"error":{"status":401,"message":"opaque-fixture"}}]"#,
+        r#"[{"code":"server_error"},{"error":{"type":"authentication_error","message":"opaque-fixture"}}]"#,
+        r#"{"error":{"code":"invalid_api_key","message":"opaque-fixture"}}"#,
+        r#"{"error":{"code":403,"message":"opaque-fixture"}}"#,
+        r#"{"status":401,"message":"opaque-fixture"}"#,
+        r#"{"status":401,"error":{"message":"opaque-fixture"}}"#,
+        r#"{"status":"403","error":{"code":"server_error","message":"opaque-fixture"}}"#,
+        r#"{"error":{"code":"other","type":"authentication_error","message":"opaque-fixture"}}"#,
+    ] {
+        let (notice, issue) =
+            TerminalIssue::read(&json!({"event":"error","message":raw,"terminal":false}));
+        assert_eq!(
+            notice,
+            tr("The service denied access. Check your key or the active account.")
+        );
+        assert!(!issue.unwrap().detail.contains("opaque-fixture"));
+    }
+}
+
+#[test]
+fn access_refusals_never_keep_the_rejected_value_in_details() {
+    for (fields, safe) in [
+        (
+            json!({"http_status":401,"provider_code":"opaque-fixture"}),
+            "HTTP 401",
+        ),
+        (
+            json!({"http_status":401,"provider_code":"server_error"}),
+            "HTTP 401",
+        ),
+        (
+            json!({"status":"403","provider_code":"server_error"}),
+            "HTTP 403",
+        ),
+        (
+            json!({"http_status":403,"provider_code":"invalid_api_key"}),
+            "HTTP 403 · invalid_api_key",
+        ),
+        (
+            json!({"provider_code":"invalid_api_key"}),
+            "invalid_api_key",
+        ),
+        (
+            json!({"provider_code":"authentication_error"}),
+            "authentication_error",
+        ),
+    ] {
+        for field in ["text", "message", "error"] {
+            let mut event = fields.clone();
+            event[field] = json!("rejected opaque-fixture");
+            let (notice, issue) = TerminalIssue::read(&event);
+            assert_eq!(
+                notice,
+                tr("The service denied access. Check your key or the active account.")
+            );
+            let issue = issue.unwrap();
+            assert!(issue.explained && issue.detail == safe);
+            assert!(issue.provider_code.as_deref() != Some("opaque-fixture"));
+        }
+    }
+    let (notice, issue) = TerminalIssue::read(&json!({"message":"rejected opaque-fixture",
+        "http_status":403,"provider_code":"model_not_found"}));
+    assert_eq!(
+        notice,
+        tr("This model is unavailable for the active account. Check the selected model.")
+    );
+    assert_eq!(issue.unwrap().detail, "HTTP 403 · model_not_found");
+    let event = json!({"event":"error","message":"opaque-fixture",
+        "error":{"code":"unknown","type":"authentication_error"}});
+    let (notice, issue) = TerminalIssue::read(&event);
+    assert_eq!(
+        notice,
+        tr("The service denied access. Check your key or the active account.")
+    );
+    assert_eq!(issue.unwrap().detail, "authentication_error");
+    for text in [
+        "provider stream failed: Responses HTTP 403: opaque-fixture",
+        "provider stream could not start after 3 retries: provider HTTP 401: opaque-fixture",
+        r#"provider HTTP 400: {"error":{"code":"invalid_api_key","message":"opaque-fixture"}}"#,
+    ] {
+        let (notice, issue) = TerminalIssue::read(&json!({"text":text}));
+        assert!(!notice.contains("opaque-fixture"));
+        assert!(!issue.unwrap().detail.contains("opaque-fixture"));
+    }
 }
 
 #[test]
@@ -508,6 +1485,245 @@ fn live_commit_preserves_segments_and_ignores_other_sessions() {
         matches!(&c.rows[2],Row::Activity(a) if a.status==Status::Succeeded && a.target=="a.rs" && a.receipt.as_deref()==Some("ev:8"))
     );
     assert!(matches!(&c.rows[3],Row::Assistant(s) if s=="Second."));
+}
+
+#[test]
+fn retry_commit_only_explicit_live_empty_text_retracts_a_partial_stream() {
+    for retried in [false, true] {
+        let mut c = attached();
+        send(&mut c, "turn_start", json!({"turn_id":"t"}));
+        send(
+            &mut c,
+            "assistant",
+            json!({"turn_id":"t","journal_n":3,"text":"Durable"}),
+        );
+        send(
+            &mut c,
+            "provider_request",
+            json!({"turn_id":"t","request_id":"r1"}),
+        );
+        send(&mut c, "text", json!({"turn_id":"t","text":"obsolete"}));
+        if retried {
+            send(
+                &mut c,
+                "provider_request",
+                json!({"turn_id":"t","request_id":"r2"}),
+            );
+            send(
+                &mut c,
+                "provider_done",
+                json!({"turn_id":"t","request_id":"r2"}),
+            );
+        }
+        c.frame(&json!({"event":"assistant_committed","session":"other","turn_id":"t","text":""}));
+        send(&mut c, "assistant", json!({"turn_id":"t","text":""}));
+        for metadata in [
+            json!({"turn_id":"stale","text":""}),
+            json!({"text":""}),
+            json!({"turn_id":"t"}),
+            json!({"turn_id":"t","text":null}),
+            json!({"turn_id":"t","journal_n":8,"text":""}),
+            json!({"turn_id":"t","replayed":true,"text":""}),
+        ] {
+            send(&mut c, "assistant_committed", metadata);
+            assert!(matches!(&c.rows[1], Row::Assistant(s) if s == "obsolete"));
+        }
+        send(
+            &mut c,
+            "assistant_committed",
+            json!({"turn_id":"t","text":""}),
+        );
+        send(&mut c, "turn_end", json!({"turn_id":"t","reason":"done"}));
+        assert!(matches!(&c.rows[..],
+            [Row::Assistant(saved), Row::Assistant(withdrawn)]
+            if saved == "Durable" && withdrawn.is_empty()));
+        assert_eq!(c.message_rows.get(&3), Some(&0));
+        assert!(c.branch_points.contains_key(&0));
+        assert!(!c.branch_points.contains_key(&1));
+    }
+}
+
+fn snapshot_mid_request() -> Value {
+    json!({
+        "session":{"session_id":"project"},"running":true,
+        "replay":[
+            {"session":"project","event":"turn_start","turn_id":"t","journal_n":1},
+            {"session":"project","event":"provider_request","turn_id":"t","journal_n":3,"request_id":"failed"}
+        ],
+        "live_tail":[
+            {"session":"project","event":"text","turn_id":"t","event_n":11,"journal_n":4,"text":"Check"}
+        ]
+    })
+}
+
+#[test]
+fn retry_commit_after_attach_only_withdraws_an_open_attempt_on_empty_success() {
+    for case in ["open", "done", "tool", "anonymous", "unbound"] {
+        let mut c = attached();
+        let mut snapshot = snapshot_mid_request();
+        match case {
+            "done" => snapshot["replay"].as_array_mut().unwrap().push(json!({
+                "session":"project","event":"provider_done","turn_id":"t","journal_n":5,"request_id":"failed"
+            })),
+            "tool" => snapshot["replay"].as_array_mut().unwrap().push(json!({
+                "session":"project","event":"action","turn_id":"t","journal_n":5,"call_id":"c","tool":"read"
+            })),
+            "anonymous" => snapshot["replay"][1]["request_id"] = Value::Null,
+            "unbound" => snapshot["live_tail"][0]["turn_id"] = Value::Null,
+            _ => {}
+        }
+        c.attach(&snapshot);
+        send(
+            &mut c,
+            "provider_request",
+            json!({"turn_id":"t","request_id":"next","context_n":7}),
+        );
+        send(
+            &mut c,
+            "provider_done",
+            json!({"turn_id":"t","request_id":"next","context_n":7}),
+        );
+        assert!(matches!(&c.rows[0], Row::Assistant(s) if s == "Check"));
+        send(
+            &mut c,
+            "assistant_committed",
+            json!({"turn_id":"t","text":""}),
+        );
+        let expected = if case == "open" { "" } else { "Check" };
+        assert!(
+            matches!(&c.rows[0], Row::Assistant(s) if s == expected),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn retry_commit_preserves_narration_and_answer_on_their_own_sides_of_a_tool() {
+    for (fail_before_tool, reopen) in [(false, false), (true, false), (true, true)] {
+        let mut c = attached();
+        send(&mut c, "turn_start", json!({"turn_id":"t"}));
+        let request = |c: &mut Conversation, id| {
+            send(
+                c,
+                "provider_request",
+                json!({"turn_id":"t","request_id":id}),
+            );
+        };
+        let done = |c: &mut Conversation, id| {
+            send(c, "provider_done", json!({"turn_id":"t","request_id":id}));
+        };
+        if reopen {
+            c.attach(&snapshot_mid_request());
+        } else if fail_before_tool {
+            request(&mut c, "failed");
+            // The interrupted response can even be a prefix of the new one.
+            send(&mut c, "text", json!({"turn_id":"t","text":"Check"}));
+            done(&mut c, "stale");
+        }
+        request(&mut c, "tool");
+        send(&mut c, "text", json!({"turn_id":"t","text":"Checking… "}));
+        request(&mut c, "tool"); // duplicate telemetry
+        done(&mut c, "tool");
+        send(
+            &mut c,
+            "tool",
+            json!({"turn_id":"t","call_id":"c","tool":"read","arguments":{"path":"a.rs"}}),
+        );
+        send(
+            &mut c,
+            "result",
+            json!({"turn_id":"t","call_id":"c","status":"succeeded","executed":true,"receipt_id":"ev:8"}),
+        );
+        if !fail_before_tool {
+            request(&mut c, "failed");
+            send(&mut c, "text", json!({"turn_id":"t","text":"obsolete"}));
+        }
+        request(&mut c, "answer");
+        send(&mut c, "text", json!({"turn_id":"t","text":"Done."}));
+        done(&mut c, "answer");
+        send(
+            &mut c,
+            "assistant_committed",
+            json!({"turn_id":"t","text":"Checking… Done."}),
+        );
+        send(&mut c, "turn_end", json!({"turn_id":"t","reason":"done"}));
+        let visible: Vec<_> = c
+            .rows
+            .iter()
+            .filter(|row| !matches!(row, Row::Assistant(s) if s.is_empty()))
+            .collect();
+        assert!(matches!(&visible[..],
+            [Row::Assistant(first), Row::Activity(tool), Row::Assistant(last)]
+            if first == "Checking… " && tool.receipt.as_deref() == Some("ev:8") && last == "Done."));
+    }
+}
+
+#[test]
+fn desktop_reconnect_accepts_reused_live_ids_once_after_full_replay() {
+    use crate::bridge::{fixture, Notice};
+
+    let ctx = egui::Context::default();
+    let (bridge, old) = fixture::pair();
+    let mut app = crate::Desktop::with_bridge(&ctx, None, bridge, Default::default());
+    app.online = true;
+    let mut snapshot = json!({
+        "session":{"session_id":"same","folderless":true,"cwd":"","model":"fixture"},
+        "attached":true,"recovery_required":false,"live_tail":[],"running":false,"replay":[]
+    });
+    app.accept_snapshot(&snapshot, None, false);
+    let stream = |peer: &fixture::Peer, turn: &str, user_n: u64, reply: &str| {
+        peer.push(Notice::Frame(json!({
+            "session":"same","turn_id":turn,"event":"turn_start","event_n":18,"event_id":"e_same_18"
+        })));
+        peer.push(Notice::Frame(json!({
+            "session":"same","turn_id":turn,"event":"user","text":turn,"event_n":19,
+            "journal_n":user_n,"event_id":format!("e_journal_same_{user_n}")
+        })));
+        for (n, text) in [(20, reply), (20, reply), (21, "!")] {
+            peer.push(Notice::Frame(json!({
+                "session":"same","turn_id":turn,"event":"text","text":text,
+                "event_n":n,"event_id":format!("e_same_{n}")
+            })));
+        }
+    };
+    let end = |turn: &str| {
+        Notice::Frame(json!({
+            "session":"same","turn_id":turn,"event":"turn_end","reason":"done",
+            "event_n":22,"event_id":"e_same_22"
+        }))
+    };
+    stream(&old, "first", 15, "Earlier");
+    old.push(end("first"));
+    app.receive(&ctx);
+    assert!(matches!(&app.conversation.rows[..],
+        [Row::User(_), Row::Assistant(text)] if text == "Earlier!"));
+
+    // A replacement worker may start its live counter at the end of the
+    // journal. Only the durable history is shared by the two connections.
+    app.reset_connection();
+    let (bridge, mut new) = fixture::pair();
+    app.bridge = bridge;
+    new.push(Notice::Ready);
+    app.receive(&ctx);
+    let (id, method, params) = new.next().unwrap();
+    assert_eq!(method, "attach");
+    assert_eq!(params, json!({"session_id":"same"}));
+    snapshot["replay"] = json!([
+        {"session":"same","turn_id":"first","event":"turn_start","journal_n":14,"event_id":"e_journal_same_14"},
+        {"session":"same","turn_id":"first","event":"user","text":"first","journal_n":15,"event_id":"e_journal_same_15"},
+        {"session":"same","turn_id":"first","event":"assistant","text":"Earlier!","journal_n":16,"event_id":"e_journal_same_16"},
+        {"session":"same","turn_id":"first","event":"turn_end","reason":"done","journal_n":17,"event_id":"e_journal_same_17"}
+    ]);
+    new.reply(id, "attach", Ok(snapshot));
+    stream(&new, "second", 19, "Fresh");
+    app.receive(&ctx);
+    assert!(app.conversation.busy());
+    assert!(matches!(&app.conversation.rows[..],
+        [Row::User(_), Row::Assistant(old), Row::User(next), Row::Assistant(live)]
+        if old == "Earlier!" && next == "second" && live == "Fresh!"));
+    new.push(end("second"));
+    app.receive(&ctx);
+    assert!(!app.conversation.busy());
 }
 
 #[test]
@@ -785,7 +2001,7 @@ fn summaries_require_an_explicit_provider_marker_and_a_request() {
         );
     }
     assert_eq!(c.rows.len(), 2);
-    assert!(matches!(&c.rows[0],Row::Summary{text,open:false} if text=="First\n\nSecond."));
+    assert!(matches!(&c.rows[0],Row::Summary{text,open:false,..} if text=="First\n\nSecond."));
     assert!(matches!(&c.rows[1],Row::Summary{text,..} if text=="Separate"));
     send(&mut c, "turn_end", json!({"reason":"done"}));
     send(
@@ -1377,6 +2593,140 @@ fn failed_command_navigation_matches_live_and_replay() {
 }
 
 #[test]
+fn linked_play_command_history_matches_live_and_replay_until_an_exact_retry() {
+    let mut frames = [
+        json!({"event":"turn_start","turn_id":"a"}),
+        json!({"event":"tool","tool":"exec","call_id":"c","arguments":{"cmd":"build"}}),
+        console_event("missing input"),
+        json!({"event":"turn_end","turn_id":"a","reason":"interrupted"}),
+        json!({"event":"turn_start","turn_id":"b","continued_from_turn":"a"}),
+        json!({"event":"tool","tool":"exec","call_id":"skip","arguments":{"cmd":"build"}}),
+        json!({"event":"result","tool":"exec","call_id":"skip","executed":false,"status":"not_executed"}),
+        json!({"event":"turn_end","turn_id":"b","reason":"error"}),
+        json!({"event":"turn_start","turn_id":"c","continued_from_turn":"b"}),
+    ];
+    frames[2]["event"] = json!("result");
+    frames[2]["status"] = json!("failed");
+    frames[2]["error_kind"] = json!("environment");
+    frames[2]["receipt_id"] = json!("ev:2");
+    let mut live = attached();
+    for (n, frame) in frames.iter_mut().enumerate() {
+        frame["session"] = json!("project");
+        live.frame(frame);
+        frame["journal_n"] = json!(n);
+        if frame["event"] == "tool" {
+            frame["event"] = json!("action");
+        } else if frame["event"] == "result" {
+            frame["event"] = json!("tool_result");
+            frame.as_object_mut().unwrap().remove("receipt_id");
+        }
+    }
+    let mut replay = attached();
+    replay.attach(&json!({"session":{"session_id":"project"},"running":true,"replay":frames}));
+    for c in [&mut live, &mut replay] {
+        for (id, command, changed) in [
+            ("other", "build --help", true),
+            ("partial", "build", false),
+            ("retry", "build", true),
+        ] {
+            let failures = c.failed_commands();
+            assert_eq!(failures.len(), 1);
+            assert_eq!(failures[0].at, 0);
+            assert_eq!(failures[0].outcome, CommandOutcome::Failed(1));
+            assert!(
+                matches!(&c.rows[0], Row::Activity(item) if item.receipt.as_deref() == Some("ev:2"))
+            );
+            send(
+                c,
+                "tool",
+                json!({"tool":"exec","call_id":id,"arguments":{"cmd":command}}),
+            );
+            let receipt = format!("ev:{}", c.rows.len() + 10);
+            send(
+                c,
+                "result",
+                json!({
+                    "tool":"exec","call_id":id,"executed":true,"status":"succeeded","receipt_id":receipt,
+                    "meta":{"cancelled":false,"timed_out":false,"exit_code":0,
+                        "postcondition":"landed","path_evidence":[{"changed":changed}]}
+                }),
+            );
+        }
+        assert!(c.failed_commands().is_empty());
+    }
+}
+
+#[test]
+fn linked_play_command_history_requires_a_closed_parent_and_no_new_instruction() {
+    for case in [
+        "plain",
+        "wrong",
+        "open",
+        "anonymous",
+        "user",
+        "user_accepted",
+        "skip",
+    ] {
+        let mut c = attached();
+        send(&mut c, "turn_start", json!({"turn_id":"first"}));
+        send(
+            &mut c,
+            "tool",
+            json!({"tool":"exec","call_id":"c","arguments":{"cmd":"build"}}),
+        );
+        send(&mut c, "result", console_event("missing input"));
+        assert_eq!(c.failed_commands().len(), 1);
+        if case != "open" {
+            send(&mut c, "turn_end", json!({"reason":"interrupted"}));
+            assert!(c.accept_delivery(
+                "project",
+                &json!({
+                    "session_id":"project","accepted":true,"delivery":"accepted",
+                    "accepted_event_n":20,"accepted_event_id":"e_journal_project_20"
+                })
+            ));
+            assert!(c.failed_commands().is_empty(), "awaiting turn_start");
+        }
+        let mut next = json!({"turn_id":"second","continued_from_turn":"first"});
+        match case {
+            "plain" => next["continued_from_turn"] = Value::Null,
+            "wrong" => next["continued_from_turn"] = json!("another"),
+            "anonymous" => next["turn_id"] = Value::Null,
+            _ => {}
+        }
+        send(&mut c, "turn_start", next);
+        if matches!(case, "user" | "user_accepted") {
+            assert_eq!(c.failed_commands().len(), 1);
+            send(
+                &mut c,
+                case,
+                json!({"text":"Switch to another task","steer":true}),
+            );
+        }
+        if case == "skip" {
+            send(
+                &mut c,
+                "tool",
+                json!({"tool":"exec","call_id":"c","arguments":{"cmd":"build"}}),
+            );
+            send(
+                &mut c,
+                "result",
+                json!({"tool":"exec","call_id":"c","status":"not_executed","executed":false}),
+            );
+            // A stale spool copy must not turn a skipped retry into a verified exit.
+            send(&mut c, "result", uncertain_process());
+            assert_eq!(c.failed_commands().len(), 1);
+            assert!(
+                matches!(c.rows.last(),Some(Row::Activity(item)) if item.status == Status::Skipped)
+            );
+        } else {
+            assert!(c.failed_commands().is_empty(), "{case}");
+        }
+    }
+}
+
+#[test]
 fn search_and_failed_command_navigation_share_a_single_scroll_target() {
     let mut c = attached();
     send(&mut c, "turn_start", json!({"turn_id":"t"}));
@@ -1525,6 +2875,49 @@ fn tool_status_distinguishes_empty_searches_and_failed_attempts() {
             expected
         );
     }
+}
+
+#[test]
+fn cancelled_exec_preflight_is_not_a_refusal_in_live_or_replay() {
+    let event = json!({
+        "tool":"exec","call_id":"c","status":"rejected","executed":false,
+        "error_kind":"cancelled","text":"process was cancelled during preflight"
+    });
+    assert_eq!(live_status(event.clone()), Status::Skipped);
+    assert_eq!(Status::from_result(&event, true), Status::Refused);
+    for (field, value) in [
+        ("error_kind", json!("permission")),
+        ("error_kind", json!("approval")),
+        ("status", json!("denied")),
+        ("tool", json!("read")),
+        ("executed", json!(true)),
+        ("executed", Value::Null),
+    ] {
+        let mut other = event.clone();
+        other[field] = value;
+        assert_eq!(Status::from_result(&other, false), Status::Refused);
+    }
+
+    let mut restored = event;
+    restored["event"] = json!("tool_result");
+    restored["session"] = json!("project");
+    restored["journal_n"] = json!(9);
+    let mut c = attached();
+    c.attach(&json!({"session":{"session_id":"project"},"replay":[restored]}));
+    send(
+        &mut c,
+        "result",
+        json!({"tool":"exec","call_id":"c","executed":true,"status":"succeeded"}),
+    );
+    let [Row::Activity(item)] = &c.rows[..] else {
+        panic!("missing preflight receipt")
+    };
+    assert_eq!(item.status, Status::Skipped);
+    assert_eq!(
+        item.displayed_output(),
+        "process was cancelled during preflight"
+    );
+    assert!(item.command.is_none());
 }
 
 #[test]

@@ -103,13 +103,25 @@ impl Window {
     }
 
     fn frame(&mut self, events: Vec<Event>) -> FullOutput {
+        self.window_frame(events, false)
+    }
+
+    fn window_frame(&mut self, events: Vec<Event>, close: bool) -> FullOutput {
         self.time += 1. / 60.;
-        let input = RawInput {
+        let mut input = RawInput {
             time: Some(self.time),
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(self.width, 640.))),
             events,
             ..Default::default()
         };
+        if close {
+            input
+                .viewports
+                .entry(ViewportId::ROOT)
+                .or_default()
+                .events
+                .push(ViewportEvent::Close);
+        }
         let mut frame = eframe::Frame::_new_kittest();
         self.ctx.run(input, |ctx| self.app.update(ctx, &mut frame))
     }
@@ -151,7 +163,7 @@ impl Window {
     }
 
     fn key(&mut self, key: Key) -> FullOutput {
-        let modifiers = if key == Key::K {
+        let modifiers = if matches!(key, Key::K | Key::N) {
             Modifiers::COMMAND | Modifiers::CTRL
         } else {
             Modifiers::NONE
@@ -175,6 +187,198 @@ impl Window {
         self.peer.reply(id, &method, Ok(page(0, 4)));
         self.frame(vec![]);
         self.frame(vec![])
+    }
+}
+
+#[test]
+fn background_turn_confirms_window_close_until_work_finishes() {
+    let mut w = Window::new();
+    w.width = 620.;
+    w.app.project = Some(PathBuf::from("Almanach"));
+    w.app.draft.clear();
+    w.app.conversation.attach(&json!({
+        "session":{"session_id":"s0002"}, "running":true,
+        "replay":[{"session":"s0002","event":"turn_start","turn_id":"t"}]
+    }));
+    w.frame(vec![]);
+    w.key(Key::N);
+    let (id, method, _) = w.peer.next().unwrap();
+    assert_eq!(method, "library");
+    let mut active = page(0, 4);
+    active["sessions"][2]["running"] = json!(true);
+    w.peer.reply(id, "library", Ok(active));
+    assert!(w.app.session.is_empty() && !w.app.locked() && w.app.drafts.is_empty());
+    let cancelled = |out: FullOutput| {
+        out.viewport_output[&ViewportId::ROOT]
+            .commands
+            .iter()
+            .any(|command| matches!(command, ViewportCommand::CancelClose))
+    };
+    assert!(cancelled(w.window_frame(vec![], true)));
+    assert!(w.app.panel == Some(Panel::Exit));
+    w.frame(vec![]);
+    w.key(Key::Escape);
+    assert!(w.app.panel.is_none() && !w.app.close && w.app.library.is_running("s0002"));
+
+    // The activity poll must still run when the sidebar list is hidden.
+    w.time += 4.1;
+    w.frame(vec![]);
+    let (id, method, params) = w.peer.next().expect("refresh hidden activity");
+    assert_eq!(method, "library");
+    assert_eq!(params["if_activity_snapshot"], "fixture");
+    let mut done = page(0, 4);
+    done["sessions"][2]["running"] = json!(false);
+    w.peer.reply(id, "library", Ok(done));
+    assert!(!cancelled(w.window_frame(vec![], true)));
+    assert!(w.app.panel.is_none() && !w.app.library.has_running());
+}
+
+#[test]
+fn cancelled_close_brings_back_a_minimized_window_to_show_the_question() {
+    for minimized in [true, false] {
+        let mut w = Window::new();
+        w.frame(vec![]);
+        let mut input = RawInput {
+            time: Some(1.),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 640.))),
+            ..Default::default()
+        };
+        let viewport = input.viewports.entry(ViewportId::ROOT).or_default();
+        viewport.minimized = Some(minimized);
+        viewport.events.push(ViewportEvent::Close);
+        let mut frame = eframe::Frame::_new_kittest();
+        let out = w.ctx.run(input, |ctx| w.app.update(ctx, &mut frame));
+        let commands = &out.viewport_output[&ViewportId::ROOT].commands;
+        assert!(commands.contains(&ViewportCommand::CancelClose));
+        assert!(w.app.panel == Some(Panel::Exit));
+        for command in [ViewportCommand::Minimized(false), ViewportCommand::Focus] {
+            assert_eq!(commands.contains(&command), minimized, "{command:?}");
+        }
+    }
+}
+
+#[test]
+fn background_turn_keyboard_new_keeps_the_admin_session_bound_while_busy() {
+    let mut w = Window::new();
+    w.app.project = Some(PathBuf::from("Almanach"));
+    w.app.elevation.bind("s0002");
+    w.app.conversation.attach(&json!({
+        "session":{"session_id":"s0002"}, "running":true,
+        "replay":[{"session":"s0002","event":"turn_start","turn_id":"t"}]
+    }));
+    w.frame(vec![]);
+    w.key(Key::N);
+    assert!(w.app.admin_active() && !w.app.can_start_conversation());
+    assert_eq!(w.app.draft, "keep this paragraph");
+    assert!(w.app.scope.pending.is_none() && w.peer.next().is_none());
+    w.peer.push(Notice::Frame(json!({
+        "session":"s0002","event":"turn_end","turn_id":"t","reason":"done"
+    })));
+    w.frame(vec![]);
+    assert!(w.app.admin_active() && w.app.can_start_conversation());
+}
+
+#[test]
+fn sidebar_pin_and_unpin_report_save_errors_and_allow_retry() {
+    for pinned in [false, true] {
+        let mut w = Window::new();
+        let dir = tempfile::tempdir().unwrap();
+        let prefs = dir.path().join("desktop.json");
+        let path = dir.path().join("desktop-library.json");
+        w.app.library.load_marks(Some(prefs.clone()));
+        w.app
+            .library
+            .marks
+            .apply("s0001", Change::Pin(pinned))
+            .unwrap();
+        w.app.library.rebuild();
+        let saved = std::fs::read(&path).unwrap();
+        let click = |w: &mut Window| {
+            let row = w.sidebar_center("Revision 1");
+            w.frame(vec![Event::PointerMoved(row)]);
+            w.click_in_sidebar(tr("Conversation options"));
+            w.click_in_sidebar(if pinned { tr("Unpin") } else { tr("Pin") });
+        };
+        let is_pinned = |w: &Window| {
+            w.app
+                .library
+                .recent
+                .iter()
+                .find(|row| row.id == "s0001")
+                .unwrap()
+                .pinned
+        };
+
+        // A broken file discovered at save time must not be overwritten.
+        std::fs::write(&path, b"{").unwrap();
+        click(&mut w);
+        assert_eq!(std::fs::read(&path).unwrap(), b"{");
+        assert_eq!(is_pinned(&w), pinned);
+        assert!(w.app.panel.is_none() && w.app.library.unavailable);
+        let out = w.frame(vec![]);
+        let tree = out.platform_output.accesskit_update.as_ref().unwrap();
+        let error = tr("Could not save your changes on this device.");
+        assert_eq!(w.app.error, error);
+        let banner = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::Label && n.value() == Some(error))
+            .and_then(|(_, n)| n.bounds())
+            .expect("visible save error in the workspace");
+        assert!(banner.width() > 0. && banner.height() > 0. && banner.y1 <= 640.);
+
+        std::fs::write(&path, saved).unwrap();
+        click(&mut w);
+        assert_eq!(is_pinned(&w), !pinned);
+        let persisted = Marks::load(Some(prefs)).unwrap();
+        assert_eq!(persisted.get("s0001").pinned, !pinned);
+        assert!(!w.app.library.unavailable && w.app.error.is_empty());
+        assert_eq!(w.app.session, "s0002");
+        assert_eq!(w.app.draft, "keep this paragraph");
+        assert!(w.peer.next().is_none());
+    }
+}
+
+#[test]
+fn session_usage_opens_only_for_the_attached_chat_and_preserves_its_draft() {
+    for active in [false, true] {
+        let mut w = Window::new();
+        w.app.conversation.attach(&json!({
+            "session":{"session_id":"s0002"},
+            "session_usage":{"attempts":23,"observations":22,"input_tokens":270000,
+                "output_tokens":15530,"cache_read_tokens":230144,"partial":true}
+        }));
+        let row = w.sidebar_center(if active { "Revision 2" } else { "Revision 1" });
+        w.frame(vec![Event::PointerMoved(row)]);
+        w.click_in_sidebar(tr("Conversation options"));
+        let out = w.frame(Vec::new());
+        let tree = out.platform_output.accesskit_update.as_ref().unwrap();
+        let visible = tree
+            .nodes
+            .iter()
+            .any(|(_, n)| n.label() == Some(tr("Token usage")));
+        assert_eq!(visible, active);
+        if active {
+            w.click_in_sidebar(tr("Token usage"));
+            assert!(w.app.panel == Some(Panel::Usage));
+            for width in [900., 380.] {
+                w.width = width;
+                w.frame(vec![]);
+                let out = w.frame(vec![]);
+                let tree = out.platform_output.accesskit_update.as_ref().unwrap();
+                for label in ["270 000", "15 530", "230 144", tr("Cached input")] {
+                    assert!(
+                        tree.nodes.iter().any(|(_, n)| n.value() == Some(label)),
+                        "{width} {label}"
+                    );
+                }
+            }
+            w.key(Key::Escape);
+            assert!(w.app.panel.is_none());
+        }
+        assert_eq!(w.app.session, "s0002");
+        assert_eq!(w.app.draft, "keep this paragraph");
+        assert!(w.peer.next().is_none());
     }
 }
 
@@ -419,5 +623,91 @@ fn closing_dialog_restores_the_composer_for_typing_and_explicit_send() {
             assert_eq!(params["text"], "keep this paragraph!");
             assert!(w.peer.next().is_none());
         }
+    }
+}
+
+#[test]
+fn a_click_on_a_blocked_conversation_explains_and_can_stop_the_reply() {
+    let mut w = Window::new();
+    w.app.conversation.attach(&json!({
+        "session":{"session_id":"s0002"}, "running":true,
+        "replay":[{"session":"s0002","event":"turn_start","turn_id":"t"}]
+    }));
+    // The row looks unavailable before anyone clicks on it.
+    w.frame(vec![]);
+    let out = w.frame(vec![]);
+    let ink = |out: &FullOutput, name: &str| {
+        out.shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(line) if line.galley.job.text.starts_with(name) => {
+                    Some(line.galley.job.sections[0].format.color)
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    let t = w.app.theme;
+    assert_eq!(ink(&out, "Revision 1"), t.text.gamma_multiply(0.38));
+
+    w.click_in_sidebar("Revision 1");
+    w.frame(vec![]);
+    let out = w.frame(vec![]);
+    let tree = out.platform_output.accesskit_update.as_ref().unwrap();
+    let why = tr("A reply is running. Wait for it or stop it.");
+    let status = tree
+        .nodes
+        .iter()
+        .find(|(_, n)| n.role() == Role::Status && n.label() == Some(why));
+    assert!(status.is_some(), "a click must always answer");
+    assert!(w.app.panel.is_none() && w.app.scope.pending.is_none());
+
+    let stop = tree
+        .nodes
+        .iter()
+        .find_map(|(_, n)| {
+            (n.label() == Some(tr("Stop")))
+                .then(|| n.bounds())
+                .flatten()
+        })
+        .expect("a way out");
+    let pos = pos2(
+        (stop.x0 + stop.x1) as f32 * 0.5,
+        (stop.y0 + stop.y1) as f32 * 0.5,
+    );
+    for pressed in [true, false] {
+        w.frame(vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            },
+        ]);
+    }
+    assert_eq!(w.peer.next().unwrap().1, "interrupt");
+}
+
+#[test]
+fn sidebar_words_can_go_on_to_a_search_in_messages() {
+    for query in ["montant hors taxe", "Revision"] {
+        let mut w = Window::new();
+        w.app.library.sidebar_query = format!(" {query} ");
+        w.click_in_sidebar(tr("Search in messages"));
+        assert!(w.app.panel == Some(Panel::History));
+        assert_eq!(w.app.library.filter.query, query);
+        let (id, method, params) = w.peer.next().unwrap();
+        assert_eq!((method.as_str(), &params["query"]), ("library", &json!("")));
+        w.peer.reply(id, &method, Ok(page(0, 4)));
+        w.frame(vec![]);
+        w.time += 1.;
+        w.frame(vec![]);
+        w.frame(vec![]);
+        let (_, method, params) = w.peer.next().expect("search the messages");
+        assert_eq!(
+            (method.as_str(), &params["query"]),
+            ("library", &json!(query))
+        );
     }
 }

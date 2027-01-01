@@ -2,6 +2,8 @@ use super::*;
 mod access;
 mod accounts;
 mod continuations;
+#[cfg(unix)]
+mod reconnect;
 mod submissions;
 
 mod folderless;
@@ -35,16 +37,13 @@ fn text_wakes_are_coalesced_but_terminal_events_are_immediate() {
 async fn idle_and_expired_requests_leave_the_timer_asleep() {
     let mut pending = Pending::new();
     assert!(futures_util::poll!(Box::pin(wait_for_timeout(&pending))).is_pending());
-    pending.insert(1, ("library".into(), None));
+    send(&mut pending, 1, "library", json!({}));
+    pending.get_mut(&1).unwrap().deadline = None;
     assert!(futures_util::poll!(Box::pin(wait_for_timeout(&pending))).is_pending());
-    pending.insert(
-        2,
-        (
-            "settings".into(),
-            Some(Instant::now() + Duration::from_secs(60)),
-        ),
-    );
-    pending.insert(3, ("library".into(), Some(Instant::now())));
+    send(&mut pending, 2, "settings", json!({}));
+    pending.get_mut(&2).unwrap().deadline = Some(Instant::now() + Duration::from_secs(60));
+    send(&mut pending, 3, "library", json!({}));
+    pending.get_mut(&3).unwrap().deadline = Some(Instant::now());
     timeout(Duration::from_secs(1), wait_for_timeout(&pending))
         .await
         .unwrap();
@@ -92,29 +91,36 @@ fn desktop_control_is_private_and_workspace_owned() {
 #[test]
 fn desktop_distinguishes_events_and_out_of_order_replies() {
     let mut pending = Pending::new();
+    let mut parts = kepik_types::ReplyParts::default();
     send(&mut pending, 1, "settings", json!({"op":"status"}));
     send(&mut pending, 2, "chat", json!({"text":"test"}));
     let event =
         json!({"event":"tool_result","session":"abc","id":2,"journal_n":17,"status":"failed"});
-    let Notice::Frame(frame) = decode(&event.to_string(), &mut pending).unwrap().unwrap() else {
+    let Notice::Frame(frame) = decode(&event.to_string(), &mut pending, &mut parts)
+        .unwrap()
+        .unwrap()
+    else {
         panic!("missing live event")
     };
     assert_eq!(frame, event);
     assert_eq!(pending.len(), 2);
     let response = json!({"req_id":2,"id":2,"error":{"code":"chat","message":"Turn refused"}});
-    let Notice::Response { id, method, result } = decode(&response.to_string(), &mut pending)
-        .unwrap()
-        .unwrap()
+    let Notice::Response { id, method, result } =
+        decode(&response.to_string(), &mut pending, &mut parts)
+            .unwrap()
+            .unwrap()
     else {
         panic!("missing refusal")
     };
     assert_eq!(id, 2);
     assert_eq!(method, "chat");
     assert_eq!(result.unwrap_err(), "Turn refused");
-    assert!(decode(&response.to_string(), &mut pending).is_err());
+    assert!(decode(&response.to_string(), &mut pending, &mut parts).is_err());
     let reply = json!({"req_id":1,"id":1,"result":{"connected":false}});
     let Notice::Response { id, method, result } =
-        decode(&reply.to_string(), &mut pending).unwrap().unwrap()
+        decode(&reply.to_string(), &mut pending, &mut parts)
+            .unwrap()
+            .unwrap()
     else {
         panic!("missing reply")
     };
@@ -127,12 +133,13 @@ fn desktop_distinguishes_events_and_out_of_order_replies() {
 #[test]
 fn slow_library_reads_never_cancel_a_turn_or_deliver_late_hits() {
     let mut pending = Pending::new();
+    let mut parts = kepik_types::ReplyParts::default();
     send(&mut pending, 1, "library", json!({"query":"hello"}));
     send(&mut pending, 2, "library", json!({}));
     send(&mut pending, 3, "chat", json!({"text":"test"}));
     let now = Instant::now();
-    pending.get_mut(&1).unwrap().1 = Some(now);
-    pending.get_mut(&2).unwrap().1 = Some(now);
+    pending.get_mut(&1).unwrap().deadline = Some(now);
+    pending.get_mut(&2).unwrap().deadline = Some(now);
     let mut timeouts = vec![];
     for _ in 0..2 {
         expire(&mut pending, now, |notice| {
@@ -154,11 +161,15 @@ fn slow_library_reads_never_cancel_a_turn_or_deliver_late_hits() {
     assert_eq!(timeouts, [1, 2]);
     assert!(library_full(&pending));
     let late = json!({"req_id":2,"result":{"sessions":[]}}).to_string();
-    assert!(decode(&late, &mut pending).unwrap().is_none());
+    assert!(decode(&late, &mut pending, &mut parts).unwrap().is_none());
     assert!(!library_full(&pending));
-    assert!(decode(&late, &mut pending).is_err());
+    assert!(decode(&late, &mut pending, &mut parts).is_err());
     assert!(matches!(
-        decode(r#"{"req_id":3,"result":{"ok":true}}"#, &mut pending),
+        decode(
+            r#"{"req_id":3,"result":{"ok":true}}"#,
+            &mut pending,
+            &mut parts
+        ),
         Ok(Some(Notice::Response {
             id: 3,
             result: Ok(_),
@@ -170,14 +181,281 @@ fn slow_library_reads_never_cancel_a_turn_or_deliver_late_hits() {
 }
 
 #[test]
+fn reconnect_lets_a_slow_snapshot_finish_before_refreshing() {
+    let ctx = egui::Context::default();
+    let (bridge, mut peer) = fixture::pair();
+    let mut app = crate::Desktop::with_bridge(&ctx, None, bridge, Default::default());
+    app.session = "same".into();
+    app.draft = "unsent".into();
+    peer.push(Notice::Ready);
+    app.receive(&ctx);
+    app.poll_library(&ctx);
+    let mut pending = Pending::new();
+    while let Some((id, method, params)) = peer.next() {
+        send(&mut pending, id, &method, params);
+    }
+    let id = app.opening.unwrap();
+    assert_eq!(pending[&id].method, "attach");
+    let start = pending[&id].sent;
+    let body = json!({
+        "attached":true,"running":false,"recovery_required":false,
+        "session":{"session_id":"same","model":"test","folderless":true,"cwd":""},
+        "replay":[],"live_tail":[]
+    })
+    .to_string();
+    let part = |offset: usize, data: &str| {
+        json!({"req_id":id,"id":id,
+            "result":{"_kepik_part":offset,"total_bytes":body.len(),"data":data}})
+        .to_string()
+    };
+    let mut parts = kepik_types::ReplyParts::default();
+    let at = |s| start + Duration::from_secs(s);
+    assert!(decode_at(&part(0, "{"), &mut pending, &mut parts, at(30))
+        .unwrap()
+        .is_none());
+    // The daemon cannot read another request while queueing this snapshot.
+    expire(&mut pending, at(59), |_| panic!("early refresh expired")).unwrap();
+    let reply = decode_at(&part(1, &body[1..]), &mut pending, &mut parts, at(60))
+        .unwrap()
+        .unwrap();
+    assert!(pending.is_empty());
+    peer.push(reply);
+    app.receive(&ctx);
+    app.poll_library(&ctx);
+    assert!(app.opening.is_none() && app.error.is_empty());
+    assert_eq!(app.draft, "unsent");
+    for method in ["settings", "capabilities", "library"] {
+        let (_, actual, params) = peer.next().unwrap();
+        assert_eq!(actual, method);
+        if method == "settings" {
+            assert_eq!(params["op"], "status");
+        }
+    }
+    assert!(peer.next().is_none());
+}
+
+#[test]
+fn permission_refresh_waits_for_the_replacement_socket_to_attach() {
+    let ctx = egui::Context::default();
+    let (bridge, mut peer) = fixture::pair();
+    let mut app = crate::Desktop::with_bridge(&ctx, None, bridge, Default::default());
+    app.session = "same".into();
+    app.sync_permissions_on_ready = true;
+    peer.push(Notice::Ready);
+    app.receive(&ctx);
+    let (permission, method, _) = peer.next().unwrap();
+    assert_eq!(method, "permissions");
+    let (old, method, _) = peer.next().unwrap();
+    assert_eq!(method, "attach");
+    peer.reply(
+        permission,
+        "permissions",
+        Ok(json!({"scope":"global","mode":"auto"})),
+    );
+    app.receive(&ctx);
+    assert!(peer.next().is_none());
+    peer.reply(old, "attach", Err(INTERRUPTED.into()));
+    peer.push(Notice::Frame(json!({"event":RECONNECTED,"lost_sends":[]})));
+    app.receive(&ctx);
+    let (next, method, _) = peer.next().unwrap();
+    assert_eq!(method, "attach");
+    peer.reply(old, "attach", Err("stale".into()));
+    app.receive(&ctx);
+    assert!(peer.next().is_none());
+    peer.reply(next, "attach", Err("refused".into()));
+    app.receive(&ctx);
+    app.poll_library(&ctx);
+    assert_eq!(app.error, "refused");
+    for method in ["settings", "capabilities", "library"] {
+        assert_eq!(peer.next().unwrap().1, method);
+    }
+    assert!(peer.next().is_none());
+}
+
+#[test]
+fn history_progress_extends_only_its_own_idle_deadline() {
+    for method in ["attach", "subagent_thread"] {
+        let mut pending = Pending::new();
+        let mut parts = kepik_types::ReplyParts::default();
+        send(&mut pending, 1, method, json!({}));
+        send(&mut pending, 2, "chat", json!({}));
+        let start = pending[&1].sent;
+        let at = |s| start + Duration::from_secs(s);
+        let other = pending[&2].deadline;
+        let fragment = |offset: usize, data: &str| {
+            json!({"req_id":1,"id":1,
+            "result":{"_kepik_part":offset,"total_bytes":4,"data":data}})
+            .to_string()
+        };
+        assert_eq!(pending[&1].deadline, Some(at(45)));
+        assert!(
+            decode_at(&fragment(0, "{"), &mut pending, &mut parts, at(40))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(pending[&1].deadline, Some(at(85)));
+        assert_eq!(pending[&2].deadline, other);
+        assert!(decode_at(
+            r#"{"req_id":2,"result":{}}"#,
+            &mut pending,
+            &mut parts,
+            at(42)
+        )
+        .unwrap()
+        .is_some());
+        expire(&mut pending, at(46), |_| Ok(())).unwrap();
+        assert!(
+            decode_at(&fragment(1, "  "), &mut pending, &mut parts, at(80))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(pending[&1].deadline, Some(at(125)));
+        assert!(matches!(
+            decode_at(&fragment(3, "}"), &mut pending, &mut parts, at(110)),
+            Ok(Some(Notice::Response {
+                id: 1,
+                result: Ok(_),
+                ..
+            }))
+        ));
+        assert!(pending.is_empty());
+    }
+}
+
+#[test]
+fn invalid_or_late_parts_cannot_keep_a_history_open() {
+    let mut pending = Pending::new();
+    send(&mut pending, 1, "attach", json!({}));
+    let start = pending[&1].sent;
+    let at = |s| start + Duration::from_secs(s);
+    let part = |n: usize| {
+        json!({"req_id":1,"id":1,"result":{"_kepik_part":n,"total_bytes":200,"data":" "}})
+            .to_string()
+    };
+    let mut parts = kepik_types::ReplyParts::default();
+    assert!(decode_at(&part(2), &mut pending, &mut parts, at(40)).is_err());
+    assert_eq!(pending[&1].deadline, Some(at(45)));
+    assert!(matches!(decode_at(&part(0),&mut pending,&mut parts,at(46)),Err(e) if e==NO_REPLY));
+}
+
+#[test]
+fn history_progress_cannot_extend_the_total_deadline() {
+    let mut pending = Pending::new();
+    send(&mut pending, 1, "attach", json!({}));
+    let start = pending[&1].sent;
+    let at = |s| start + Duration::from_secs(s);
+    let part = |n: usize| {
+        json!({"req_id":1,"id":1,"result":{"_kepik_part":n,"total_bytes":200,"data":" "}})
+            .to_string()
+    };
+    let mut parts = kepik_types::ReplyParts::default();
+    for n in 0..149 {
+        assert!(
+            decode_at(&part(n), &mut pending, &mut parts, at((n as u64 + 1) * 2))
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert_eq!(pending[&1].deadline, Some(at(300)));
+    assert!(expire(&mut pending, at(300), |_| Ok(())).is_err());
+    assert!(matches!(decode_at(&part(149),&mut pending,&mut parts,at(300)),Err(e) if e==NO_REPLY));
+}
+
+#[test]
+fn history_parts_keep_the_request_pending_until_the_last_byte() {
+    let mut pending = Pending::new();
+    for (id, method) in [
+        (1, "attach"),
+        (2, "subagent_thread"),
+        (3, "library"),
+        (4, "chat"),
+    ] {
+        let data = send(&mut pending, id, method, json!({"session_id":"abc"}));
+        if id <= 2 {
+            assert_eq!(
+                data["params"],
+                json!({"session_id":"abc","reply_parts":true})
+            );
+        } else {
+            assert!(data["params"].get("reply_parts").is_none());
+        }
+    }
+    let mut parts = kepik_types::ReplyParts::default();
+    let first = json!({"req_id":1,"id":1,"result":{"_kepik_part":0,"total_bytes":2,"data":"{"}});
+    assert!(decode(&first.to_string(), &mut pending, &mut parts)
+        .unwrap()
+        .is_none());
+    assert_eq!(pending.len(), 4);
+    let last = json!({"req_id":1,"id":1,"result":{"_kepik_part":1,"total_bytes":2,"data":"}"}});
+    assert!(
+        matches!(decode(&last.to_string(), &mut pending, &mut parts), Ok(Some(Notice::Response { id:1, result:Ok(v), .. })) if v == json!({}))
+    );
+    assert!(!pending.contains_key(&1));
+    let legacy = json!({"req_id":2,"result":{"events":[]}});
+    assert!(
+        matches!(decode(&legacy.to_string(), &mut pending, &mut parts), Ok(Some(Notice::Response { id:2, result:Ok(v), .. })) if v == legacy["result"])
+    );
+}
+
+#[test]
+fn malformed_or_unsolicited_parts_never_consume_pending_requests() {
+    let start = json!({"_kepik_part":0,"total_bytes":2,"data":"{"});
+    for (id, bad) in [
+        (1, json!({"_kepik_part":0,"total_bytes":2,"data":"}"})),
+        (1, json!({"_kepik_part":1,"total_bytes":3,"data":"}"})),
+        (2, json!({"_kepik_part":1,"total_bytes":2,"data":"}"})),
+        (1, json!({"session":{}})),
+        (3, start.clone()),
+    ] {
+        let mut pending = Pending::new();
+        let mut parts = kepik_types::ReplyParts::default();
+        send(&mut pending, 1, "attach", json!({}));
+        send(&mut pending, 2, "subagent_thread", json!({}));
+        send(&mut pending, 3, "chat", json!({}));
+        if id != 3 {
+            let first = json!({"req_id":1,"id":1,"result":start});
+            assert!(decode(&first.to_string(), &mut pending, &mut parts)
+                .unwrap()
+                .is_none());
+        }
+        let reply = json!({"req_id":id,"id":id,"result":bad});
+        assert!(
+            matches!(decode(&reply.to_string(), &mut pending, &mut parts), Err(reason) if reason == INVALID)
+        );
+        assert_eq!(pending.len(), 3);
+    }
+}
+
+#[test]
+fn a_part_cannot_pass_as_a_live_event_or_a_completed_snapshot() {
+    let nested = json!({"_kepik_part":0,"total_bytes":2,"data":"{}"}).to_string();
+    let part = json!({"_kepik_part":0,"total_bytes":nested.len(),"data":nested});
+    for reply in [
+        json!({"req_id":1,"id":1,"event":"text","result":part}),
+        json!({"id":1,"event":"text","result":part}),
+        json!({"req_id":1,"result":{"_kepik_part":0,"total_bytes":2,"data":"{}"}}),
+        json!({"req_id":1,"id":1,"result":part}),
+    ] {
+        let mut pending = Pending::new();
+        let mut parts = kepik_types::ReplyParts::default();
+        send(&mut pending, 1, "attach", json!({}));
+        assert!(
+            matches!(decode(&reply.to_string(), &mut pending, &mut parts), Err(reason) if reason == INVALID)
+        );
+        assert!(pending.contains_key(&1));
+    }
+}
+
+#[test]
 fn desktop_conflicting_response_ids_are_not_accepted() {
     let mut pending = Pending::new();
+    let mut parts = kepik_types::ReplyParts::default();
     send(&mut pending, 1, "chat", json!({}));
     let wrong = json!({"req_id":1,"id":2,"result":{"ok":true}});
-    assert!(decode(&wrong.to_string(), &mut pending).is_err());
+    assert!(decode(&wrong.to_string(), &mut pending, &mut parts).is_err());
     assert!(pending.contains_key(&1));
     let empty = json!({"req_id":1});
-    assert!(decode(&empty.to_string(), &mut pending).is_err());
+    assert!(decode(&empty.to_string(), &mut pending, &mut parts).is_err());
 }
 
 #[test]
@@ -422,7 +700,7 @@ async fn owned_daemon_stops_on_parent_eof() {
     configure(&mut command, Some(&root), "test-ui", None, None);
     let mut child = command.spawn().unwrap();
     let lease = child.stdin.take().unwrap();
-    let socket = timeout(
+    let (socket, _) = timeout(
         Duration::from_secs(10),
         handshake(
             child.stdout.take().unwrap(),

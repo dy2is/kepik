@@ -1,6 +1,42 @@
 use super::*;
 use design::{control, icons as ic, shape, type_scale, Kind};
 
+// This grant opens a different project. Its daemon has not started yet and
+// the current capability report describes the project we are leaving.
+fn command_preview(
+    launch: bridge::LaunchPrefs,
+    root: &Path,
+    inherited: Option<&std::ffi::OsStr>,
+) -> (Option<&'static str>, &'static str) {
+    let network = launch
+        .network_choice(Some(root))
+        .or_else(|| match inherited {
+            None => Some(false),
+            Some(mode) if mode.eq_ignore_ascii_case("isolated") => Some(false),
+            Some(mode) if mode.eq_ignore_ascii_case("full") => Some(true),
+            _ => None,
+        });
+    // LaunchPrefs::from_prefs only sets exec_root_machine on Windows.
+    let scope = match (launch.access, launch.exec_root_machine, network) {
+        (preferences::AccessLevel::Machine, true, Some(true)) => Some(
+            "Commands start in the project and run directly on Windows with your account’s permissions. They can read or change private files elsewhere. Kepik’s file tools still restrict access to its internal data.",
+        ),
+        (preferences::AccessLevel::Machine, true, Some(false)) => Some(
+            "Windows MXC runs commands in a sandbox that can read or change private files in permitted folders outside the project.",
+        ),
+        (preferences::AccessLevel::Machine, false, _) => {
+            Some("File tools can use other folders. Commands stay in the project.")
+        }
+        _ => None,
+    };
+    let network = match network {
+        Some(true) => "Commands can access the full network.",
+        Some(false) => "Commands have no network access.",
+        None => "Command access is unconfirmed.",
+    };
+    (scope, network)
+}
+
 fn location(ui: &mut Ui, t: Theme, path: &Path, detail: &str) {
     Frame::NONE
         .fill(t.container)
@@ -99,7 +135,7 @@ impl Desktop {
             });
             return;
         }
-        let can_attach = self.online && !self.controls_locked() && self.accounts.request.is_none();
+        let can_attach = self.can_add_to_conversation();
         ui.add_enabled_ui(can_attach, |ui| {
             if menu_row(ui, t, ic::PAPERCLIP, tr("Attach files"), w).clicked() {
                 self.choose_attachments(ui.ctx(), false);
@@ -180,16 +216,22 @@ impl Desktop {
     }
 
     pub(crate) fn grant(&mut self, ui: &mut Ui, height: f32) {
+        if let Some((plan, stops)) = self.folder_choice(ui, height) {
+            self.stage_scope(ui.ctx(), plan, stops);
+        }
+    }
+
+    pub(super) fn folder_choice(
+        &mut self,
+        ui: &mut Ui,
+        height: f32,
+    ) -> Option<(Proposal, HashSet<String>)> {
         let t = self.theme;
-        let Some(plan) = self.scope.proposal.as_ref() else {
-            return;
-        };
-        let Some(root) = plan.root.as_deref() else {
-            return;
-        };
+        let plan = self.scope.proposal.as_ref()?;
+        let root = plan.root.as_deref()?;
         let (detail, action) = match &plan.destination {
             // A branch always uses the existing project and skips the grant dialog.
-            Destination::Branch { .. } => return,
+            Destination::Branch { .. } => return None,
             Destination::Resume(_) => (
                 tr("Your saved conversation will open here."),
                 tr("Reopen folder"),
@@ -211,34 +253,50 @@ impl Desktop {
                 tr("Allow and continue"),
             ),
         };
+        let stopping = self.library.has_background_running(&self.session);
+        let warning = stopping.then(|| {
+            ui.painter().layout(
+                tr("Changing folders will stop replies in other conversations.").into(),
+                type_scale::body_medium(),
+                t.error,
+                ui.available_width(),
+            )
+        });
+        let warning_height = warning.as_ref().map_or(0., |text| text.size().y + 12.);
+        let action = if stopping {
+            tr("Stop and switch")
+        } else {
+            action
+        };
         ui.spacing_mut().scroll.dormant_handle_opacity = 0.42;
-        ScrollArea::vertical().id_salt("grant-path").max_height((height - 72.).max(100.)).show(ui, |ui| {
+        ScrollArea::vertical().id_salt("grant-path").max_height((height - 72. - warning_height).max(56.)).show(ui, |ui| {
             let launch = self.launch_prefs();
             location(ui, t, root, launch.access.description());
             if launch.access != preferences::AccessLevel::ReadOnly {
-                if launch.access == preferences::AccessLevel::Machine {
+                let (scope, network) = command_preview(launch, root, std::env::var_os("KEPIK_EXEC_NET").as_deref());
+                if let Some(scope) = scope {
                     ui.add_space(6.);
-                    panels::subtitle(ui, t, if launch.exec_root_machine {
-                        tr("Commands start in the project and can change files in other local folders. Kepik state stays protected.")
-                    } else {
-                        tr("File tools can use other folders. Commands stay in the project.")
-                    });
+                    panels::subtitle(ui, t, tr(scope));
                 }
-                let network = launch.network_choice(Some(root)).unwrap_or_else(||
-                    std::env::var_os("KEPIK_EXEC_NET").is_some_and(|mode| mode.eq_ignore_ascii_case("full")));
                 ui.add_space(6.);
-                panels::subtitle(ui, t, if network { tr("Commands can access the full network.") } else { tr("Commands have no network access.") });
+                panels::subtitle(ui, t, tr(network));
             }
             if matches!(plan.destination, Destination::Continue(_)) && self.text_only_connection() {
                 ui.add_space(6.);
                 Frame::NONE.fill(t.tertiary_container).inner_margin(12).corner_radius(shape::MEDIUM).show(ui, |ui| {
-                    ui.add(Label::new(RichText::new(tr("This connection only supports text. Choose a connection with tools to work on files."))
+                    ui.add(Label::new(RichText::new(tr("Choose a connection with file tools to open files or run commands in this folder."))
                         .font(type_scale::body_medium()).color(t.on_tertiary_container)).wrap());
                 });
             }
             ui.add_space(8.);
             ui.add(Label::new(RichText::new(detail).font(type_scale::body_medium()).color(t.muted)).wrap());
         });
+        // Keep the consequence beside the action even for a long folder
+        // path or enlarged text that makes the permissions scroll.
+        if let Some(text) = warning {
+            ui.add_space(6.);
+            ui.add(Label::new(text));
+        }
         ui.add_space(18.);
         ui.allocate_ui_with_layout(
             vec2(ui.available_width(), 44.),
@@ -253,21 +311,65 @@ impl Desktop {
                     .x
                     + 48.)
                     .clamp(124., (width - 100.).max(124.));
-                if ui
-                    .add_enabled_ui(self.can_navigate(), |ui| {
-                        control(ui, t, "", action, Kind::Primary, vec2(button, 44.))
+                let confirm = ui
+                    .push_id(("confirm-folder", stopping), |ui| {
+                        ui.add_enabled_ui(self.can_navigate(), |ui| {
+                            control(ui, t, "", action, Kind::Primary, vec2(button, 44.))
+                        })
+                        .inner
                     })
-                    .inner
-                    .clicked()
-                {
-                    if let Some(proposal) = self.scope.proposal.take() {
-                        self.begin_scope(ui.ctx(), proposal);
-                    }
-                }
+                    .inner;
                 if control(ui, t, "", tr("Cancel"), Kind::Soft, vec2(88., 44.)).clicked() {
                     self.cancel_grant();
+                } else if confirm.clicked() && self.can_navigate() {
+                    let stops = self
+                        .library
+                        .background_sessions(&self.session)
+                        .cloned()
+                        .collect();
+                    return self.scope.proposal.take().map(|plan| (plan, stops));
                 }
+                None
             },
-        );
+        )
+        .inner
     }
+}
+
+#[test]
+fn folder_grant_preview_separates_machine_files_and_network_authority() {
+    let mut launch = bridge::LaunchPrefs {
+        access: preferences::AccessLevel::Machine,
+        exec_root_machine: true,
+        ..Default::default()
+    };
+    let preview = |prefs, inherited: Option<&str>| {
+        command_preview(
+            prefs,
+            Path::new("other-project"),
+            inherited.map(std::ffi::OsStr::new),
+        )
+    };
+    let isolated = preview(launch, None);
+    let mxc = isolated.0.unwrap();
+    assert!(mxc.contains("Windows MXC") && mxc.contains("permitted folders"));
+    assert!(preferences::locale::french(mxc).contains("dossiers autorisés"));
+    assert_eq!(isolated.1, "Commands have no network access.");
+    assert_eq!(preview(launch, Some("ISOLATED")), isolated);
+    let direct = preview(launch, Some("FULL"));
+    assert!(direct.0.unwrap().contains("directly on Windows"));
+    assert_eq!(direct.1, "Commands can access the full network.");
+    assert_eq!(
+        preview(launch, Some("allow")),
+        (None, "Command access is unconfirmed.")
+    );
+    launch.exec_net_full = Some(false);
+    assert_eq!(preview(launch, Some("full")), isolated);
+    launch.exec_net_full = Some(true);
+    assert_eq!(preview(launch, Some("isolated")), direct);
+    launch.exec_root_machine = false;
+    assert!(preview(launch, None)
+        .0
+        .unwrap()
+        .contains("stay in the project"));
 }

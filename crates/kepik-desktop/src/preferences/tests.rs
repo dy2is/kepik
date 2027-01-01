@@ -133,6 +133,212 @@ fn access_panel_preserves_inherited_values_until_a_real_click() {
 }
 
 #[test]
+fn subagent_inspection_switch_distinguishes_saved_choice_from_running_worker() {
+    use egui::accesskit::{Action, ActionRequest, Toggled};
+    let (bridge, mut peer) = bridge::fixture::pair();
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    design::fonts(&ctx);
+    let before = Preferences::default();
+    let mut app = Desktop::with_bridge(&ctx, PathBuf::from("chosen"), bridge, before);
+    app.online = true;
+    app.theme.motion = false;
+    app.advanced_access_open = true;
+    app.capabilities_report = Some(json!({"subagents_enabled":true}));
+    app.library.set_running("other", true);
+    let mut click = None;
+    for frame in 0..4 {
+        if frame == 3 {
+            app.library.set_running("other", false);
+            app.capabilities_report = Some(json!({"subagents_enabled":false}));
+        }
+        let mut input = RawInput::default();
+        if let Some(target) = click.take() {
+            input
+                .events
+                .push(Event::AccessKitActionRequest(ActionRequest {
+                    action: Action::Click,
+                    target,
+                    data: None,
+                }));
+        }
+        let output = ctx.run(input, |ctx| {
+            CentralPanel::default().show(ctx, |ui| app.access_preferences(ui));
+        });
+        let visible = |label: &str| {
+            output.shapes.iter().any(|shape| {
+            matches!(&shape.shape, Shape::Text(line) if line.galley.text() == tr(label))
+        })
+        };
+        let tree = output.platform_output.accesskit_update.as_ref().unwrap();
+        let (id, node) = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(tr("Allow sub-agents")))
+            .unwrap();
+        assert!(visible("The model can delegate independent tasks. This may cost more. Start a message with /solo to skip delegation for one turn."));
+        assert_eq!(
+            visible("Currently on. Saved as off for the next launch."),
+            frame == 2
+        );
+        if frame < 2 {
+            assert_eq!(node.toggled(), Some(Toggled::True));
+            assert_eq!(app.prefs, before);
+            if frame == 1 {
+                click = Some(*id);
+            }
+        } else {
+            assert_eq!(node.toggled(), Some(Toggled::False));
+            assert_eq!(app.launch_prefs().subagents_enabled, Some(false));
+            assert!(!app.prefs.permissions_differ(&before));
+            if frame == 2 {
+                assert!(app.preferences_need_restart(&before));
+                assert!(!app.apply_saved_access(before, true));
+                assert!(app.library.is_running("other") && peer.next().is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn model_compaction_preferences_round_trip_and_relaunch_even_with_permission_changes() {
+    let inherited: Preferences =
+        serde_json::from_str(r#"{"context_spine_enabled":false}"#).unwrap();
+    assert_eq!(inherited.model_compaction_enabled, None);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("desktop.json");
+    for enabled in [false, true] {
+        let explicit = Preferences {
+            model_compaction_enabled: Some(enabled),
+            ..inherited
+        };
+        explicit.write(&path).unwrap();
+        let saved: Preferences = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved, explicit);
+        assert_eq!(
+            bridge::LaunchPrefs::from_prefs(&saved).model_compaction(),
+            enabled
+        );
+        assert!(inherited.needs_relaunch(&saved));
+        assert!(!inherited.permissions_differ(&saved));
+        let mut changed = saved;
+        changed.set_permission_mode(permissions::PermissionMode::Ask);
+        assert!(!saved.needs_relaunch(&changed));
+        assert!(inherited.needs_relaunch(&changed));
+    }
+}
+
+#[test]
+fn model_compaction_switch_is_accessible_without_a_folder_and_waits_for_idle() {
+    use egui::accesskit::{Action, ActionRequest, Toggled};
+    let (bridge, _peer) = bridge::fixture::pair();
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    design::fonts(&ctx);
+    let mut app = Desktop::with_bridge(&ctx, None, bridge, Preferences::default());
+    app.online = true;
+    let inherited = app.launch_prefs().model_compaction();
+    let mut click = None;
+    for frame in 0..4 {
+        app.library.set_running("other", frame == 0);
+        let mut input = RawInput::default();
+        if let Some(target) = click.take() {
+            input
+                .events
+                .push(Event::AccessKitActionRequest(ActionRequest {
+                    action: Action::Click,
+                    target,
+                    data: None,
+                }));
+        }
+        let output = ctx.run(input, |ctx| {
+            CentralPanel::default().show(ctx, |ui| app.chat_preferences(ui));
+        });
+        let tree = output.platform_output.accesskit_update.unwrap();
+        let (id, node) = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(tr("Summarize earlier messages with the model")))
+            .unwrap();
+        assert_eq!(node.is_disabled(), frame == 0);
+        let expected = if frame < 3 { inherited } else { !inherited };
+        assert_eq!(
+            node.toggled(),
+            Some(if expected {
+                Toggled::True
+            } else {
+                Toggled::False
+            })
+        );
+        assert_eq!(
+            app.prefs.model_compaction_enabled,
+            (frame == 3).then_some(!inherited)
+        );
+        assert_eq!(app.prefs.context_spine_enabled, None);
+        if frame == 2 {
+            assert!(node.supports_action(Action::Click));
+            click = Some(*id);
+        }
+    }
+}
+
+#[test]
+fn model_compaction_idle_restart_preserves_folderless_history_and_draft() {
+    let (bridge, _old) = bridge::fixture::pair();
+    let ctx = Context::default();
+    let initial = Preferences::default();
+    let mut app = Desktop::with_bridge(&ctx, None, bridge, initial);
+    app.online = true;
+    let snapshot = json!({
+        "session":{"session_id":"same","folderless":true,"cwd":"","model":"fixture"},
+        "attached":true,"running":false,"live_tail":[],"recovery_required":false,
+        "replay":[
+            {"event":"turn_start","session":"same","turn_id":"t","journal_n":1},
+            {"event":"user","session":"same","turn_id":"t","text":"Earlier question","journal_n":2},
+            {"event":"assistant","session":"same","turn_id":"t","text":"Earlier answer","journal_n":3},
+            {"event":"turn_end","session":"same","turn_id":"t","reason":"done","journal_n":4}
+        ]
+    });
+    app.accept_snapshot(&snapshot, None, false);
+    app.panel = Some(Panel::Chat);
+    app.draft = "unsent follow-up".into();
+    app.prefs.model_compaction_enabled = Some(false);
+    assert!(app.can_change_access());
+    assert!(app.preferences_need_restart(&initial));
+    assert!(app.apply_saved_access(initial, true));
+
+    // Replace only the transport with a fixture. The real reconnect path
+    // must reattach the current session without submitting the editor text.
+    app.reset_connection();
+    assert!(app.conversation.needs_reload());
+    let (replacement, mut peer) = bridge::fixture::pair();
+    app.bridge = replacement;
+    peer.push(bridge::Notice::Ready);
+    app.receive(&ctx);
+    let (id, method, params) = peer.next().unwrap();
+    assert_eq!(method, "attach");
+    assert_eq!(params["session_id"], "same");
+    assert_eq!(app.draft, "unsent follow-up");
+    peer.reply(id, &method, Ok(snapshot));
+    app.receive(&ctx);
+    assert!(!app.conversation.needs_reload());
+    assert!(app.conversation.reveal_turn("t", Some("user"), Some(2)));
+    assert!(app
+        .conversation
+        .reveal_turn("t", Some("assistant"), Some(3)));
+    assert_eq!(app.session, "same");
+    assert!(app.panel == Some(Panel::Chat));
+    assert_eq!(app.draft, "unsent follow-up");
+    assert!(!app.launch_prefs().model_compaction());
+    while let Some((_, method, _)) = peer.next() {
+        assert!(matches!(
+            method.as_str(),
+            "settings" | "capabilities" | "library"
+        ));
+    }
+}
+
+#[test]
 fn review_preference_round_trips_and_requires_a_new_launch() {
     let inherited: Preferences = serde_json::from_str(r#"{"compact":true}"#).unwrap();
     assert_eq!(inherited.review_enabled, None);
@@ -273,6 +479,42 @@ fn arrow_keys_select_and_focus_the_wrapped_choice_without_moving_the_list() {
         }
     }
     assert_eq!(selected, Some(3));
+}
+
+#[test]
+fn the_french_model_preview_hint_fits_a_compact_search_field() {
+    let ctx = Context::default();
+    let t = Theme::new(Color32::BLUE, false, false);
+    t.apply(&ctx);
+    design::fonts(&ctx);
+    let hint = locale::french("Search models or capabilities");
+    let input = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420., 300.))),
+        ..Default::default()
+    };
+    let output = ctx.run(input, |ctx| {
+        CentralPanel::default()
+            .frame(Frame::NONE.inner_margin(16))
+            .show(ctx, |ui| {
+                let field = search(ui, t, &mut String::new(), hint);
+                let full = ui.painter().layout_no_wrap(
+                    hint.into(),
+                    design::type_scale::body_large(),
+                    t.muted,
+                );
+                assert!(full.size().x <= field.rect.width());
+            });
+    });
+    let (text, clip) = output
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Text(txt) if txt.galley.job.text == hint => Some((txt, s.clip_rect)),
+            _ => None,
+        })
+        .unwrap();
+    assert!(!text.galley.elided && text.galley.rows.len() == 1);
+    assert!(text.pos.x + text.galley.size().x <= clip.right() + 0.5);
 }
 
 #[test]
@@ -813,6 +1055,63 @@ fn reset_preferences_syncs_global_permissions_when_bridge_not_restarted() {
     assert_eq!(params["scope"], "global");
     assert_eq!(params["mode"], "auto");
     assert_eq!(params["allow_read_outside_project"], false);
+}
+
+#[test]
+fn background_reply_defers_saved_startup_options_but_keeps_live_permissions() {
+    let (bridge, mut peer) = bridge::fixture::pair();
+    let ctx = Context::default();
+    design::fonts(&ctx);
+    let initial = Preferences::default();
+    let mut app = Desktop::with_bridge(&ctx, PathBuf::from("chosen"), bridge, initial);
+    app.online = true;
+    app.session = "idle".into();
+    app.library.set_running("other", true);
+    app.prefs.review_enabled = Some(true);
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("desktop.json");
+    app.prefs.write(&path).unwrap();
+    let saved: Preferences = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert!(initial.needs_relaunch(&saved));
+    assert!(!app.apply_saved_access(initial, true));
+    assert!(app.library.is_running("other") && peer.next().is_none());
+    let visible = |app: &Desktop| {
+        let out = ctx.run(Default::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| app.restart_notice(ui));
+        });
+        out.shapes.iter().any(
+            |s| matches!(&s.shape, Shape::Text(line) if line.galley.text() == tr(LATER_LAUNCH)),
+        )
+    };
+    assert!(visible(&app));
+    app.prefs
+        .set_permission_mode(permissions::PermissionMode::Ask);
+    assert!(!saved.needs_relaunch(&app.prefs));
+    assert!(!app.apply_saved_access(saved, false));
+    let (id, method, params) = peer.next().unwrap();
+    assert_eq!(method, "permissions");
+    assert_eq!(params["scope"], "global");
+    assert_eq!(params["mode"], "ask");
+    peer.reply(id, &method, Ok(json!({"scope":"global","mode":"ask"})));
+    app.receive(&ctx);
+    assert_eq!(peer.next().unwrap().1, "capabilities");
+
+    // Reset changes both the launch-only review setting and live permissions.
+    let before = app.prefs;
+    app.prefs = initial;
+    assert!(before.needs_relaunch(&app.prefs));
+    assert!(!app.apply_saved_access(before, true));
+    assert!(!app.sync_permissions_on_ready);
+    let (id, method, params) = peer.next().unwrap();
+    assert_eq!(method, "permissions");
+    assert_eq!(params["mode"], "auto");
+    peer.reply(id, &method, Ok(json!({"scope":"global","mode":"auto"})));
+    app.receive(&ctx);
+    assert_eq!(peer.next().unwrap().1, "capabilities");
+    assert!(peer.next().is_none());
+    app.library.set_running("other", false);
+    assert!(!visible(&app));
+    assert!(app.apply_saved_access(saved, true));
 }
 
 #[test]

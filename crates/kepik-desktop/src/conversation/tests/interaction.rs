@@ -47,6 +47,18 @@ fn batch_queue_advances_with_receipts_and_keeps_parallel_children_running() {
     let peers = show(&ctx, &mut c, 0.2, false, None);
     assert_eq!(centers(&peers, crate::tr("Running")).len(), 2);
     assert!(centers(&peers, crate::tr("Queued")).is_empty());
+
+    for id in ["c", "d"] {
+        send(
+            &mut c,
+            "result",
+            json!({"call_id":id,"tool":"spawn","status":"succeeded","executed":true,"meta":{"launched":true}}),
+        );
+    }
+    send(&mut c, "tool", json!({"call_id":"e","tool":"mcp_call"}));
+    let lookup = show(&ctx, &mut c, 0.3, false, None);
+    assert_eq!(centers(&lookup, crate::tr("Running")).len(), 3);
+    assert!(centers(&lookup, crate::tr("Queued")).is_empty());
 }
 
 #[test]
@@ -91,8 +103,13 @@ fn clicking_spawn_while_running_opens_the_corresponding_thread() {
     );
     let theme = crate::design::Theme::new(Color32::BLUE, false, false);
     let out = frame_at(&ctx, &mut c, &theme, Pos2::ZERO, false).0;
-    assert_eq!(centers(&out, "spawn").len(), 2);
-    assert_eq!(centers(&out, "read · Review tests").len(), 1);
+    assert_eq!(centers(&out, crate::tr("Sub-agent")).len(), 2);
+    let detail = format!(
+        "{} · {} · Review tests",
+        crate::tr("Last tool"),
+        crate::tr("Read")
+    );
+    assert_eq!(centers(&out, &detail).len(), 1);
     let point = centers(&out, "Iris")[0];
     let mut action = None;
     for pressed in [true, false] {
@@ -457,6 +474,15 @@ fn center(output: &FullOutput, text: &str) -> Option<Pos2> {
 
 #[test]
 fn review_failure_opens_the_original_console_after_scrolling() {
+    review_original_command(false);
+}
+
+#[test]
+fn linked_play_command_review_opens_the_original_console_after_scrolling() {
+    review_original_command(true);
+}
+
+fn review_original_command(play: bool) {
     let ctx = context();
     let mut c = attached();
     send(&mut c, "turn_start", json!({"turn_id":"test"}));
@@ -469,6 +495,15 @@ fn review_failure_opens_the_original_console_after_scrolling() {
     event["meta"]["exit_code"] = json!(17);
     event["text"] = json!("Missing input");
     send(&mut c, "result", event);
+    if play {
+        send(&mut c, "turn_end", json!({"reason":"interrupted"}));
+        assert!(c.can_resume("project"));
+        send(
+            &mut c,
+            "turn_start",
+            json!({"turn_id":"retry","continued_from_turn":"test"}),
+        );
+    }
     for i in 0..12 {
         send(
             &mut c,
@@ -477,6 +512,10 @@ fn review_failure_opens_the_original_console_after_scrolling() {
         );
     }
     send(&mut c, "turn_end", json!({"reason":"done"}));
+    let rows = c.rows.len();
+    if !play {
+        assert_eq!(rows, 13);
+    }
     let title = format!("{} · 17", crate::tr("Review failed command"));
     show(&ctx, &mut c, 0., false, None);
     let out = show(&ctx, &mut c, 0.1, false, None);
@@ -488,7 +527,10 @@ fn review_failure_opens_the_original_console_after_scrolling() {
     let out = show(&ctx, &mut c, 0.5, false, None);
     let console = center(&out, "Missing input").expect("expanded console");
     assert!((0.0..360.).contains(&console.y), "console at {console:?}");
-    assert_eq!(c.rows.len(), 13);
+    assert_eq!(c.rows.len(), rows);
+    assert!(
+        matches!(&c.rows[0], super::Row::Activity(item) if item.open && item.receipt.as_deref() == Some("ev:9"))
+    );
 }
 
 #[test]
@@ -554,12 +596,12 @@ fn administrator_window_requires_a_failed_receipt_and_a_user_click() {
         let out = show(&ctx, &mut c, 0.1, false, None);
         let button = center(&out, label);
         assert_eq!(button.is_some(), expected, "{allowed} {hint:?} {exit}");
-        assert!(!take_admin_request(&ctx));
+        assert!(take_admin_request(&ctx).is_none());
         if let Some(point) = button {
             assert!(point.y < center(&out, "Access denied.").unwrap().y);
             assert_eq!(click(&ctx, &mut c, point), None);
-            assert!(take_admin_request(&ctx));
-            assert!(!take_admin_request(&ctx));
+            assert_eq!(take_admin_request(&ctx), Some(egui::Id::new("project")));
+            assert!(take_admin_request(&ctx).is_none());
         }
     }
 }
@@ -592,6 +634,90 @@ fn compact_timeout_shows_one_explanation_and_copies_the_original_receipt() {
         .commands
         .iter()
         .any(|cmd| matches!(cmd, egui::OutputCommand::CopyText(text) if text == raw)));
+}
+
+#[test]
+fn long_single_line_command_scrolls_and_copies_without_displacing_exit_details() {
+    let ctx = context();
+    let mut c = attached();
+    c.configure(false, false, true);
+    let command = format!("Get-Item {}'last.txt'", "'example.txt', ".repeat(120));
+    send(
+        &mut c,
+        "tool",
+        json!({"tool":"exec","call_id":"c","arguments":{"cmd":command}}),
+    );
+    send(&mut c, "result", super::console_event("Missing input"));
+    let mut render = |events| {
+        ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(365., 680.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    c.show(
+                        ui,
+                        &crate::design::Theme::new(Color32::BLUE, false, false),
+                        true,
+                    )
+                });
+            },
+        )
+    };
+    let command_bounds = |out: &FullOutput| {
+        out.shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.job.text == command => {
+                    assert!(t.galley.size().y > s.clip_rect.height());
+                    assert!((179.0..=188.0).contains(&s.clip_rect.height()));
+                    Some((t.pos.y, s.clip_rect))
+                }
+                _ => None,
+            })
+            .expect("complete command in a bounded preview")
+    };
+    render(vec![]);
+    let out = render(vec![]);
+    let (top, clip) = command_bounds(&out);
+    let copy = center(&out, crate::tr("Copy")).unwrap();
+    let code = format!("{} 1", crate::tr("Exit code"));
+    let exit = center(&out, &code).unwrap();
+    let diagnostic = center(&out, "Missing input").unwrap();
+    assert!(
+        clip.bottom() < copy.y && copy.y < exit.y && exit.y < diagnostic.y && diagnostic.y < 680.
+    );
+    render(vec![
+        Event::PointerMoved(clip.center()),
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0., -60.),
+            modifiers: Default::default(),
+        },
+    ]);
+    let scrolled = render(vec![]);
+    assert!(command_bounds(&scrolled).0 < top);
+    assert_eq!(center(&scrolled, &code), Some(exit));
+    let click = |pressed| {
+        vec![
+            Event::PointerMoved(copy),
+            Event::PointerButton {
+                pos: copy,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            },
+        ]
+    };
+    render(click(true));
+    let copied = render(click(false));
+    assert!(copied
+        .platform_output
+        .commands
+        .iter()
+        .any(|cmd| { matches!(cmd, egui::OutputCommand::CopyText(text) if text == &command) }));
 }
 
 #[test]
@@ -716,6 +842,258 @@ fn transcript_actions_leave_the_reply_and_verification_notice_readable() {
             button.top() >= text.bottom() && button.bottom() <= warning.top(),
             "reply {text:?}, action {button:?}, notice {warning:?}"
         );
+    }
+}
+
+#[test]
+fn omitted_input_media_stays_in_the_original_bubble_on_live_and_replay() {
+    use crate::design::icons as icon;
+    let hint = crate::preferences::locale::image_omission(Some(kepik_types::InputImageOmission {
+        omitted: 1,
+        total: 1,
+    }));
+    let hint = hint.as_str();
+    let events = [
+        json!({"event":"turn_start","session":"project","turn_id":"t","journal_n":1}),
+        json!({"event":"user","session":"project","turn_id":"t","journal_n":2,
+            "text":"Photo?","attachments":[{"relative_path":"attachments-abcdef1234/1/shot.png"}]}),
+        json!({"event":"provider_request","session":"project","turn_id":"t",
+            "request_id":"r1","journal_n":3,"omitted_input_media_n":2,
+            "input_image_omission":{"omitted":1,"total":1}}),
+        json!({"event":"provider_request","session":"project","turn_id":"t",
+            "request_id":"r2","journal_n":4,"omitted_input_media_n":2}),
+        json!({"event":"assistant","session":"project","turn_id":"t","journal_n":5,"text":"Reply"}),
+        json!({"event":"turn_end","session":"project","turn_id":"t","journal_n":6,"reason":"done"}),
+    ];
+    for live in [true, false] {
+        let ctx = context();
+        let mut c = attached();
+        let compact = |c: &mut Conversation, time| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(300., 400.))),
+                time: Some(time),
+                ..Default::default()
+            };
+            let theme = crate::design::Theme::new(Color32::BLUE, false, false);
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| c.show(ui, &theme, true));
+            })
+        };
+        if live {
+            for mut event in events.clone() {
+                if event["event"] == "provider_request" {
+                    event.as_object_mut().unwrap().remove("journal_n");
+                }
+                c.frame(&event);
+                if event["event"] == "user" {
+                    assert!(painted(&compact(&mut c, 0.), hint).is_none());
+                }
+            }
+        } else {
+            c.attach(&json!({"session":{"session_id":"project"},"replay":events}));
+        }
+        let out = compact(&mut c, 0.1);
+        assert_eq!(centers(&out, hint).len(), 1);
+        let prompt = center(&out, "Photo?").unwrap();
+        let reply = center(&out, "Reply").unwrap();
+        let (note, clip) = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(line) if line.galley.text() == hint => {
+                    // This label is right-aligned. Its galley extends left
+                    // of the paint origin, unlike the surrounding text.
+                    assert!(line.galley.rows.len() > 1);
+                    Some((line.galley.rect.translate(line.pos.to_vec2()), s.clip_rect))
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            clip.contains_rect(note),
+            "live={live}: {note:?} in {clip:?}"
+        );
+        assert!(prompt.y < note.top() && note.bottom() < reply.y);
+        let accent = crate::design::Theme::new(Color32::BLUE, false, false).accent;
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Rect(r)
+            if r.fill == accent && r.rect.contains(prompt) && r.rect.contains_rect(note))));
+        let out = show_at(&ctx, &mut c, 0.15, false, None, Pos2::ZERO);
+        assert_eq!(centers(&out, hint).len(), 1);
+        let prompt = center(&out, "Photo?").unwrap();
+        let hover = show_at(&ctx, &mut c, 0.2, false, None, prompt);
+        let copy = center(&hover, icon::COPY).unwrap();
+        let edit = center(&hover, icon::PENCIL_SIMPLE).unwrap();
+        click_at(&ctx, &mut c, copy, true);
+        let (copied, _) = click_at(&ctx, &mut c, copy, false);
+        assert!(copied
+            .platform_output
+            .commands
+            .iter()
+            .any(|cmd| { matches!(cmd, egui::OutputCommand::CopyText(text) if text == "Photo?") }));
+        let Some(super::super::MessageAction::Branch(branch)) = click(&ctx, &mut c, edit) else {
+            panic!("edit original prompt");
+        };
+        assert_eq!(branch.draft.as_deref(), Some("Photo?"));
+        assert_eq!(c.edit_attachments(&branch.turn).len(), 1);
+    }
+}
+
+#[test]
+fn omitted_input_media_distinguishes_two_of_four_from_an_uncounted_omission() {
+    let files = (1..=4)
+        .map(|n| json!({"relative_path":format!("attachments-abcdef1234/{n}/shot.png")}))
+        .collect::<Vec<_>>();
+    for known in [true, false] {
+        let ctx = context();
+        let mut c = attached();
+        let mut request = json!({"event":"provider_request","session":"project","turn_id":"t",
+            "request_id":"r","journal_n":3,"omitted_input_media_n":2});
+        if known {
+            request["input_image_omission"] = json!({"omitted":2,"total":4});
+        }
+        c.attach(&json!({"session":{"session_id":"project"},"replay":[
+            {"event":"turn_start","session":"project","turn_id":"t","journal_n":1},
+            {"event":"user","session":"project","turn_id":"t","journal_n":2,
+                "text":"Compare","attachments":files},
+            request,
+            {"event":"turn_end","session":"project","turn_id":"t","journal_n":4,"reason":"done"}
+        ]}));
+        let out = show_at(&ctx, &mut c, 0.1, false, None, Pos2::ZERO);
+        let detailed =
+            crate::preferences::locale::image_omission(Some(kepik_types::InputImageOmission {
+                omitted: 2,
+                total: 4,
+            }));
+        let generic = crate::tr("Some images did not fit. Send fewer at once.");
+        assert_eq!(centers(&out, &detailed).len(), usize::from(known));
+        assert_eq!(centers(&out, generic).len(), usize::from(!known));
+    }
+}
+
+#[test]
+fn wrapped_attachments_never_shift_or_clip_the_following_reply() {
+    let ctx = context();
+    let t = crate::design::Theme::new(Color32::BLUE, false, false);
+    let mut c = attached();
+    let mut time = 0.;
+    let mut render = |width: f32, files: &[&str]| {
+        let attachments = files
+            .iter()
+            .enumerate()
+            .map(|(i, file)| json!({"relative_path":format!("attachments-abcdef1234/{}/{file}", i+1)}))
+            .collect::<Vec<_>>();
+        c.attach(&json!({"session":{"session_id":"project"},"replay":[
+            {"event":"turn_start","session":"project","turn_id":"t","journal_n":1},
+            {"event":"user","session":"project","turn_id":"t","journal_n":2,
+                "text":"Compare","attachments":attachments},
+            {"event":"assistant","session":"project","turn_id":"t","journal_n":3,"text":"First visible word"},
+            {"event":"turn_end","session":"project","turn_id":"t","journal_n":4,"reason":"done"}
+        ]}));
+        time += 0.1;
+        let out = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 860.))),
+                time: Some(time),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| c.show(ui, &t, true));
+            },
+        );
+        let (reply, clip) = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(line) if line.galley.text() == "First visible word" => {
+                    Some((line.galley.rect.translate(line.pos.to_vec2()), s.clip_rect))
+                }
+                _ => None,
+            })
+            .expect("assistant reply");
+        assert!(
+            clip.contains_rect(reply),
+            "{files:?}: reply {reply:?} clipped by {clip:?}"
+        );
+        let bubble = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Rect(r) if r.fill == t.accent => Some(r.rect),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            clip.contains_rect(bubble),
+            "{files:?}: bubble {bubble:?} outside {clip:?}"
+        );
+        let cards = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Rect(r)
+                    if r.fill == t.surface
+                        && r.rect.height() >= 43.
+                        && bubble.contains(r.rect.center()) =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(cards.len(), files.len(), "all files remain visible");
+        for (i, card) in cards.iter().enumerate() {
+            assert!(bubble.contains_rect(*card));
+            assert!(cards[..i].iter().all(|other| !other.intersects(*card)));
+        }
+        reply.left()
+    };
+    for width in [404., 280., 540., 404.] {
+        let left = render(width, &[]);
+        for files in [
+            &["a.png", "b.png", "c.png", "d.png"][..],
+            &["a.png"],
+            &[
+                "a.png",
+                "very long file name for comparison.txt",
+                "a.png",
+                "a.txt",
+            ],
+            &["a.png", "b.png", "c.png", "d.png"],
+        ] {
+            assert!((render(width, files) - left).abs() <= 0.5);
+        }
+    }
+}
+
+#[test]
+fn wrapped_attachments_open_the_selected_copy_with_duplicate_filenames() {
+    let ctx = context();
+    let mut c = attached();
+    let paths = (1..=4)
+        .map(|i| format!("attachments-abcdef1234/{i}/photo.png"))
+        .collect::<Vec<_>>();
+    let files = paths
+        .iter()
+        .map(|path| json!({"relative_path":path}))
+        .collect::<Vec<_>>();
+    c.attach(&json!({"session":{"session_id":"project"},"replay":[
+        {"event":"turn_start","session":"project","turn_id":"t","journal_n":1},
+        {"event":"user","session":"project","turn_id":"t","journal_n":2,"text":"Compare","attachments":files},
+        {"event":"turn_end","session":"project","turn_id":"t","journal_n":3,"reason":"done"}
+    ]}));
+    let out = show_at(&ctx, &mut c, 0.1, false, None, Pos2::ZERO);
+    let points = centers(&out, crate::design::icons::EYE);
+    assert_eq!(points.len(), paths.len());
+    assert!(points[3].y > points[0].y, "the last photo wraps");
+    for (pos, expected) in points.into_iter().zip(paths) {
+        let Some(super::super::MessageAction::PreviewAttachment(selected)) =
+            click(&ctx, &mut c, pos)
+        else {
+            panic!("missing image preview for {expected}");
+        };
+        assert_eq!(selected.relative_path, expected);
     }
 }
 
@@ -863,8 +1241,8 @@ fn message_actions_follow_hover_without_reflow_and_copy_original_markdown() {
         .expect("assistant text top");
     let resting_gap = assistant_top - user_bubble.bottom();
     assert!(
-        (resting_gap - 10.).abs() < 1.5,
-        "resting gap should have 0px dead action bar space (~10px), got {resting_gap}"
+        (resting_gap - 20.).abs() < 1.5,
+        "resting gap should have 0px dead action bar space (~20px), got {resting_gap}"
     );
 
     let (hover, _) = frame(user, None, true);
@@ -1216,6 +1594,39 @@ fn context_notice_keeps_technical_detail_collapsed_and_copies_it_exactly() {
         .commands
         .iter()
         .any(|cmd| matches!(cmd, egui::OutputCommand::CopyText(text) if text == raw)));
+}
+
+#[test]
+fn a_service_error_shows_the_sentence_and_copies_only_safe_details() {
+    let ctx = context();
+    let mut c = attached();
+    let raw = r#"provider stream could not start: provider HTTP 401: {"error":{"message":"Invalid key opaque-fixture"}}"#;
+    send(&mut c, "turn_start", json!({"turn_id":"t"}));
+    send(&mut c, "error", json!({"text":raw}));
+    send(&mut c, "turn_end", json!({"reason":"error"}));
+    let out = show(&ctx, &mut c, 0., false, None);
+    let sentence = crate::tr("The service denied access. Check your key or the active account.");
+    assert_eq!(centers(&out, sentence).len(), 1);
+    assert!(painted(&out, raw).is_none());
+    let details = center(&out, crate::tr("Technical details")).unwrap();
+    show_at(&ctx, &mut c, 0.1, false, Some(true), details);
+    show_at(&ctx, &mut c, 0.2, false, Some(false), details);
+    let out = show(&ctx, &mut c, 0.3, false, None);
+    assert!(painted(&out, raw).is_none());
+    assert!(painted(&out, "HTTP 401").is_some());
+    let copy = center(&out, crate::tr("Copy")).unwrap();
+    show_at(&ctx, &mut c, 0.4, false, Some(true), copy);
+    let copied = show_at(&ctx, &mut c, 0.5, false, Some(false), copy);
+    let texts = copied
+        .platform_output
+        .commands
+        .iter()
+        .filter_map(|cmd| match cmd {
+            egui::OutputCommand::CopyText(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(texts == ["HTTP 401"]);
 }
 
 #[test]

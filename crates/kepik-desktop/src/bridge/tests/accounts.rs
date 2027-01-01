@@ -103,6 +103,18 @@ impl Dialog {
         }
     }
 
+    fn scroll(&mut self, points: f32) {
+        let wheel = Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0., points),
+            modifiers: Default::default(),
+        };
+        self.frame(vec![Event::PointerMoved(self.screen.center()), wheel]);
+        for _ in 0..200 {
+            self.frame(vec![]);
+        }
+    }
+
     fn escape(&mut self) {
         for pressed in [true, false] {
             self.frame(vec![Event::Key {
@@ -372,11 +384,25 @@ fn adding_a_key_masks_input_and_errors_and_preserves_manual_model_selection() {
     assert!(!d.visible().iter().any(|(text, _)| text.contains(key)));
     d.click(tr("Save key"));
     let id = d.request(json!({"op":"save_key","provider":"go","key":key}));
-    assert!(d.app.accounts.entry.is_none());
+    // Keep the masked field until the daemon confirms the save.
+    assert!(matches!(&d.app.accounts.entry, Some(crate::Entry::Key(text)) if text == key));
+    d.click(tr("Plan key"));
+    d.frame(vec![Event::Text("ignored".into())]);
+    assert!(matches!(&d.app.accounts.entry, Some(crate::Entry::Key(text)) if text == key));
+    assert!(!d.visible().iter().any(|(text, _)| text.contains(key)));
+    d.idle();
     d.app
         .response(id, "settings", Err(format!("provider rejected {key}")));
+    assert!(d.contains(tr(
+        "Could not save the key. Check the key and your local vault."
+    )));
+    assert!(matches!(&d.app.accounts.entry, Some(crate::Entry::Key(text)) if text == key));
+    assert!(!d.visible().iter().any(|(text, _)| text.contains(key)));
     assert!(!d.app.accounts.message.contains(key));
     assert!(!d.app.error.contains(key));
+    d.click(crate::design::icons::ARROW_LEFT);
+    assert!(d.app.accounts.entry.is_none());
+    assert!(!d.visible().iter().any(|(text, _)| text.contains(key)));
     d.click(tr("Add key"));
     d.click(tr("Plan key"));
     d.frame(vec![Event::Key {
@@ -565,8 +591,11 @@ fn custom_provider_real_form_previews_without_saving_or_picking_and_requires_con
         .contains("synthetic-screen-secret"));
     d.click("A model");
     assert!(d.contains(tr("Show in model picker")));
+    assert!(d.contains(tr("Images")));
+    // The facts of the service come after the choices.
+    d.scroll(-9000.);
     assert!(d.contains(tr("Context window")));
-    assert!(d.contains(tr("Vision")));
+    d.scroll(9000.);
     d.idle();
     d.click(tr("Save provider"));
     let mut info = custom_status();
@@ -683,27 +712,47 @@ fn custom_provider_narrow_preview_and_filter_survive_refresh_and_back() {
     let row = json!({"id":"model-id","label":"A model","vision":true});
     d.reply(
         json!({"op":"connect","provider":SERVER_ID}),
-        &json!({"models":[row]}),
+        &json!({"models":[row],"stale":true,"partial":true}),
     );
+    let stale = tr("Refresh failed. Showing the previous catalog.");
+    assert!(d.visible().iter().any(|(s, _)| s.contains(stale)));
+    assert!(d.app.accounts.query.is_empty());
     d.app.accounts.query = "vision".into();
     assert!(d.contains("A model"));
     d.click(crate::design::icons::ARROW_CLOCKWISE);
     let rich = json!({"models":[row,{"id":"next","label":"Second","vision":true,"chat":false}]});
-    d.reply(
-        json!({"op":"connect","provider":SERVER_ID,"refresh":true,"manual_reload":true}),
-        &rich,
-    );
+    let reload = json!({
+        "op":"connect","provider":SERVER_ID,"refresh":true,"manual_reload":true,"prefer_provider":true
+    });
+    d.reply(reload.clone(), &rich);
+    assert!(!d.visible().iter().any(|(s, _)| s.contains(stale)));
     assert_eq!(d.app.accounts.query, "vision");
     assert!(d.app.accounts.watch.added.contains("next"));
     d.app.accounts.query = "Second".into();
     d.click(&format!("{} · Second", tr("New")));
     d.idle();
     d.click(crate::design::icons::ARROW_CLOCKWISE);
-    let req =
-        d.request(json!({"op":"connect","provider":SERVER_ID,"refresh":true,"manual_reload":true}));
-    d.app.response(req, "settings", Err("offline".into()));
+    // On an outage only the daemon can confirm that the previous list
+    // belongs to this provider and active account and has not expired.
+    let mut previous = rich.clone();
+    previous["stale"] = json!(true);
+    d.reply(reload.clone(), &previous);
     assert_eq!(d.app.accounts.models.len(), 2);
     assert_eq!(d.app.accounts.query, "Second");
+    assert!(d.visible().iter().any(|(s, _)| s.contains(stale)));
+    d.click(crate::design::icons::ARROW_CLOCKWISE);
+    let req = d.request(reload.clone());
+    let changed = "Account changed. Load models again.";
+    d.app.response(req, "settings", Err(changed.into()));
+    assert!(d.app.accounts.models.is_empty());
+    assert_eq!(d.app.accounts.query, "Second");
+    assert!(d.contains(tr(changed)));
+    assert!(!d.visible().iter().any(|(s, _)| s.contains(stale)));
+    d.click(crate::design::icons::ARROW_CLOCKWISE);
+    d.reply(reload, &rich);
+    assert_eq!(d.app.accounts.query, "Second");
+    assert!(d.app.accounts.watch.added.is_empty());
+    assert!(d.contains("Second") && !d.contains(tr(changed)));
     d.escape();
     d.idle();
 }

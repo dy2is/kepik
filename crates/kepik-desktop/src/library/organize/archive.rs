@@ -1,18 +1,18 @@
 //! Archiving is reversible both from the notice and from the archive filter.
 //! Keep actions available without a deadline or an automatic focus jump.
 use super::*;
+use blocked::Way;
 use design::{icon_button, type_scale};
 
 impl Desktop {
     pub(super) fn set_archive(&mut self, id: &str, archive: bool) {
         if self.apply_mark(id, Change::Archive(archive)) {
             if archive {
+                self.library.blocked = None;
                 self.archived = Some(id.to_owned());
             } else if self.archived.as_deref() == Some(id) {
                 self.archived = None;
             }
-        } else if self.panel.is_none() {
-            self.error = tr("Could not save your changes on this device.").into();
         }
     }
 
@@ -20,7 +20,7 @@ impl Desktop {
         let presence = design::motion::Presence::sample(
             ctx,
             Id::new("archive-height"),
-            self.archived.is_some(),
+            self.archived.is_some() || self.library.blocked.as_ref().is_some_and(|b| b.open),
             self.theme.motion,
             design::motion::PresenceSpec::STANDARD,
         );
@@ -28,6 +28,7 @@ impl Desktop {
     }
 
     pub(crate) fn archive_notice(&mut self, ctx: &Context) {
+        self.refresh_blocked();
         let height = self.archive_height(ctx);
         if height < 0.5 {
             return;
@@ -58,7 +59,23 @@ impl Desktop {
         let mut child = parent.new_child(UiBuilder::new().id_salt("archive-undo").max_rect(bounds));
         child.set_clip_rect(clip);
         let ui = &mut child;
-        if self.archived.is_none() {
+        // One bar carries both notices. The latest one replaces the other.
+        let blocked = self
+            .library
+            .blocked
+            .as_ref()
+            .filter(|_| self.archived.is_none());
+        let open = self.archived.is_some() || blocked.is_some_and(|b| b.open);
+        let (label, way) = blocked.map_or((tr("Conversation archived"), None), |b| {
+            (b.label, b.way.clone())
+        });
+        let action = match (&self.archived, blocked.is_some(), &way) {
+            (Some(_), ..) | (None, false, _) => Some(tr("Undo")),
+            (None, true, Some(Way::Stop)) => Some(tr("Stop")),
+            (None, true, Some(Way::Show(_))) => Some(tr("Show")),
+            (None, true, None) => None,
+        };
+        if !open {
             ui.disable();
         }
         ui.set_opacity((height / 40.).clamp(0., 1.));
@@ -68,19 +85,21 @@ impl Desktop {
         let bar = Rect::from_center_size(strip.center(), vec2(strip.width().min(512.), 56.));
         ui.painter().rect_filled(bar, shape::MEDIUM, t.inverse);
         let start = bar.left_center() + vec2(16., 0.);
-        let label = tr("Conversation archived");
-        let text = ui.painter().layout(
+        let actions = if action.is_some() { 142. } else { 54. };
+        let mut job = text::LayoutJob::simple(
             label.into(),
             type_scale::body_medium(),
             t.on_inverse,
-            bar.width() - 166.,
+            bar.width() - actions - 24.,
         );
+        job.wrap.max_rows = 2;
+        let text = ui.painter().layout_job(job);
         ui.painter()
             .galley(start - vec2(0., text.size().y * 0.5), text, t.on_inverse);
-        if !id.is_empty() {
+        if open {
             let status = ui.interact(
-                Rect::from_min_max(bar.min, bar.max - vec2(142., 0.)),
-                ui.id().with(("archive-status", &id)),
+                Rect::from_min_max(bar.min, bar.max - vec2(actions, 0.)),
+                ui.id().with(("archive-status", &id, label)),
                 Sense::hover(),
             );
             status.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, label));
@@ -90,7 +109,10 @@ impl Desktop {
                 node.set_label(label);
             });
         }
-        let actions = Rect::from_min_size(bar.right_top() + vec2(-140., 4.), vec2(136., 48.));
+        let actions = Rect::from_min_max(
+            pos2(bar.right() + 2. - actions, bar.top() + 4.),
+            bar.max - vec2(4., 4.),
+        );
         let accent = Theme {
             text: t.inverse_primary,
             primary: t.inverse_primary,
@@ -108,10 +130,14 @@ impl Desktop {
                 .layout(Layout::left_to_right(Align::Center)),
             |ui| {
                 ui.spacing_mut().item_spacing.x = 0.;
-                if control(ui, accent, "", tr("Undo"), Kind::Plain, vec2(88., 48.)).clicked()
-                    && !id.is_empty()
-                {
-                    self.set_archive(&id, false);
+                if action.is_some_and(|label| {
+                    control(ui, accent, "", label, Kind::Plain, vec2(88., 48.)).clicked()
+                }) {
+                    if !id.is_empty() {
+                        self.set_archive(&id, false);
+                    } else if let Some(way) = way {
+                        self.follow_way(ui.ctx(), way);
+                    }
                 }
                 if icon_button(
                     ui,
@@ -124,6 +150,7 @@ impl Desktop {
                 .clicked()
                 {
                     self.archived = None;
+                    self.close_blocked();
                 }
             },
         );

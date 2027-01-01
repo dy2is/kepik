@@ -38,11 +38,22 @@ fn verify_process_id(client: u32, launched: u32) -> Result<(), String> {
     Ok(())
 }
 
+fn launch_payload(cwd: &str, session: &str, control: &str, prefs: LaunchPrefs) -> Value {
+    json!({
+        "cwd": cwd,
+        "session_id": session,
+        "control": control,
+        "review": prefs.review_enabled,
+        "context_spine": prefs.context_spine_enabled,
+        "model_compaction": prefs.model_compaction(),
+    })
+}
+
 pub(super) async fn supervise(
     project: Option<PathBuf>,
     session: String,
     prefs: LaunchPrefs,
-    queue: mpsc::Receiver<Request>,
+    mut queue: mpsc::Receiver<Request>,
     mut stopped: oneshot::Receiver<()>,
     ui: &Desktop,
 ) -> Result<(), String> {
@@ -76,13 +87,12 @@ pub(super) async fn supervise(
             server.connect().await.map_err(|_| FAILED)?;
             check_client(&server, &process)?;
             // Nothing sensitive is sent before the OS identifies the child.
-            let payload = serde_json::to_vec(&json!({
-                "cwd": checked_project(project)?,
-                "session_id": session,
-                "control": control,
-                "review": prefs.review_enabled,
-                "context_spine": prefs.context_spine_enabled,
-            }))
+            let payload = serde_json::to_vec(&launch_payload(
+                checked_project(project)?,
+                &session,
+                &control,
+                prefs,
+            ))
             .map_err(|_| INVALID)?;
             if payload.len() > 131072 {
                 return Err(INVALID.into());
@@ -108,7 +118,18 @@ pub(super) async fn supervise(
             .await
             .map_err(|_| FAILED)??;
         ui.send(Notice::Ready)?;
-        pump(&mut socket, queue, Some(cwd), &control, ui).await
+        // The private pipe takes one client, so a lost stream ends the mode.
+        pump(
+            &mut socket,
+            &mut queue,
+            &mut Pending::new(),
+            Some(cwd),
+            &control,
+            ui,
+            false,
+        )
+        .await
+        .map_err(String::from)
     };
     let result = tokio::select! {
         biased;
@@ -136,6 +157,20 @@ pub(super) async fn supervise(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_compaction_admin_launch_sends_the_resolved_boolean_independently() {
+        for choice in [None, Some(true), Some(false)] {
+            let prefs = LaunchPrefs {
+                model_compaction_enabled: choice,
+                context_spine_enabled: choice.map(|enabled| !enabled),
+                ..Default::default()
+            };
+            let body = launch_payload("project", "test", "pair", prefs);
+            assert_eq!(body["model_compaction"], prefs.model_compaction());
+            assert_eq!(body["context_spine"], json!(prefs.context_spine_enabled));
+        }
+    }
 
     #[test]
     fn administrator_pairing_requires_a_known_matching_process_id() {

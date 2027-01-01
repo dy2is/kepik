@@ -7,6 +7,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+mod blocked;
 mod index;
 mod marks;
 mod organize;
@@ -123,6 +124,7 @@ pub(super) struct Library {
     inspected: Option<String>,
     scroll_to_cursor: bool,
     selection: Option<Selection>,
+    blocked: Option<blocked::Blocked>,
     notice: String,
     unavailable: bool,
     running_sessions: HashSet<String>,
@@ -144,6 +146,39 @@ impl Library {
             Ok(marks) => self.marks = marks,
             Err(_) => self.unavailable = true,
         }
+    }
+
+    pub(super) fn follow_up_settled(&self, sid: &str, qid: &str) -> bool {
+        self.marks.get(sid).handled.iter().any(|id| id == qid)
+    }
+
+    /// Hide these unsent follow-ups on this device from now on. Returns false
+    /// if they could not be saved and would come back after a restart.
+    pub(super) fn settle_follow_ups(
+        &mut self,
+        sid: &str,
+        ids: impl IntoIterator<Item = String>,
+    ) -> bool {
+        let new: Vec<_> = ids
+            .into_iter()
+            .filter(|qid| !self.follow_up_settled(sid, qid))
+            .collect();
+        new.is_empty() || self.marks.apply(sid, Change::Handled(new)).is_ok()
+    }
+
+    /// Any other conversation that is still replying, by its visible title.
+    pub(super) fn background_title(&self, current: &str) -> Option<String> {
+        const MAX: usize = 48;
+        let sid = self.background_sessions(current).min()?;
+        let title = self.title(sid).unwrap_or_default().trim();
+        if title.is_empty() {
+            return Some(tr("Untitled conversation").to_owned());
+        }
+        let mut short: String = title.chars().take(MAX).collect();
+        if title.chars().nth(MAX).is_some() {
+            short.push('…');
+        }
+        Some(short)
     }
 
     pub(super) fn has_history(&self) -> bool {
@@ -205,6 +240,13 @@ impl Library {
         self.active_ids.len() > usize::from(self.is_running(current_session))
     }
 
+    pub(super) fn background_sessions<'a>(
+        &'a self,
+        current: &'a str,
+    ) -> impl Iterator<Item = &'a String> {
+        self.active_ids.iter().filter(move |sid| *sid != current)
+    }
+
     /// Keep sorting and accent normalization off the per-frame drawing path.
     fn rebuild(&mut self) {
         let rows = self.index.rows(&self.marks, &Filter::default());
@@ -256,7 +298,7 @@ impl Library {
         self.cursor = self.due.map(|_| 0);
     }
 
-    fn loading(&self) -> bool {
+    pub(super) fn loading(&self) -> bool {
         self.metadata.is_some() || self.matches.is_some() || self.due.is_some()
     }
 
@@ -273,15 +315,16 @@ impl Library {
         self.due = None;
         self.index.clear_hits();
         self.partial_search = false;
-        self.update_results();
-    }
-
-    pub(super) fn disconnected(&mut self) {
-        self.reset_requests();
+        // Activity belongs to the old worker. Preserve a pending search
+        // target for the new attachment, but never carry its running flags.
         self.running_sessions.clear();
         self.running_poll_at = None;
         self.index.clear_running();
         self.rebuild();
+    }
+
+    pub(super) fn disconnected(&mut self) {
+        self.reset_requests();
         self.reveal = None;
     }
 
@@ -394,6 +437,11 @@ impl Desktop {
     }
 
     fn fetch_page(&mut self, mut request: Request) {
+        if self.scope.expected.is_some() {
+            // Resume from the first page after the snapshot, even on a refusal.
+            self.library.refresh = true;
+            return;
+        }
         let mut params = json!({"query":request.query, "offset":request.rows.len(),
             "limit":PAGE, "snapshot":request.snapshot});
         if let Some(snapshot) = &request.activity_snapshot {
@@ -414,6 +462,15 @@ impl Desktop {
     }
 
     pub(super) fn poll_library(&mut self, ctx: &Context) {
+        if self.scope.expected.is_some() {
+            return;
+        }
+        if self.library.refresh && self.library.metadata.is_none() {
+            self.refresh_sessions();
+        }
+        // The close decision also needs current activity on narrow windows
+        // where neither the sidebar list nor the history panel is drawn.
+        self.poll_running_library(ctx);
         if !self.online
             || self.panel != Some(Panel::History)
             || self.library.matches.is_some()
@@ -486,7 +543,7 @@ impl Desktop {
             }
             return;
         }
-        let page = match request.stage(page) {
+        let mut page = match request.stage(page) {
             Ok(Some(page)) => page,
             Ok(None) => {
                 self.fetch_page(request);
@@ -497,8 +554,34 @@ impl Desktop {
                 return;
             }
         };
+        // A partial scan can miss growing journals. Keep locally active
+        // sessions in this scope without inventing search hits.
+        if meta && request.partial {
+            if let Some(rows) = page["sessions"].as_array_mut() {
+                let attached =
+                    self.conversation.busy() && self.conversation.session_id() == self.session;
+                let present: HashSet<_> = rows
+                    .iter()
+                    .filter_map(|row| row["session_id"].as_str())
+                    .collect();
+                let missing: Vec<_> = lib
+                    .running_sessions
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|id| *id != self.session)
+                    .chain(attached.then_some(self.session.as_str()))
+                    .filter(|id| !present.contains(id))
+                    .filter_map(|id| lib.index.running_metadata(id, &self.project))
+                    .collect();
+                rows.extend(missing);
+            }
+        }
         lib.publish(&request, &page);
         if meta {
+            // A hidden session may finish without another live frame on
+            // this attachment. The visible turn owns its own stop state.
+            self.stops
+                .retain(|sid, _| sid == &self.session || lib.is_running(sid));
             lib.activity_snapshot = request.snapshot.filter(|_| !request.partial);
             let cwd = json!(self.project);
             self.sessions = page["sessions"]
@@ -530,6 +613,7 @@ impl Desktop {
 
     fn select_result(&mut self, ctx: &Context, row: &Row) {
         if !self.can_open_row(row) {
+            self.explain_blocked(row);
             return;
         }
         self.threads.expand_on_attach = None;
@@ -552,9 +636,10 @@ impl Desktop {
             .take()
             .filter(|hit| hit.session == self.session)
         {
-            if !self
-                .conversation
-                .reveal_turn(&hit.turn, hit.role.as_deref(), hit.journal_n)
+            if self.conversation.session_id() != self.session
+                || !self
+                    .conversation
+                    .reveal_turn(&hit.turn, hit.role.as_deref(), hit.journal_n)
             {
                 self.error =
                     tr("This conversation changed. Search again to find the message.").into();

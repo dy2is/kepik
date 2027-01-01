@@ -5,6 +5,7 @@ use std::net::{TcpListener, TcpStream};
 #[test]
 fn folderless_requests_are_bound_to_the_bridge_scope_and_keep_their_ids() {
     let mut pending = Pending::new();
+    let mut parts = kepik_types::ReplyParts::default();
     for (id, method) in [(1, "new"), (2, "library"), (3, "sessions"), (4, "settings")] {
         let req = Request {
             id,
@@ -46,7 +47,9 @@ fn folderless_requests_are_bound_to_the_bridge_scope_and_keep_their_ids() {
         let ack = json!({"req_id":id,"result":{"ok":true}});
         let Notice::Response {
             id: reply, method, ..
-        } = decode(&ack.to_string(), &mut pending).unwrap().unwrap()
+        } = decode(&ack.to_string(), &mut pending, &mut parts)
+            .unwrap()
+            .unwrap()
         else {
             panic!("expected response")
         };
@@ -332,6 +335,23 @@ fn assert_session_tools_only(request: &Value) {
     assert_eq!(names, ["load_skill", "update_plan"]);
 }
 
+// Search decoded strings, including repeated or embedded copies. Serializing
+// the request or replay first would escape the guidance's newlines and quotes.
+fn json_string_occurrences(value: &Value, needle: &str) -> usize {
+    match value {
+        Value::String(text) => text.matches(needle).count(),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| json_string_occurrences(item, needle))
+            .sum(),
+        Value::Object(map) => map
+            .values()
+            .map(|item| json_string_occurrences(item, needle))
+            .sum(),
+        _ => 0,
+    }
+}
+
 fn provider(listener: TcpListener) -> Vec<Value> {
     let mut requests = Vec::new();
     listener.set_nonblocking(true).unwrap();
@@ -474,7 +494,7 @@ fn owned_daemon_folderless_recovery_after_a_dropped_turn() {
                 Some(OsStr::new("full")),
             );
             let mut child = command.env("KEPIK_BASE_URL", url).spawn().unwrap();
-            let mut socket = handshake(
+            let (mut socket, _) = handshake(
                 child.stdout.take().unwrap(),
                 None,
                 "crash-fixture",
@@ -641,7 +661,7 @@ fn owned_daemon_folderless_chat_continues_in_project_and_recovers_after_restart(
         let body = request.to_string();
         assert!(!body.contains("private canary"));
         assert!(!body.contains(project.path().file_name().unwrap().to_str().unwrap()));
-        assert_eq!(body.matches(guidance).count(), 1);
+        assert_eq!(json_string_occurrences(request, guidance), 1);
         assert_eq!(
             request["messages"][0],
             json!({"role":"system","content":guidance})
@@ -654,10 +674,10 @@ fn owned_daemon_folderless_chat_continues_in_project_and_recovers_after_restart(
             {"role":"user","content":"Remember the word apricot."}
         ])
     );
-    assert!(requests[2..]
-        .iter()
-        .all(|body| !body.to_string().contains(guidance)));
-    assert!(!snapshot["replay"].to_string().contains(guidance));
+    for request in &requests[2..] {
+        assert_eq!(json_string_occurrences(request, guidance), 0);
+    }
+    assert_eq!(json_string_occurrences(&snapshot["replay"], guidance), 0);
     assert!(requests[2]["tools"]
         .as_array()
         .unwrap()

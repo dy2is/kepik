@@ -83,20 +83,25 @@ impl PermissionMode {
     }
 }
 
+const KEPT_ACCESS: &str =
+    "Could not confirm the new defaults. This chat keeps the access you chose.";
+pub(super) const ADMIN_KEPT_ACCESS: &str =
+    "Could not confirm the new defaults. This chat still has Admin access.";
+
 fn full_access_description(windows: bool) -> &'static str {
     if windows {
-        "Allow changes outside the project and network access. Commands run directly on Windows with your account’s current permissions. Kepik grants no administrator rights. High-risk actions still require approval."
+        "Commands run directly on Windows with your account’s current permissions. They can use the network and read or change private files outside the project. Kepik grants no administrator rights. Its file tools still restrict access to its internal data. High-risk actions still require approval."
     } else {
-        "Allow file changes outside the project and network access. Commands stay in the project sandbox and use your existing permissions. High-risk actions still require approval."
+        "Kepik’s file tools can change private files outside the project. They still restrict access to Kepik’s internal data. Commands stay in the project sandbox with network access. High-risk actions still require approval."
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PendingPermission {
     pub(crate) id: u64,
     previous: PermissionMode,
     was_override: bool,
-    submit: bool,
+    draft: Option<Value>,
 }
 
 /// Per-conversation permission state synchronized with the daemon.
@@ -110,9 +115,16 @@ pub struct SessionPermissions {
     #[allow(dead_code)]
     pub session_id: String,
     pub error: String,
+    /// The error comes from this chat's own request. Only a new choice or a
+    /// fresh snapshot settles it, never a reply about the defaults.
+    pub choice_failed: bool,
 }
 
 impl SessionPermissions {
+    pub(super) fn submitting_draft(&self) -> bool {
+        self.pending.as_ref().is_some_and(|p| p.draft.is_some())
+    }
+
     pub fn with_default(default_mode: PermissionMode) -> Self {
         Self {
             mode: default_mode,
@@ -142,6 +154,7 @@ impl SessionPermissions {
             allowlist,
             session_id: v["session_id"].as_str().unwrap_or_default().to_owned(),
             error: String::new(),
+            choice_failed: false,
         }
     }
 }
@@ -175,22 +188,80 @@ impl Desktop {
 
     pub(super) fn clear_permission_failure(&mut self) {
         self.permissions.error.clear();
+        self.permissions.choice_failed = false;
         if self.error
             == tr("Kepik could not confirm this access mode. Check permissions before sending.")
+            || (!self.permissions.is_override && self.error == tr(KEPT_ACCESS))
+            || (!self.elevation.paired() && self.error == tr(ADMIN_KEPT_ACCESS))
         {
             self.error.clear();
         }
     }
 
-    fn global_permission_failure(&mut self, reason: String) {
+    pub(super) fn kept_access_notice(&self) -> &'static str {
         if self.elevation.paired() {
-            // The chat grant is still verified. Reconcile the saved defaults
+            tr(ADMIN_KEPT_ACCESS)
+        } else {
+            tr(KEPT_ACCESS)
+        }
+    }
+
+    /// The daemon refused the saved default. Only a global acknowledgement
+    /// settles this. An administrator chat has its own verified grant.
+    pub(super) fn default_access_refused(&self) -> bool {
+        self.online && self.sync_permissions_on_ready && !self.elevation.paired()
+    }
+
+    /// Without a choice of its own, a chat or draft could still run with the
+    /// daemon's previous default. Changing drafts does not settle that. An
+    /// explicit mode has its own acknowledgement before anything is sent.
+    pub(super) fn default_access_unconfirmed(&self) -> bool {
+        self.default_access_refused() && !self.permissions.is_override
+    }
+
+    fn global_permission_failure(&mut self, reason: String) {
+        self.sync_permissions_on_ready = true;
+        if self.permissions.choice_failed {
+            // A late global reply must not hide a failed chat request.
+            self.permission_failure(self.permissions.error.clone());
+        } else if self.elevation.paired() || self.permissions.is_override {
+            // An Admin grant is still verified. Reconcile the saved defaults
             // with the next standard connection, leaving this draft usable.
-            self.sync_permissions_on_ready = true;
-            self.error =
-                tr("Could not confirm the new defaults. This chat still has Admin access.").into();
+            self.announce_kept_access();
         } else {
             self.permission_failure(reason);
+        }
+    }
+
+    /// Report the refused default once this chat's own access is settled. A
+    /// pending choice is not confirmed yet and announces this when it is.
+    fn announce_kept_access(&mut self) {
+        let settled = self.permissions.is_override && self.permissions.pending.is_none();
+        if self.sync_permissions_on_ready
+            && self.global_permissions_pending.is_none()
+            && (self.elevation.paired() || settled)
+        {
+            self.error = self.kept_access_notice().into();
+        }
+    }
+
+    /// Whether the banner still reports the refused default.
+    pub(super) fn refused_default_shown(&self) -> bool {
+        self.sync_permissions_on_ready
+            && [
+                KEPT_ACCESS,
+                ADMIN_KEPT_ACCESS,
+                "Kepik could not confirm this access mode. Check permissions before sending.",
+            ]
+            .iter()
+            .any(|notice| self.error == tr(notice))
+    }
+
+    /// Loading a chat replaces the banner. Keep an unread refusal visible
+    /// when the loaded chat has its own access.
+    pub(super) fn restore_refused_default(&mut self) {
+        if self.error.is_empty() {
+            self.announce_kept_access();
         }
     }
 
@@ -218,6 +289,24 @@ impl Desktop {
         self.request_session_mode(mode, false);
     }
 
+    /// Permission handoffs can take several frames. Bind a deferred send to
+    /// the exact session, prompt and ordered files the user chose to send.
+    pub(super) fn permission_draft(&self) -> Value {
+        let mut draft = json!({"text":self.draft,"session":self.session});
+        self.include_attachments(&mut draft);
+        draft
+    }
+
+    pub(super) fn submit_permission_draft(&mut self, sent: Value) {
+        if self.permission_draft() == sent && !self.conversation.busy() && self.ready_to_send() {
+            self.submit();
+        } else {
+            self.error =
+                tr("The conversation changed. Review your draft before sending it again.").into();
+            self.focus = true;
+        }
+    }
+
     pub(super) fn request_session_mode(&mut self, mode: PermissionMode, submit: bool) {
         if !self.online
             || self.permissions.pending.is_some()
@@ -228,8 +317,9 @@ impl Desktop {
         if self.session.is_empty() {
             // After a failed global sync even a choice matching the saved
             // preference needs an explicit acknowledgement before first send.
-            self.permissions.is_override =
-                mode != self.prefs.permission_mode || !self.permissions.error.is_empty();
+            self.permissions.is_override = mode != self.prefs.permission_mode
+                || !self.permissions.error.is_empty()
+                || self.default_access_refused();
             self.clear_permission_failure();
         } else {
             let Some(id) = self.request(
@@ -240,22 +330,26 @@ impl Desktop {
                 }),
             ) else {
                 self.permission_failure(self.error.clone());
+                self.permissions.choice_failed = true;
                 return;
             };
             self.permissions.pending = Some(PendingPermission {
                 id,
                 previous: self.permissions.mode,
                 was_override: self.permissions.is_override,
-                submit,
+                draft: submit.then(|| self.permission_draft()),
             });
             self.permissions.is_override = true;
+            if self.error == tr(KEPT_ACCESS) {
+                // That notice described the previous choice.
+                self.error.clear();
+            }
         }
         self.permissions.mode = mode;
     }
 
     pub(crate) fn permissions_reply(&mut self, id: u64, result: Result<Value, String>) {
-        if let Some(change) = self.permissions.pending.filter(|change| change.id == id) {
-            self.permissions.pending = None;
+        if let Some(change) = self.permissions.pending.take_if(|change| change.id == id) {
             let expected = self.permissions.mode.wire_name();
             if let Ok(v) = &result {
                 if v["session_id"] == self.session
@@ -265,8 +359,9 @@ impl Desktop {
                     self.permissions =
                         SessionPermissions::from_snapshot(v, self.prefs.permission_mode);
                     self.clear_permission_failure();
-                    if change.submit {
-                        self.submit();
+                    self.announce_kept_access();
+                    if let Some(draft) = change.draft {
+                        self.submit_permission_draft(draft);
                     }
                     return;
                 }
@@ -278,6 +373,7 @@ impl Desktop {
                     .err()
                     .unwrap_or_else(|| tr("Command access is unconfirmed.").into()),
             );
+            self.permissions.choice_failed = true;
             return;
         }
         if self.global_permissions_pending == Some(id) {
@@ -288,14 +384,23 @@ impl Desktop {
                         && v["mode"] == self.prefs.permission_mode.wire_name() =>
                 {
                     self.sync_permissions_on_ready = false;
+                    if self.error == tr(KEPT_ACCESS) || self.error == tr(ADMIN_KEPT_ACCESS) {
+                        self.error.clear();
+                    }
                     if self.permissions.pending.is_none() {
-                        self.clear_permission_failure();
+                        if !self.permissions.choice_failed {
+                            self.clear_permission_failure();
+                        }
                         if !self.permissions.is_override && !self.elevation.paired() {
                             self.permissions.mode = self.prefs.permission_mode;
                         }
                     }
                     self.capabilities_report = None;
-                    self.request("capabilities", json!({}));
+                    if self.scope.expected.is_some() {
+                        self.scope.refresh_after_attach = true;
+                    } else {
+                        self.request("capabilities", json!({}));
+                    }
                 }
                 Ok(_) => {
                     self.global_permission_failure(tr("Command access is unconfirmed.").into())
@@ -668,13 +773,45 @@ mod tests {
         let french = crate::preferences::locale::french(windows);
         assert!(french.contains("droits actuels de votre compte"));
         assert!(french.contains("aucun droit administrateur"));
+        let admin = crate::elevation::ADMIN_COMMANDS;
+        assert!(admin.contains("directly on Windows as administrator"));
+        assert!(crate::preferences::locale::french(admin).contains("droits administrateur"));
         let other = full_access_description(false);
         assert!(other.contains("project sandbox"));
+        assert!(!other.contains("Windows"));
         assert!(crate::preferences::locale::french(other).contains("bac à sable du projet"));
+        for description in [windows, admin, other] {
+            assert!(description.contains("private files outside the project"));
+            assert!(description.contains("file tools"));
+            assert!(description.contains("internal data"));
+            let french = crate::preferences::locale::french(description);
+            assert!(french.contains("fichiers privés hors du projet"));
+            assert!(french.contains("outils de fichiers"));
+            assert!(french.contains("données internes"));
+        }
         assert_eq!(
             PermissionMode::FullAccess.description(),
             tr(full_access_description(cfg!(windows)))
         );
+    }
+
+    fn type_during_permission_change(ctx: &Context, app: &mut Desktop) -> FullOutput {
+        let mut render = |events| {
+            ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(460., 530.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.paint(ctx),
+            )
+        };
+        // The first frame gives an editable composer focus.
+        let _ = render(vec![]);
+        render(vec![
+            Event::Text(" next".into()),
+            Event::Paste(" private".into()),
+        ])
     }
 
     #[test]
@@ -687,6 +824,7 @@ mod tests {
             Err("permission request refused".into()),
         ] {
             let ctx = egui::Context::default();
+            fonts(&ctx);
             let (bridge, mut peer) = fixture::pair();
             let mut app = Desktop::with_bridge(
                 &ctx,
@@ -695,6 +833,7 @@ mod tests {
                 Preferences::default(),
             );
             app.online = true;
+            app.theme.motion = false;
             app.accounts.info = json!({"default_available":true,"default_model":"model"});
             app.draft = "first question".into();
             app.set_session_permission_mode(PermissionMode::FullAccess);
@@ -718,6 +857,9 @@ mod tests {
             })));
             app.receive(&ctx);
             assert!(!app.ready_to_send());
+            assert!(app.permissions.submitting_draft());
+            let _ = type_during_permission_change(&ctx, &mut app);
+            assert_eq!(app.draft, "first question");
             app.submit();
             let mut pending = None;
             while let Some((id, method, params)) = peer.next() {
@@ -755,6 +897,88 @@ mod tests {
     }
 
     #[test]
+    fn permission_handoff_spends_only_the_matching_first_prompt_and_files() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let rel = "attachments-abcdef1234/1/notes.txt";
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "evidence").unwrap();
+        let file = attachments::from_imported_path(root, rel.into()).unwrap();
+        for case in ["first", "text changed", "file removed", "mode only"] {
+            let ctx = Context::default();
+            ctx.enable_accesskit();
+            fonts(&ctx);
+            let (bridge, mut peer) = fixture::pair();
+            let mut app =
+                Desktop::with_bridge(&ctx, root.to_owned(), bridge, Preferences::default());
+            app.online = true;
+            app.theme.motion = false;
+            app.accept_snapshot(
+                &json!({
+                    "session":{"session_id":"fresh","model":"model","cwd":root},
+                    "permissions":{"session_id":"fresh","mode":"auto","override":"default"},
+                    "live_tail":[],"replay":[],"running":false
+                }),
+                Some(root.to_owned()),
+                false,
+            );
+            app.draft = "first question".into();
+            app.attachments.push(file.clone());
+            let sending = case != "mode only";
+            app.request_session_mode(PermissionMode::Ask, sending);
+            let (id, method, _) = peer.next().unwrap();
+            assert_eq!(method, "set_session_permissions");
+            let reply = json!({"session_id":"fresh","mode":"ask","override":"ask"});
+            app.permissions_reply(id + 1, Ok(reply.clone()));
+            assert!(app.permissions.pending.is_some());
+            assert!(!app.can_add_to_conversation());
+            app.import_paths(&ctx, vec![path.clone()]);
+            assert!(app.importing.is_none());
+            let out = type_during_permission_change(&ctx, &mut app);
+            let tree = out.platform_output.accesskit_update.unwrap();
+            let remove = format!("{} · notes.txt", tr("Remove attachment"));
+            assert_eq!(
+                tree.nodes
+                    .iter()
+                    .any(|(_, n)| n.label() == Some(remove.as_str())),
+                !sending
+            );
+            if sending {
+                assert_eq!(app.draft, "first question");
+            } else {
+                assert!(app.draft.contains("next") && app.draft.contains("private"));
+            }
+            // A late local change must cancel the deferred send even if
+            // it came from somewhere other than a composer interaction.
+            match case {
+                "text changed" => app.draft.push_str(" private"),
+                "file removed" => app.attachments.clear(),
+                _ => {}
+            }
+            let draft = app.draft.clone();
+            let files = app.attachments.clone();
+            peer.reply(id, &method, Ok(reply));
+            app.receive(&ctx);
+            assert!(app.permissions.pending.is_none());
+            assert_eq!(app.permissions.mode, PermissionMode::Ask);
+            if case == "first" {
+                let (_, method, params) = peer.next().expect("one first send");
+                assert_eq!(method, "chat");
+                assert_eq!(params["session_id"], "fresh");
+                assert_eq!(params["text"], "first question");
+                assert_eq!(params["attachments"], json!([file.to_wire_json()]));
+            } else {
+                assert_eq!(!app.error.is_empty(), sending);
+                assert!(app.ready_to_send());
+            }
+            assert!(peer.next().is_none());
+            assert_eq!(app.draft, draft);
+            assert_eq!(app.attachments, files);
+        }
+    }
+
+    #[test]
     fn set_session_permissions_reply_clears_pending_and_live_frames_apply() {
         let ctx = egui::Context::default();
         let (bridge, mut peer) = fixture::pair();
@@ -772,7 +996,7 @@ mod tests {
         let (id, method, params) = peer.next().expect("expected set_session_permissions RPC");
         assert_eq!(method, "set_session_permissions");
         assert_eq!(params, json!({"session_id": "chat-perm-1", "mode": "ask"}));
-        assert_eq!(app.permissions.pending.map(|change| change.id), Some(id));
+        assert_eq!(app.permissions.pending.as_ref().map(|p| p.id), Some(id));
 
         // RPC reply arrives via Bridge -> Desktop::receive -> Desktop::response.
         peer.reply(
@@ -864,6 +1088,7 @@ mod tests {
             allowlist: vec!["cargo:test".into()],
             session_id: "chat-active".into(),
             error: "stale error".into(),
+            choice_failed: false,
         };
 
         app.sync_global_permissions();
@@ -890,16 +1115,21 @@ mod tests {
         assert!(app.permissions.error.is_empty());
         assert_eq!(peer.next().unwrap().1, "capabilities");
 
-        // Global errors must not be silently dropped.
+        // Even the first refusal must be visible. The confirmed chat still
+        // has its own mode, independent of the rejected default.
         app.sync_global_permissions();
         let (id_err, method_err, _) = peer.next().expect("expected permissions RPC");
         peer.reply(id_err, &method_err, Err("permission sync denied".into()));
         app.receive(&ctx);
         assert_eq!(app.global_permissions_pending, None);
-        assert_eq!(app.permissions.error, "permission sync denied");
+        assert_eq!(app.error, tr(KEPT_ACCESS));
+        assert!(app.permissions.error.is_empty());
+        assert!(app.default_access_refused() && !app.access_unconfirmed());
+        assert_eq!(app.approval_mode(), Some(PermissionMode::Ask));
+        assert_eq!(app.permissions.allowlist, vec!["cargo:test".to_owned()]);
         assert_eq!(app.permissions.mode, PermissionMode::Ask);
         app.draft = "unsent".into();
-        assert!(!app.ready_to_send());
+        assert!(app.ready_to_send());
         app.sync_global_permissions();
         let (id, method, _) = peer.next().unwrap();
         peer.reply(
@@ -911,6 +1141,434 @@ mod tests {
         assert!(app.permissions.error.is_empty() && app.error.is_empty());
         assert_eq!(app.permissions.mode, PermissionMode::Ask);
         assert!(app.ready_to_send());
+        assert_eq!(peer.next().unwrap().1, "capabilities");
+
+        // A failed change rolls back to the previous override. A global
+        // refusal arriving later must not mask that chat-specific error.
+        app.set_session_permission_mode(PermissionMode::Auto);
+        let (own, own_method, _) = peer.next().unwrap();
+        app.sync_global_permissions();
+        let (global, global_method, _) = peer.next().unwrap();
+        peer.reply(own, &own_method, Err("mode denied".into()));
+        peer.reply(global, &global_method, Err("permission sync denied".into()));
+        app.receive(&ctx);
+        assert_eq!(app.permissions.mode, PermissionMode::Ask);
+        assert!(app.permissions.is_override);
+        assert_eq!(app.permissions.error, "mode denied");
+        assert!(!app.error.is_empty() && app.error != tr(KEPT_ACCESS));
+        assert!(app.access_unconfirmed() && !app.ready_to_send());
+        app.submit();
+        assert!(peer.next().is_none());
+    }
+
+    #[test]
+    fn refused_default_never_confirms_a_pending_or_revoked_chat_mode() {
+        for outcome in ["confirmed", "denied", "revoked"] {
+            let ctx = egui::Context::default();
+            let (bridge, mut peer) = fixture::pair();
+            let mut app = Desktop::with_bridge(
+                &ctx,
+                PathBuf::from("chosen"),
+                bridge,
+                Preferences::default(),
+            );
+            app.online = true;
+            app.session = "chosen-chat".into();
+            app.draft = "private draft".into();
+            app.set_session_permission_mode(PermissionMode::Ask);
+            let (own, own_method, _) = peer.next().unwrap();
+            assert_eq!(own_method, "set_session_permissions");
+            app.sync_global_permissions();
+            let (global, global_method, _) = peer.next().unwrap();
+            assert_eq!(global_method, "permissions");
+            let confirmed = json!({"session_id":"chosen-chat","mode":"ask","override":"ask"});
+            if outcome == "confirmed" {
+                peer.reply(own, &own_method, Ok(confirmed.clone()));
+            }
+            peer.reply(global, &global_method, Err("permission sync denied".into()));
+            app.receive(&ctx);
+            // Nothing is kept until the chat's own request is acknowledged.
+            assert_eq!(app.error == tr(KEPT_ACCESS), outcome == "confirmed");
+            assert!(app.permissions.error.is_empty());
+            if outcome == "confirmed" {
+                assert_eq!(app.approval_mode(), Some(PermissionMode::Ask));
+                app.submit();
+                let (_, method, params) = peer.next().unwrap();
+                assert_eq!(method, "chat");
+                assert_eq!(
+                    params,
+                    json!({"session_id":"chosen-chat","text":"private draft"})
+                );
+                assert!(peer.next().is_none());
+                continue;
+            }
+            assert!(!app.ready_to_send());
+            app.submit();
+            assert!(peer.next().is_none());
+            if outcome == "denied" {
+                peer.reply(own, &own_method, Err("chat mode denied".into()));
+                app.receive(&ctx);
+                assert_eq!(app.permissions.error, "chat mode denied");
+            } else {
+                peer.reply(own, &own_method, Ok(confirmed));
+                app.receive(&ctx);
+                assert_eq!(app.error, tr(KEPT_ACCESS));
+                assert!(app.ready_to_send());
+                peer.push(bridge::Notice::Frame(json!({
+                    "event":"permissions","session_id":"chosen-chat","mode":"auto","override":"default"
+                })));
+                app.receive(&ctx);
+                assert!(!app.permissions.is_override);
+            }
+            assert_ne!(app.error, tr(KEPT_ACCESS));
+            assert!(app.access_unconfirmed() && !app.ready_to_send());
+            app.submit();
+            assert_eq!(app.draft, "private draft");
+            assert!(peer.next().is_none());
+        }
+    }
+
+    #[test]
+    fn kept_access_notice_waits_for_the_chats_own_confirmation() {
+        for outcome in ["confirmed", "denied"] {
+            let ctx = egui::Context::default();
+            let (bridge, mut peer) = fixture::pair();
+            let mut app = Desktop::with_bridge(
+                &ctx,
+                PathBuf::from("chosen"),
+                bridge,
+                Preferences::default(),
+            );
+            app.online = true;
+            app.session = "chat".into();
+            app.permissions.mode = PermissionMode::Ask;
+            app.permissions.is_override = true;
+            app.sync_global_permissions();
+            let (id, method, _) = peer.next().unwrap();
+            peer.reply(id, &method, Err("refused".into()));
+            app.receive(&ctx);
+            assert_eq!(app.error, tr(KEPT_ACCESS));
+
+            // The notice about Ask says nothing about the new, unconfirmed
+            // choice, even when the default is refused again meanwhile.
+            app.set_session_permission_mode(PermissionMode::FullAccess);
+            assert!(app.error.is_empty(), "stale notice: {}", app.error);
+            let (own, own_method, _) = peer.next().unwrap();
+            app.sync_global_permissions();
+            let (global, global_method, _) = peer.next().unwrap();
+            peer.reply(global, &global_method, Err("refused".into()));
+            app.receive(&ctx);
+            assert!(app.error.is_empty(), "premature notice: {}", app.error);
+            assert!(!app.ready_to_send());
+
+            if outcome == "denied" {
+                peer.reply(own, &own_method, Err("chat mode denied".into()));
+                app.receive(&ctx);
+                assert_eq!(app.permissions.error, "chat mode denied");
+                assert_eq!(
+                    app.error,
+                    tr("Kepik could not confirm this access mode. Check permissions before sending.")
+                );
+                assert!(app.access_unconfirmed());
+                continue;
+            }
+            let confirmed = |mode: &str| json!({"session_id":"chat","mode":mode,"override":mode});
+            peer.reply(own, &own_method, Ok(confirmed("full_access")));
+            app.receive(&ctx);
+            assert_eq!(app.error, tr(KEPT_ACCESS));
+            assert_eq!(app.permissions.mode, PermissionMode::FullAccess);
+
+            // While the default is being checked again its result is unknown.
+            app.set_session_permission_mode(PermissionMode::Ask);
+            let (own, own_method, _) = peer.next().unwrap();
+            app.sync_global_permissions();
+            let (global, global_method, _) = peer.next().unwrap();
+            peer.reply(own, &own_method, Ok(confirmed("ask")));
+            app.receive(&ctx);
+            assert!(app.error.is_empty(), "early refusal: {}", app.error);
+            peer.reply(global, &global_method, Err("refused".into()));
+            app.receive(&ctx);
+            assert_eq!(app.error, tr(KEPT_ACCESS));
+        }
+    }
+
+    #[test]
+    fn a_reply_about_the_defaults_never_hides_a_failed_chat_mode() {
+        let failure =
+            tr("Kepik could not confirm this access mode. Check permissions before sending.");
+        for (accepted, chat, paired) in [
+            (true, "ask", false),
+            (true, "default", false),
+            (false, "default", false),
+            (false, "ask", true),
+        ] {
+            let ctx = egui::Context::default();
+            let (bridge, mut peer) = fixture::pair();
+            let mut app = Desktop::with_bridge(
+                &ctx,
+                PathBuf::from("chosen"),
+                bridge,
+                Preferences::default(),
+            );
+            app.online = true;
+            app.session = "chat".into();
+            app.draft = "unsent".into();
+            app.permissions.is_override = chat != "default";
+            app.set_session_permission_mode(PermissionMode::FullAccess);
+            let (id, method, _) = peer.next().unwrap();
+            peer.reply(id, &method, Err("chat mode denied".into()));
+            app.receive(&ctx);
+            if paired {
+                app.elevation.bind("chat");
+            }
+            // Deliver only the reply. An Admin chat sends this elsewhere.
+            app.global_permissions_pending = Some(900);
+            app.permissions_reply(
+                900,
+                if accepted {
+                    Ok(json!({"scope":"global","mode":"auto"}))
+                } else {
+                    Err("defaults denied".into())
+                },
+            );
+            let case = format!("accepted={accepted} chat={chat} paired={paired}");
+            assert_eq!(app.error, failure, "{case}");
+            assert_eq!(app.permissions.error, "chat mode denied", "{case}");
+            assert!(app.access_unconfirmed() && !app.ready_to_send(), "{case}");
+        }
+    }
+
+    #[test]
+    fn an_unsent_chat_mode_stays_the_reported_failure_when_the_defaults_fail_too() {
+        let ctx = egui::Context::default();
+        let (bridge, peer) = fixture::pair();
+        let mut app = Desktop::with_bridge(
+            &ctx,
+            PathBuf::from("chosen"),
+            bridge,
+            Preferences::default(),
+        );
+        app.online = true;
+        app.session = "chat".into();
+        app.permissions.is_override = true;
+        drop(peer);
+        app.set_session_permission_mode(PermissionMode::Ask);
+        assert!(app.permissions.pending.is_none());
+        let reason = app.permissions.error.clone();
+        assert!(!reason.is_empty());
+        app.sync_global_permissions();
+        assert!(app.sync_permissions_on_ready);
+        assert_eq!(app.permissions.error, reason);
+        assert_eq!(
+            app.error,
+            tr("Kepik could not confirm this access mode. Check permissions before sending.")
+        );
+        assert!(app.access_unconfirmed() && !app.ready_to_send());
+    }
+
+    #[test]
+    fn reconnect_checks_access_before_reporting_a_refused_default() {
+        let checking = tr("Checking access with Kepik…");
+        for (reset, reply) in [
+            (true, "accepted"),
+            (false, "accepted"),
+            (true, "refused before the chat"),
+            (false, "refused after the chat"),
+        ] {
+            let ctx = egui::Context::default();
+            fonts(&ctx);
+            let (bridge, mut peer) = fixture::pair();
+            let root = PathBuf::from("chosen");
+            let mut app = Desktop::with_bridge(&ctx, root.clone(), bridge, Preferences::default());
+            app.theme.motion = false;
+            app.online = true;
+            let snapshot = json!({
+                "session":{"session_id":"chat","folderless":false,"cwd":"chosen","model":"model"},
+                "attached":true,"running":false,"recovery_required":false,
+                "replay":[],"live_tail":[],
+                "permissions":{"session_id":"chat","mode":"ask","override":"ask"}
+            });
+            app.accept_snapshot(&snapshot, Some(root), false);
+            app.draft = "unsent".into();
+            app.sync_global_permissions();
+            assert_eq!(peer.next().unwrap().1, "permissions");
+            if reset {
+                app.reset_connection();
+            } else {
+                peer.push(bridge::Notice::Offline("lost link".into()));
+                app.receive(&ctx);
+            }
+            let (replacement, mut peer) = fixture::pair();
+            app.bridge = replacement;
+            peer.push(bridge::Notice::Ready);
+            app.receive(&ctx);
+            let mut sent = BTreeMap::new();
+            while let Some((id, method, _)) = peer.next() {
+                sent.insert(method, id);
+            }
+
+            let painted = |app: &mut Desktop| {
+                let mut lines = vec![];
+                let out = ctx.run(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(990., 850.))),
+                        ..Default::default()
+                    },
+                    |ctx| app.paint(ctx),
+                );
+                for shape in out.shapes {
+                    if let Shape::Text(line) = shape.shape {
+                        lines.push(line.galley.text().to_owned());
+                    }
+                }
+                lines
+            };
+            // Between Ready and the reply the default is neither refused nor
+            // confirmed. Nothing can be sent and nothing asks for a retry.
+            app.error.clear();
+            let lines = painted(&mut app);
+            assert!(lines.iter().any(|line| line == checking), "{lines:?}");
+            assert!(!lines.iter().any(|line| line == tr("Check access")));
+            assert!(!app.ready_to_send() && !app.access_unconfirmed());
+
+            let attach = |app: &mut Desktop| {
+                peer.reply(sent["attach"], "attach", Ok(snapshot.clone()));
+                app.receive(&ctx);
+            };
+            if reply == "refused after the chat" {
+                attach(&mut app);
+                assert!(app.error.is_empty());
+                assert_eq!(app.folder_capability().0, checking);
+            }
+            let result = if reply == "accepted" {
+                Ok(json!({"scope":"global","mode":"auto"}))
+            } else {
+                Err("refused".into())
+            };
+            peer.reply(sent["permissions"], "permissions", result);
+            app.receive(&ctx);
+            if reply != "refused after the chat" {
+                attach(&mut app);
+            }
+            let report = json!({"effects_posture":"project","enabled_tools":["read","edit"]});
+            // Answer the request from Ready and any later refresh.
+            let mut reports: Vec<_> = sent.get("capabilities").copied().into_iter().collect();
+            while let Some((id, method, _)) = peer.next() {
+                if method == "capabilities" {
+                    reports.push(id);
+                }
+            }
+            for id in reports {
+                peer.reply(id, "capabilities", Ok(report.clone()));
+            }
+            app.receive(&ctx);
+
+            let accepted = reply == "accepted";
+            assert_eq!(app.sync_permissions_on_ready, !accepted);
+            assert_eq!(app.error, if accepted { "" } else { tr(KEPT_ACCESS) });
+            assert!(app.ready_to_send() && !app.access_unconfirmed(), "{reply}");
+            assert_eq!(
+                app.folder_capability().0,
+                PermissionMode::Ask.description(),
+                "{reply}"
+            );
+            assert!(!painted(&mut app).iter().any(|line| line == checking));
+
+            // A dismissed notice does not come back with every reload.
+            app.error.clear();
+            app.attach("chat");
+            while let Some((id, method, _)) = peer.next() {
+                if method == "attach" {
+                    peer.reply(id, &method, Ok(snapshot.clone()));
+                }
+            }
+            app.receive(&ctx);
+            assert!(app.opening.is_none() && app.error.is_empty());
+        }
+    }
+
+    #[test]
+    fn refused_default_blocks_every_draft_until_a_global_acknowledgement() {
+        let ctx = egui::Context::default();
+        let (bridge, mut peer) = fixture::pair();
+        let root = Some(PathBuf::from("chosen"));
+        let mut prefs = Preferences::default();
+        prefs.set_permission_mode(PermissionMode::Ask);
+        let mut app = Desktop::with_bridge(&ctx, root.clone(), bridge, prefs);
+        app.online = true;
+        app.accounts.info = json!({"default_available":true,"default_model":"model"});
+        app.draft = "first".into();
+        app.sync_global_permissions();
+        let (id, method, _) = peer.next().unwrap();
+        peer.reply(id, &method, Err("permission sync denied".into()));
+        app.receive(&ctx);
+        assert_eq!(app.global_permissions_pending, None);
+        assert_eq!(app.permissions.error, "permission sync denied");
+        assert_eq!(app.permissions.mode, PermissionMode::Ask);
+        assert!(!app.ready_to_send());
+        assert!(app.access_unconfirmed());
+
+        // The selector would show Ask here while the daemon still uses the
+        // previous default, so another draft must stay blocked as well.
+        app.activate_blank("@second", root, false);
+        app.draft = "second".into();
+        assert_eq!(app.permissions.mode, PermissionMode::Ask);
+        assert!(!app.ready_to_send() && app.access_unconfirmed());
+        app.submit();
+        assert!(peer.next().is_none());
+
+        app.sync_global_permissions();
+        let (id, method, _) = peer.next().unwrap();
+        peer.reply(id, &method, Ok(json!({"scope":"global","mode":"ask"})));
+        app.receive(&ctx);
+        assert_eq!(peer.next().unwrap().1, "capabilities");
+        assert!(app.ready_to_send() && !app.access_unconfirmed());
+        app.submit();
+        assert_eq!(peer.next().unwrap().1, "new");
+        assert_eq!(app.draft, "second");
+    }
+
+    #[test]
+    fn disconnect_mid_global_sync_keeps_auto_default_unconfirmed_until_acknowledged() {
+        let ctx = egui::Context::default();
+        let (bridge, mut peer) = fixture::pair();
+        let root = Some(PathBuf::from("chosen"));
+        // Default Auto so Notice::Ready only syncs because of sync_permissions_on_ready.
+        let mut app = Desktop::with_bridge(&ctx, root, bridge, Preferences::default());
+        app.sync_permissions_on_ready = true;
+        peer.push(bridge::Notice::Ready);
+        app.receive(&ctx);
+        let (_, method, params) = peer.next().expect("Ready triggers global sync");
+        assert_eq!(method, "permissions");
+        assert_eq!(params["mode"], "auto");
+        assert!(app.global_permissions_pending.is_some());
+        // Drop the socket before the daemon replies.
+        peer.push(bridge::Notice::Offline("restarting".into()));
+        app.receive(&ctx);
+        assert!(app.global_permissions_pending.is_none());
+        assert!(
+            app.sync_permissions_on_ready,
+            "a disconnect before confirmation must keep the pending global sync"
+        );
+        // On a replacement bridge's Ready, Desktop must ask again instead of dropping the flag.
+        let (replacement, mut peer) = fixture::pair();
+        app.bridge = replacement;
+        peer.push(bridge::Notice::Ready);
+        app.receive(&ctx);
+        let mut sync_id = None;
+        while let Some((id, method, params)) = peer.next() {
+            if method == "permissions" && params["scope"] == "global" {
+                sync_id = Some(id);
+            }
+        }
+        let id = sync_id.expect("second Ready must retry global sync");
+        peer.reply(
+            id,
+            "permissions",
+            Ok(json!({"scope":"global","mode":"auto"})),
+        );
+        app.receive(&ctx);
+        assert!(!app.sync_permissions_on_ready);
     }
 
     #[test]
@@ -925,7 +1583,7 @@ mod tests {
             id: 99,
             previous: PermissionMode::Ask,
             was_override: false,
-            submit: false,
+            draft: None,
         });
         app.permissions.is_override = true;
         app.permissions.error = "prior error".into();

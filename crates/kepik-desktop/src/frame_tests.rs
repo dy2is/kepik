@@ -51,6 +51,229 @@ fn frame(ctx: &Context, app: &mut Desktop, n: usize, width: f32, events: Vec<Eve
     )
 }
 
+fn history_for_motion(app: &mut Desktop, motion: bool) {
+    app.theme.motion = motion;
+    app.session = "fixture".into();
+    app.model = "fixture".into();
+    app.draft = "Keep this draft".into();
+    let mut replay = Vec::new();
+    for i in 0..24 {
+        for (event, text) in [
+            ("turn_start", String::new()),
+            ("user", format!("Prompt {i}")),
+            ("assistant", format!("Answer {i}")),
+            ("turn_end", String::new()),
+        ] {
+            replay.push(json!({"session":"fixture","turn_id":format!("t{i}"),
+                "event":event,"text":text,"reason":"done"}));
+        }
+    }
+    app.conversation
+        .attach(&json!({"session":{"session_id":"fixture"},"replay":replay}));
+}
+
+fn active_agent_for_motion(app: &mut Desktop, motion: bool) {
+    history_for_motion(app, motion);
+    for mut event in [
+        json!({"event":"turn_start"}),
+        json!({"event":"subagent_spawn","child_session_id":"agent","handle":"alpha","name":"Oak"}),
+        json!({"event":"text","text":"Parent reply"}),
+    ] {
+        event["session"] = json!("fixture");
+        event["turn_id"] = json!("active");
+        app.conversation.frame(&event);
+    }
+}
+
+fn visible_below_title(out: &FullOutput, text: &str) -> Option<Rect> {
+    out.shapes.iter().rev().find_map(|s| {
+        let Shape::Text(t) = &s.shape else {
+            return None;
+        };
+        let rect = Rect::from_min_size(t.pos, t.galley.size());
+        (t.galley.job.text == text && rect.top() >= 60. && s.clip_rect.intersects(rect))
+            .then(|| s.clip_rect.intersect(rect))
+    })
+}
+
+#[test]
+fn navigation_motion_reflows_history_at_most_once_per_transition() {
+    for motion in [true, false] {
+        let (ctx, mut app, _peer) = shell(1);
+        history_for_motion(&mut app, motion);
+        let mut n = 0;
+        for (compact, expanded) in [
+            (false, false),
+            (true, false),
+            (false, false),
+            (false, true),
+            (false, false),
+        ] {
+            app.prefs.compact = compact;
+            app.editor.expanded = expanded;
+            let before = app.conversation.transcript_entries_built();
+            let frames = if motion { 36 } else { 2 };
+            let mut list_positions = Vec::new();
+            for step in 0..frames {
+                let out = frame(&ctx, &mut app, n, 1050., vec![]);
+                n += 1;
+                let list = visible_below_title(&out, tr("New conversation"));
+                let answer = visible_below_title(&out, "Answer 23");
+                if let Some(rect) = list {
+                    if let Some(reply) = answer {
+                        assert!(rect.right() < reply.left());
+                    }
+                    list_positions.push(rect.right());
+                }
+                if step + 1 == frames {
+                    assert_eq!(list.is_some(), !compact && !expanded);
+                    assert!(expanded || answer.is_some(), "latest answer visible");
+                    assert!(visible_below_title(&out, "Keep this draft").is_some());
+                }
+            }
+            if !compact && !expanded {
+                let moved = list_positions.windows(2).any(|p| (p[0] - p[1]).abs() > 0.1);
+                assert_eq!(moved, motion);
+            }
+            let builds = app.conversation.transcript_entries_built() - before;
+            assert!(
+                builds <= 48,
+                "{builds} builds for compact={compact} expanded={expanded}"
+            );
+            assert_eq!(app.draft, "Keep this draft");
+        }
+    }
+}
+
+#[test]
+fn agent_sheet_motion_reflows_history_once_and_keeps_parent_controls_clear() {
+    use design::icons as ic;
+    for motion in [true, false] {
+        let (ctx, mut app, _peer) = shell(0);
+        active_agent_for_motion(&mut app, motion);
+        let mut n = 0;
+        let mut draw = |app: &mut Desktop, events| {
+            n += 1;
+            frame(&ctx, app, n, 1050., events)
+        };
+        for _ in 0..32 {
+            draw(&mut app, vec![]);
+        }
+        let rows = app.conversation.transcript_entries_built();
+        assert!(rows >= 48);
+        app.open_agent(0, true);
+        let mut positions = Vec::new();
+        let mut close = None;
+        let frames = if motion { 36 } else { 2 };
+        for _ in 0..frames {
+            let out = draw(&mut app, vec![]);
+            let stop = visible_below_title(&out, ic::STOP).expect("parent stop");
+            let send = visible_below_title(&out, ic::ARROW_UP).expect("parent send");
+            assert!(stop.right() < send.left());
+            // The parent also names Oak in its own transcript.
+            if let Some(title) = visible_below_title(&out, "Oak").filter(|r| r.left() > 600.) {
+                positions.push(title.left());
+                assert!(send.right() < title.left());
+                if let Some(reply) = visible_below_title(&out, "Parent reply") {
+                    assert!(reply.right() < title.left());
+                }
+            }
+            close = visible_below_title(&out, ic::X);
+        }
+        assert!(!positions.is_empty());
+        assert_eq!(
+            positions.windows(2).any(|p| (p[0] - p[1]).abs() > 0.1),
+            motion
+        );
+        assert_eq!(app.conversation.transcript_entries_built(), rows * 2);
+        let pos = close.expect("sheet close").center();
+        for pressed in [true, false] {
+            draw(
+                &mut app,
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert!(!app.threads.inspecting());
+        for _ in 0..36 {
+            draw(&mut app, vec![]);
+        }
+        assert_eq!(
+            app.conversation.transcript_entries_built(),
+            rows * 2,
+            "closing the sheet reuses the measured parent width"
+        );
+        assert_eq!(app.draft, "Keep this draft");
+    }
+}
+
+#[test]
+fn compact_agent_motion_keeps_transcripts_separate_across_breakpoints() {
+    for motion in [true, false] {
+        let (ctx, mut app, _peer) = shell(0);
+        active_agent_for_motion(&mut app, motion);
+        let mut n = 0;
+        for (width, inspect) in [
+            (530., false),
+            (530., true),
+            (1050., true),
+            (530., true),
+            (530., false),
+        ] {
+            if inspect && !app.threads.inspecting() {
+                app.open_agent(0, true);
+            } else if !inspect && app.threads.inspecting() {
+                app.threads.root();
+            }
+            let compact = width < 840.;
+            let frames = if motion { 36 } else { 2 };
+            let mut positions = Vec::new();
+            for step in 0..frames {
+                // Check hidden parent controls even if a zero opacity would
+                // suppress their glyphs in the shared compact surface.
+                app.model_anchor = None;
+                let out = frame(&ctx, &mut app, n, width, vec![]);
+                n += 1;
+                let draft = visible_below_title(&out, "Keep this draft");
+                let breadcrumb = visible_below_title(&out, tr("Conversation"));
+                let close = visible_below_title(&out, design::icons::X);
+                assert!(compact || breadcrumb.is_none());
+                assert!(!compact || close.is_none());
+                if let Some(crumb) = breadcrumb {
+                    positions.push(crumb.left());
+                    assert!(
+                        app.model_anchor.is_none(),
+                        "hidden parent composer laid out"
+                    );
+                    assert!(draft.is_none());
+                    assert!(visible_below_title(&out, "Parent reply").is_none());
+                }
+                if step + 1 == frames {
+                    assert_eq!(breadcrumb.is_some(), compact && inspect);
+                    assert_eq!(close.is_some(), !compact && inspect);
+                    assert_eq!(draft.is_some(), !compact || !inspect);
+                    assert_eq!(app.model_anchor.is_some(), !compact || !inspect);
+                    assert!(visible_below_title(&out, design::icons::STOP).is_some());
+                }
+            }
+            if compact && inspect {
+                assert_eq!(
+                    positions.windows(2).any(|p| (p[0] - p[1]).abs() > 0.1),
+                    motion
+                );
+            }
+            assert_eq!(app.draft, "Keep this draft");
+        }
+    }
+}
+
 #[test]
 fn minimized_frames_drain_events_and_restore_the_workspace() {
     let (ctx, mut app, peer) = shell(0);

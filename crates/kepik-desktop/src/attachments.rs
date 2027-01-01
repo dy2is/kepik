@@ -5,9 +5,9 @@ use crate::design::{
 };
 use crate::{imports, scope, tr};
 use egui::{
-    pos2, vec2, Align, Align2, ColorImage, Context, CornerRadius, CursorIcon, Direction, Frame, Id,
-    Layout, Margin, Modal, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextureHandle,
-    TextureOptions, Ui, Vec2, WidgetInfo, WidgetType,
+    pos2, vec2, Align, Align2, Color32, ColorImage, Context, CornerRadius, CursorIcon, Direction,
+    Frame, Id, Layout, Margin, Mesh, Modal, Painter, Rect, RichText, ScrollArea, Sense, Stroke,
+    StrokeKind, TextureHandle, TextureOptions, Ui, Vec2, WidgetInfo, WidgetType,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -360,6 +360,24 @@ fn detect_mime(name: &str) -> (&'static str, bool) {
         "sh" | "bash" | "zsh" => ("text/x-shellscript", false),
         "ps1" => ("text/x-powershell", false),
         "sql" => ("application/sql", false),
+        "mp3" => ("audio/mpeg", false),
+        "wav" => ("audio/wav", false),
+        "m4a" => ("audio/mp4", false),
+        "aac" => ("audio/aac", false),
+        "flac" => ("audio/flac", false),
+        "ogg" | "oga" | "opus" => ("audio/ogg", false),
+        "weba" => ("audio/webm", false),
+        "aif" | "aiff" => ("audio/aiff", false),
+        "pcm16" => ("audio/pcm16", false),
+        "pcm24" => ("audio/pcm24", false),
+        "mp4" | "m4v" => ("video/mp4", false),
+        "mov" => ("video/quicktime", false),
+        "webm" => ("video/webm", false),
+        "mkv" => ("video/x-matroska", false),
+        "avi" => ("video/x-msvideo", false),
+        "mpg" | "mpeg" => ("video/mpeg", false),
+        "ogv" => ("video/ogg", false),
+        "3gp" => ("video/3gpp", false),
         _ => ("application/octet-stream", false),
     }
 }
@@ -543,6 +561,57 @@ fn is_code_attachment(att: &Attachment) -> bool {
             | "htm"
             | "css"
     )
+}
+
+/// The kind of input this attachment is for a model. A text file or a folder
+/// is none: the message already carries an excerpt or a path.
+fn input_kind(att: &Attachment) -> Option<&'static str> {
+    if att.is_image {
+        Some("vision")
+    } else if att.media_type.starts_with("audio/") {
+        Some("audio")
+    } else if att.media_type.starts_with("video/") {
+        Some("video")
+    } else if att.media_type == "inode/directory"
+        || att.text_preview.is_some()
+        || is_text_candidate(&att.name, &att.media_type)
+    {
+        None
+    } else {
+        Some("file")
+    }
+}
+
+/// What to say about the attached images before they are sent, and whether the
+/// daemon will refuse them. `inputs` comes from the daemon, which may say
+/// nothing.
+pub fn image_notice(inputs: &Value, attachments: &[Attachment]) -> Option<(&'static str, bool)> {
+    let vision = &inputs["vision"];
+    if !attachments.iter().any(|a| a.is_image) {
+        None
+    } else if vision["value"] == false && vision["source"] == "person" {
+        Some((
+            tr("You said this model cannot read images, so they will be refused."),
+            true,
+        ))
+    } else if vision["sendable"] == false {
+        Some((tr("This connection cannot send images."), true))
+    } else if vision["value"] == false {
+        Some((tr("The service says this model cannot read images."), false))
+    } else {
+        None
+    }
+}
+
+/// The content of other media is only sent when the model is known to take it.
+fn name_only(inputs: &Value, att: &Attachment) -> bool {
+    input_kind(att).is_some_and(|kind| {
+        let input = &inputs[kind];
+        kind != "vision"
+            && input.is_object()
+            && (kind == "file" && att.media_type != "application/pdf"
+                || !(input["value"] == true && input["sendable"] == true))
+    })
 }
 
 fn attachment_glyph(att: &Attachment) -> &'static str {
@@ -953,13 +1022,15 @@ pub fn render_composer_strip(
     attachments: &[Attachment],
     cache: &ThumbnailCache,
     can_remove: bool,
+    no_file_tools: bool,
+    inputs: &Value,
 ) -> ComposerStripAction {
     let mut action = ComposerStripAction::default();
     if attachments.is_empty() {
         return action;
     }
 
-    ScrollArea::horizontal()
+    let strip = ScrollArea::horizontal()
         .id_salt("composer-attachments-strip")
         .auto_shrink([false, false])
         .show(ui, |ui| {
@@ -969,10 +1040,42 @@ pub fn render_composer_strip(
                 ui.add_space(4.);
                 for (idx, att) in attachments.iter().enumerate() {
                     ui.push_id(("composer-att", idx, &att.id), |ui| {
+                        // The file tool route can change while a draft is open.
+                        // Keep this notice out of the attachment and the wire request.
+                        let sent = input_kind(att)
+                            .is_some_and(|kind| inputs[kind].is_object() && !name_only(inputs, att));
+                        let notice = if name_only(inputs, att) {
+                            Some((
+                                tr("Name and size only"),
+                                tr("The message carries the name and size of this file, not its content."),
+                            ))
+                        } else if !no_file_tools || att.is_image || sent {
+                            None
+                        } else if att.media_type == "inode/directory" {
+                            Some((
+                                tr("Path only"),
+                                tr("This connection receives the folder path but cannot browse its contents."),
+                            ))
+                        } else {
+                            Some((
+                                tr("No file tools"),
+                                tr("This connection cannot open the file. The message may include a text excerpt."),
+                            ))
+                        };
+                        let caption = notice.map(|(label, _)| {
+                            ui.painter().layout_no_wrap(
+                                label.into(),
+                                ty::emphasized(ty::label_small()),
+                                t.primary,
+                            )
+                        });
                         let card_size = if att.is_image {
                             vec2(64., 64.)
                         } else {
-                            vec2(176., 64.)
+                            let width = caption.as_ref().map_or(176., |line| {
+                                (56. + line.size().x + 10.).ceil().max(176.)
+                            });
+                            vec2(width, 64.)
                         };
                         let (card_rect, _) = ui.allocate_exact_size(card_size, Sense::hover());
 
@@ -983,10 +1086,20 @@ pub fn render_composer_strip(
                                 Sense::click(),
                             )
                             .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text(&att.name);
+                            .on_hover_ui(|ui| {
+                                ui.label(&att.name);
+                                if let Some((_, detail)) = notice {
+                                    ui.label(detail);
+                                }
+                            });
                         card_resp.widget_info(|| {
                             WidgetInfo::labeled(WidgetType::Button, card_resp.enabled(), &att.name)
                         });
+                        if let Some((_, detail)) = notice {
+                            ui.ctx().accesskit_node_builder(card_resp.id, |node| {
+                                node.set_description(detail)
+                            });
+                        }
 
                         // egui resolves overlapping targets in favor of the last one.
                         let remove_rect = Rect::from_center_size(
@@ -1075,11 +1188,19 @@ pub fn render_composer_strip(
 
                             let text_x = badge.right() + 10.;
                             let text_w = (card_rect.right() - text_x - 24.).max(12.);
-                            let snippet = att
-                                .text_preview
-                                .as_deref()
-                                .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
-                                .filter(|s| !s.is_empty());
+                            let third_line = caption.or_else(|| {
+                                let text = att.text_preview.as_deref()?;
+                                let snippet = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                                if snippet.is_empty() {
+                                    return None;
+                                }
+                                let font = ty::code_small();
+                                Some(p.layout_no_wrap(
+                                    elide(p, &snippet, font.clone(), text_w),
+                                    font,
+                                    t.muted.gamma_multiply(0.85),
+                                ))
+                            });
 
                             let name_font = ty::emphasized(ty::label_large());
                             let meta_font = ty::label_small();
@@ -1093,12 +1214,16 @@ pub fn render_composer_strip(
                                 )
                             };
 
-                            let name_elided = elide(p, &att.name, name_font.clone(), text_w);
+                            // The end tells two files of one series apart.
+                            let name_elided = crate::workspace::middle_elide(
+                                p,
+                                &att.name,
+                                name_font.clone(),
+                                text_w,
+                            );
                             let meta_elided = elide(p, &meta_text, meta_font.clone(), text_w);
 
-                            if let Some(snip) = snippet {
-                                let snip_font = ty::code_small();
-                                let snip_elided = elide(p, &snip, snip_font.clone(), text_w);
+                            if let Some(line) = third_line {
                                 let top = card_rect.top() + 8.;
                                 p.text(
                                     pos2(text_x, top + 7.),
@@ -1114,12 +1239,10 @@ pub fn render_composer_strip(
                                     meta_font,
                                     t.muted,
                                 );
-                                p.text(
-                                    pos2(text_x, top + 40.),
-                                    Align2::LEFT_CENTER,
-                                    snip_elided,
-                                    snip_font,
-                                    t.muted.gamma_multiply(0.85),
+                                p.galley(
+                                    pos2(text_x, top + 40. - line.size().y * 0.5),
+                                    line,
+                                    t.muted,
                                 );
                             } else {
                                 let cy = card_rect.center().y;
@@ -1172,8 +1295,33 @@ pub fn render_composer_strip(
                 ui.add_space(6.);
             });
         });
+    let (view, x) = (strip.inner_rect, strip.state.offset.x);
+    if x > 1. {
+        fade_edge(ui.painter(), view, true, t.paper);
+    }
+    if x + view.width() < strip.content_size.x - 1. {
+        fade_edge(ui.painter(), view, false, t.paper);
+    }
 
     action
+}
+
+/// More files continue past this side of the strip.
+fn fade_edge(p: &Painter, view: Rect, left: bool, fill: Color32) {
+    let width = 32_f32.min(view.width() * 0.25);
+    let (solid, clear) = if left {
+        (view.left(), view.left() + width)
+    } else {
+        (view.right(), view.right() - width)
+    };
+    let mut mesh = Mesh::default();
+    for (x, color) in [(solid, fill), (clear, Color32::TRANSPARENT)] {
+        mesh.colored_vertex(pos2(x, view.top()), color);
+        mesh.colored_vertex(pos2(x, view.bottom()), color);
+    }
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(1, 2, 3);
+    p.add(mesh);
 }
 
 pub fn render_bubble_attachments(
@@ -1186,137 +1334,138 @@ pub fn render_bubble_attachments(
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(8., 8.);
         for (idx, att) in attachments.iter().enumerate() {
-            ui.push_id(("bubble-att", idx, &att.id), |ui| {
-                if att.is_image {
-                    let size = vec2(88., 88.);
-                    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-                    let resp = resp
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text(&att.name);
-                    resp.widget_info(|| {
-                        WidgetInfo::labeled(WidgetType::Button, resp.enabled(), &att.name)
-                    });
-                    let radius = CornerRadius::same(shape::MEDIUM);
-                    if let Some(CacheEntry::Loaded(tex, tex_size)) = att
-                        .abs_path
-                        .as_deref()
-                        .map(|path| cache.get(ui.ctx(), path, false))
-                    {
-                        paint_rounded_cover_image(ui, rect, radius, &tex, tex_size);
-                    } else {
-                        ui.painter().rect_filled(rect, radius, t.surface);
-                        ui.painter().text(
-                            rect.center(),
-                            Align2::CENTER_CENTER,
-                            ic::EYE,
-                            symbol(24.),
-                            t.muted,
-                        );
-                    }
-                    let stroke_color = if resp.hovered() {
-                        t.on_accent
-                    } else {
-                        t.on_accent.gamma_multiply(0.28)
-                    };
-                    ui.painter().rect_stroke(
-                        rect,
-                        radius,
-                        Stroke::new(1.0_f32, stroke_color),
-                        StrokeKind::Inside,
-                    );
-                    Interaction::sample(&resp, t).paint(
-                        ui.painter(),
-                        rect,
-                        radius,
-                        t.on_accent,
-                        t.on_accent,
-                    );
-                    if resp.clicked() {
-                        clicked = Some(att.clone());
-                    }
+            // The wrapping layout must see each card's size before positioning it.
+            // A child scope here can grow past the bubble and move later replies.
+            let card = |ui: &mut Ui, size: Vec2| {
+                let (_, space) = ui.allocate_space(size);
+                let rect = ui.layout().align_size_within_rect(size, space);
+                let id = ui.make_persistent_id(("bubble-att", idx, &att.id));
+                let response = ui
+                    .interact(rect, id, Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(&att.name);
+                response.widget_info(|| {
+                    WidgetInfo::labeled(WidgetType::Button, response.enabled(), &att.name)
+                });
+                (rect, response)
+            };
+            if att.is_image {
+                let size = vec2(88., 88.);
+                let (rect, resp) = card(ui, size);
+                let radius = CornerRadius::same(shape::MEDIUM);
+                if let Some(CacheEntry::Loaded(tex, tex_size)) = att
+                    .abs_path
+                    .as_deref()
+                    .map(|path| cache.get(ui.ctx(), path, false))
+                {
+                    paint_rounded_cover_image(ui, rect, radius, &tex, tex_size);
                 } else {
-                    let max_w = ui.max_rect().width().clamp(124., 260.);
-                    let label_font = ty::emphasized(ty::label_large());
-                    let meta = if att.media_type == "inode/directory" {
-                        short_type_label(att)
-                    } else {
-                        format!(
-                            "{} · {}",
-                            short_type_label(att),
-                            format_size(att.size_bytes)
-                        )
-                    };
-                    let name_w = ui
-                        .painter()
-                        .layout_no_wrap(att.name.clone(), label_font.clone(), t.text)
-                        .size()
-                        .x;
-                    let meta_w = ui
-                        .painter()
-                        .layout_no_wrap(meta.clone(), ty::label_small(), t.muted)
-                        .size()
-                        .x;
-                    let pill_w = (48. + name_w.max(meta_w) + 16.).clamp(124., max_w);
-                    let (rect, resp) = ui.allocate_exact_size(vec2(pill_w, 44.), Sense::click());
-                    let resp = resp
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text(&att.name);
-                    resp.widget_info(|| {
-                        WidgetInfo::labeled(WidgetType::Button, resp.enabled(), &att.name)
-                    });
-                    let radius = CornerRadius::same(12);
-                    let p = ui.painter();
-                    p.rect_filled(rect, radius, t.surface);
-                    p.rect_stroke(
-                        rect,
-                        radius,
-                        Stroke::new(
-                            1.0_f32,
-                            if resp.hovered() {
-                                t.primary
-                            } else {
-                                t.outline.gamma_multiply(0.45)
-                            },
-                        ),
-                        StrokeKind::Inside,
-                    );
-                    Interaction::sample(&resp, t).paint(p, rect, radius, t.text, t.primary);
-
-                    let badge = Rect::from_center_size(
-                        pos2(rect.left() + 22., rect.center().y),
-                        vec2(28., 28.),
-                    );
-                    p.rect_filled(badge, CornerRadius::same(8), t.primary_container);
-                    p.text(
-                        badge.center(),
+                    ui.painter().rect_filled(rect, radius, t.surface);
+                    ui.painter().text(
+                        rect.center(),
                         Align2::CENTER_CENTER,
-                        attachment_glyph(att),
-                        symbol(16.),
-                        t.on_primary_container,
-                    );
-                    let text_x = badge.right() + 8.;
-                    let text_w = (rect.right() - text_x - 10.).max(12.);
-                    let name_elided = elide(p, &att.name, label_font.clone(), text_w);
-                    let meta_elided = elide(p, &meta, ty::label_small(), text_w);
-                    p.text(
-                        pos2(text_x, rect.center().y - 7.),
-                        Align2::LEFT_CENTER,
-                        name_elided,
-                        label_font,
-                        t.text,
-                    );
-                    p.text(
-                        pos2(text_x, rect.center().y + 8.),
-                        Align2::LEFT_CENTER,
-                        meta_elided,
-                        ty::label_small(),
+                        ic::EYE,
+                        symbol(24.),
                         t.muted,
                     );
-                    if resp.clicked() {
-                        clicked = Some(att.clone());
-                    }
                 }
-            });
+                let stroke_color = if resp.hovered() {
+                    t.on_accent
+                } else {
+                    t.on_accent.gamma_multiply(0.28)
+                };
+                ui.painter().rect_stroke(
+                    rect,
+                    radius,
+                    Stroke::new(1.0_f32, stroke_color),
+                    StrokeKind::Inside,
+                );
+                Interaction::sample(&resp, t).paint(
+                    ui.painter(),
+                    rect,
+                    radius,
+                    t.on_accent,
+                    t.on_accent,
+                );
+                if resp.clicked() {
+                    clicked = Some(att.clone());
+                }
+            } else {
+                let max_w = ui.max_rect().width().clamp(124., 260.);
+                let label_font = ty::emphasized(ty::label_large());
+                let meta = if att.media_type == "inode/directory" {
+                    short_type_label(att)
+                } else {
+                    format!(
+                        "{} · {}",
+                        short_type_label(att),
+                        format_size(att.size_bytes)
+                    )
+                };
+                let name_w = ui
+                    .painter()
+                    .layout_no_wrap(att.name.clone(), label_font.clone(), t.text)
+                    .size()
+                    .x;
+                let meta_w = ui
+                    .painter()
+                    .layout_no_wrap(meta.clone(), ty::label_small(), t.muted)
+                    .size()
+                    .x;
+                let pill_w = (48. + name_w.max(meta_w) + 16.).clamp(124., max_w);
+                let (rect, resp) = card(ui, vec2(pill_w, 44.));
+                let radius = CornerRadius::same(12);
+                let p = ui.painter();
+                p.rect_filled(rect, radius, t.surface);
+                p.rect_stroke(
+                    rect,
+                    radius,
+                    Stroke::new(
+                        1.0_f32,
+                        if resp.hovered() {
+                            t.primary
+                        } else {
+                            t.outline.gamma_multiply(0.45)
+                        },
+                    ),
+                    StrokeKind::Inside,
+                );
+                Interaction::sample(&resp, t).paint(p, rect, radius, t.text, t.primary);
+
+                let badge = Rect::from_center_size(
+                    pos2(rect.left() + 22., rect.center().y),
+                    vec2(28., 28.),
+                );
+                p.rect_filled(badge, CornerRadius::same(8), t.primary_container);
+                p.text(
+                    badge.center(),
+                    Align2::CENTER_CENTER,
+                    attachment_glyph(att),
+                    symbol(16.),
+                    t.on_primary_container,
+                );
+                let text_x = badge.right() + 8.;
+                let text_w = (rect.right() - text_x - 10.).max(12.);
+                let name_elided = elide(p, &att.name, label_font.clone(), text_w);
+                let meta_elided = elide(p, &meta, ty::label_small(), text_w);
+                p.text(
+                    pos2(text_x, rect.center().y - 7.),
+                    Align2::LEFT_CENTER,
+                    name_elided,
+                    label_font,
+                    t.text,
+                );
+                p.text(
+                    pos2(text_x, rect.center().y + 8.),
+                    Align2::LEFT_CENTER,
+                    meta_elided,
+                    ty::label_small(),
+                    t.muted,
+                );
+                if resp.clicked() {
+                    clicked = Some(att.clone());
+                }
+            }
         }
     });
     clicked
@@ -1751,6 +1900,78 @@ mod tests {
     use super::*;
 
     #[test]
+    fn image_notice_distinguishes_service_advice_from_a_manual_refusal() {
+        let photo = from_wire_json(
+            None,
+            &json!({"relative_path":"attachments-abcdef1234/1/photo.png"}),
+        )
+        .unwrap();
+        let photos = [photo];
+        assert!(image_notice(&Value::Null, &photos).is_none());
+        let mut inputs = json!({"vision":{"source":"service","value":false,"sendable":true}});
+        assert_eq!(
+            image_notice(&inputs, &photos),
+            Some((tr("The service says this model cannot read images."), false))
+        );
+        assert!(image_notice(&inputs, &[]).is_none());
+        inputs["vision"]["source"] = json!("person");
+        assert_eq!(
+            image_notice(&inputs, &photos),
+            Some((
+                tr("You said this model cannot read images, so they will be refused."),
+                true
+            ))
+        );
+        inputs["vision"]["value"] = json!(true);
+        assert!(image_notice(&inputs, &photos).is_none());
+        inputs["vision"]["sendable"] = json!(false);
+        assert_eq!(
+            image_notice(&inputs, &photos),
+            Some((tr("This connection cannot send images."), true))
+        );
+    }
+
+    #[test]
+    fn attachment_notices_follow_both_the_model_and_the_encoder() {
+        let file = |name: &str| {
+            from_wire_json(
+                None,
+                &json!({"relative_path":format!("attachments-abcdef1234/1/{name}")}),
+            )
+            .unwrap()
+        };
+        for (name, mime, kind) in [
+            ("cue.WAV", "audio/wav", "audio"),
+            ("tune.mp3", "audio/mpeg", "audio"),
+            ("recording.m4a", "audio/mp4", "audio"),
+            ("cue.aiff", "audio/aiff", "audio"),
+            ("sample.pcm16", "audio/pcm16", "audio"),
+            ("archive.PCM24", "audio/pcm24", "audio"),
+            ("movie.mp4", "video/mp4", "video"),
+            ("clip.webm", "video/webm", "video"),
+            ("read.PDF", "application/pdf", "file"),
+        ] {
+            let item = file(name);
+            assert_eq!(item.media_type, mime);
+            assert_eq!(input_kind(&item), Some(kind));
+            assert!(!name_only(&Value::Null, &item), "old daemon");
+            let mut inputs = json!({});
+            inputs[kind] = json!({"sendable":true,"value":null});
+            assert!(name_only(&inputs, &item));
+            inputs[kind]["value"] = json!(true);
+            assert!(!name_only(&inputs, &item));
+            inputs[kind]["sendable"] = json!(false);
+            assert!(name_only(&inputs, &item));
+        }
+        let inputs = json!({"file":{"sendable":true,"value":true}});
+        assert!(
+            name_only(&inputs, &file("packed.zip")),
+            "File support means PDF"
+        );
+        assert!(input_kind(&file("read.txt")).is_none());
+    }
+
+    #[test]
     fn imported_paths_detect_mime_text_preview_and_wire_round_trip() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("attachments-abcdef1234/1");
@@ -1964,8 +2185,15 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        action =
-                            render_composer_strip(ui, t, std::slice::from_ref(&att), &cache, true);
+                        action = render_composer_strip(
+                            ui,
+                            t,
+                            std::slice::from_ref(&att),
+                            &cache,
+                            true,
+                            true,
+                            &Value::Null,
+                        );
                     });
                 },
             );
@@ -2001,6 +2229,53 @@ mod tests {
     }
 
     #[test]
+    fn strip_keeps_the_end_of_names_and_fades_where_more_files_remain() {
+        let ctx = Context::default();
+        crate::design::fonts(&ctx);
+        let t = Theme::new(Color32::from_rgb(112, 76, 185), false, false);
+        let cache = ThumbnailCache::default();
+        let file = |name: &str| {
+            let path = format!("attachments-abcdef1234/{name}");
+            from_wire_json(None, &json!({"relative_path":path})).unwrap()
+        };
+        let files = [
+            file("facture-septembre-2026-version-finale.pdf"),
+            file("facture-septembre-2026-version-client.pdf"),
+        ];
+        let draw = |files: &[Attachment]| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(440., 120.))),
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_composer_strip(ui, t, files, &cache, true, false, &Value::Null);
+                });
+            });
+            let mut names = vec![];
+            let mut fades = 0;
+            for s in &out.shapes {
+                match &s.shape {
+                    egui::Shape::Text(txt) if txt.galley.job.text.contains(".pdf") => {
+                        names.push(txt.galley.job.text.clone())
+                    }
+                    egui::Shape::Mesh(_) => fades += 1,
+                    _ => {}
+                }
+            }
+            (names, fades)
+        };
+        draw(&files);
+        let (names, fades) = draw(&files);
+        assert_eq!((names.len(), fades), (2, 0));
+        assert_ne!(names[0], names[1]);
+        let many = [files.clone(), files.clone(), files].concat();
+        draw(&many);
+        // Only the right side is cut before any scroll.
+        assert_eq!(draw(&many).1, 1);
+    }
+
+    #[test]
     fn composer_strip_bubble_and_modal_render_without_panics() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("attachments-def0123456/1");
@@ -2025,7 +2300,15 @@ mod tests {
 
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                let _ = render_composer_strip(ui, t, std::slice::from_ref(&att), &cache, true);
+                let _ = render_composer_strip(
+                    ui,
+                    t,
+                    std::slice::from_ref(&att),
+                    &cache,
+                    true,
+                    false,
+                    &Value::Null,
+                );
                 ui.set_max_width(110.);
                 let _ = render_bubble_attachments(
                     ui,

@@ -39,6 +39,92 @@ fn editing() -> (Context, Desktop, Peer, u64) {
     (ctx, app, peer, id)
 }
 
+fn edit_with_attachment(prompt: &str) -> (Context, Desktop, Peer, u64) {
+    let ctx = Context::default();
+    let (bridge, mut peer) = pair();
+    let project = Some(PathBuf::from("work"));
+    let mut app = Desktop::with_bridge(&ctx, project.clone(), bridge, Preferences::default());
+    app.online = true;
+    let mut replay = snapshot("here", true);
+    let first = &mut replay["replay"][1];
+    first["text"] = json!(prompt);
+    first["attachments"] = json!([{
+        "relative_path":"attachments-aabbccddff/1/photo.png",
+        "name":"photo.png", "is_image":true, "size_bytes":42
+    }]);
+    // The following turn deliberately has the same text but a different file.
+    replay["replay"].as_array_mut().unwrap().extend([
+        json!({"event":"turn_start","session":"here","turn_id":"t2","journal_n":4}),
+        json!({"event":"user","session":"here","turn_id":"t2","journal_n":5,"text":prompt,
+            "attachments":[{"relative_path":"attachments-aabbccddff/2/other.txt","name":"other.txt"}]}),
+        json!({"event":"turn_end","session":"here","turn_id":"t2","journal_n":6,"reason":"done"}),
+    ]);
+    app.accept_snapshot(&replay, project, false);
+    app.branch(conversation::Branch {
+        turn: "t1".into(),
+        draft: Some(prompt.into()),
+    });
+    let (id, method, params) = peer.next().unwrap();
+    assert_eq!(method, "edit_turn");
+    assert_eq!(params["turn_id"], "t1");
+    assert_eq!(params["latest_turn_id"], "t2");
+    assert!(app.attachments.is_empty());
+    (ctx, app, peer, id)
+}
+
+#[test]
+fn edit_keeps_the_selected_attachment_even_without_text_or_acknowledgement() {
+    for prompt in ["", PROMPT] {
+        for acknowledged in [true, false] {
+            let (ctx, mut app, mut peer, edit) = edit_with_attachment(prompt);
+            if acknowledged {
+                peer.reply(
+                    edit,
+                    "edit_turn",
+                    Ok(json!({"session_id":"here","turn_id":"t1","removed_turns":2})),
+                );
+                app.receive(&ctx);
+                let id = reload(&mut peer);
+                peer.reply(id, "attach", Ok(snapshot("here", false)));
+            } else {
+                peer.push(Notice::Offline("lost connection".into()));
+            }
+            app.receive(&ctx);
+            assert_eq!(app.draft, prompt);
+            assert_eq!(app.attachments.len(), 1);
+            let image = &app.attachments[0];
+            assert_eq!(image.relative_path, "attachments-aabbccddff/1/photo.png");
+            assert!(image.is_image);
+            assert_eq!(image.size_bytes, 42);
+            assert!(!app.send_on_attach && !app.carry_draft);
+            assert_no_submission(&mut peer);
+        }
+    }
+}
+
+#[test]
+fn edit_stores_the_entire_prompt_separately_if_another_file_arrives() {
+    for prompt in ["", PROMPT] {
+        let (ctx, mut app, mut peer, edit) = edit_with_attachment(prompt);
+        let other = app.conversation.edit_attachments("t2");
+        assert_eq!(other.len(), 1);
+        app.attachments.clone_from(&other);
+        app.draft = prompt.to_owned();
+        peer.reply(edit, "edit_turn", Err("replay changed".into()));
+        app.receive(&ctx);
+        let id = reload(&mut peer);
+        peer.reply(id, "attach", Ok(snapshot("here", true)));
+        app.receive(&ctx);
+        assert_eq!(app.attachments, other);
+        let (saved, text) = app.drafts.first_key_value().unwrap();
+        assert!(saved.starts_with('@'));
+        assert_eq!(text, prompt);
+        assert_eq!(app.draft_scopes[saved], app.project);
+        assert_eq!(app.draft_details[saved].attachments[0].name, "photo.png");
+        assert_no_submission(&mut peer);
+    }
+}
+
 fn reload(peer: &mut Peer) -> u64 {
     let (id, method, params) = peer.next().unwrap();
     assert_eq!(method, "attach");

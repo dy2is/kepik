@@ -96,6 +96,14 @@ impl Desktop {
                                 )
                                 .wrap(),
                             );
+                            ui.add(
+                                Label::new(
+                                    RichText::new(tr(crate::elevation::ADMIN_COMMANDS))
+                                        .font(type_scale::body_medium())
+                                        .color(t.on_error_container),
+                                )
+                                .wrap(),
+                            );
                         });
                     });
                 });
